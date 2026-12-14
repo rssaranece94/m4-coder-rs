@@ -28,7 +28,7 @@ use crate::{
         residual::{ResidualConnection, ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput},
         stream_op::{
             StreamOp, StreamOpEncodeError, StreamOpNewError, StreamOpState,
-            ngram_injection::{NGramInjection, NGramInjectionState},
+            ngram_injection::{NGramInjection, NGramInjectionState, NGramSnapshot},
         },
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -107,6 +107,37 @@ impl<B: Backend> StreamOpStates<B> {
         for state in self.prologue.iter_mut().chain(self.epilogue.iter_mut()).flatten() {
             state.encode_accept(accepted_indices, command_buffer)?;
         }
+        Ok(())
+    }
+
+    /// Captures a CPU-side snapshot of the layer's stateful stream ops (at most one [`NGramInjectionState`]).
+    pub fn snapshot_cpu(&self) -> Result<Option<NGramSnapshot>, B::Error> {
+        let mut snapshot = None;
+        for state in self.prologue.iter().chain(self.epilogue.iter()).flatten() {
+            let StreamOpState::NGramInjection(ngram_state) = state;
+            assert!(snapshot.is_none(), "multiple NGramInjection ops in a single layer are not supported");
+            snapshot = Some(ngram_state.snapshot_cpu()?);
+        }
+        Ok(snapshot)
+    }
+
+    /// Restores the layer's stateful stream ops from a CPU-side snapshot.
+    pub fn restore_cpu(
+        &mut self,
+        snapshot: Option<&NGramSnapshot>,
+    ) -> Result<(), B::Error> {
+        let mut restored = false;
+        for state in self.prologue.iter_mut().chain(self.epilogue.iter_mut()).flatten() {
+            let StreamOpState::NGramInjection(ngram_state) = state;
+            assert!(!restored, "multiple NGramInjection ops in a single layer are not supported");
+            let ngram_snapshot = snapshot.expect("missing NGramSnapshot for layer with NGramInjectionState");
+            ngram_state.restore_cpu(ngram_snapshot)?;
+            restored = true;
+        }
+        assert!(
+            restored || snapshot.is_none(),
+            "unexpected NGramSnapshot for layer without NGramInjectionState"
+        );
         Ok(())
     }
 }

@@ -2,14 +2,15 @@ use std::any::Any;
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, CommandBufferEncoding, Context, DeviceCapabilities, GpuBuffer, Kernels, SparseBuffer,
+        Backend, Buffer, CommandBuffer, CommandBufferEncoding, Context, DeviceCapabilities, GlobalGpuBuffer, GpuBuffer,
+        Kernels, SparseBuffer,
         gpu_types::{kv_cache_update::Copy, ring::RingParams},
         kernel::{AttentionKernel, KVCacheUpdateKernel, kv_layout::KVLayout},
     },
     encodable_block::{
         batch_topology::BatchTopology,
         mixer::{
-            Mixer, MixerState,
+            LayerStateSnapshot, Mixer, MixerState, SwaRingSnapshot,
             attention::{Attention, indexer::IndexerCache},
         },
     },
@@ -140,6 +141,38 @@ impl<B: Backend> AttentionState<B> {
         self.cache.rope_position += length;
     }
 
+    fn unmap_sparse_beyond(
+        &mut self,
+        target_context_length: u32,
+    ) -> Result<usize, B::Error> {
+        let elements_required = self.cache.required_prefix_len(target_context_length) + ATTENTION_SUFFIX_CAPACITY;
+        let code_bytes = self.kv.layout.code_bytes(elements_required);
+        let scale_bytes = self.kv.layout.scale_bytes(elements_required);
+
+        let mut reclaimed_bytes = 0usize;
+        let mut unmap = |buffer: &mut dyn GpuBuffer<Backend = B>, keep_bytes: usize| -> Result<(), B::Error> {
+            let Some(sparse) = (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() else {
+                return Ok(());
+            };
+            let page_size = sparse.page_size();
+            let keep_end = keep_bytes.next_multiple_of(page_size);
+            let current_capacity = Buffer::size(sparse).next_multiple_of(page_size);
+            if keep_end < current_capacity {
+                let pages_before = sparse.mapped_page_count();
+                sparse.unmap_range(keep_end..current_capacity)?;
+                let pages_after = sparse.mapped_page_count();
+                reclaimed_bytes += pages_before.saturating_sub(pages_after) * page_size;
+            }
+            Ok(())
+        };
+
+        unmap(self.kv.k_codes.as_mut(), code_bytes)?;
+        unmap(self.kv.v_codes.as_mut(), code_bytes)?;
+        unmap(self.kv.k_scales.as_mut(), scale_bytes)?;
+        unmap(self.kv.v_scales.as_mut(), scale_bytes)?;
+        Ok(reclaimed_bytes)
+    }
+
     pub fn create_empty(
         attention: &Attention<B>,
         max_context_length: Option<u32>,
@@ -262,6 +295,162 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         }
 
         Ok(())
+    }
+
+    fn snapshot_cpu(&self) -> Result<LayerStateSnapshot, B::Error> {
+        let context_length = self.cache.context_length();
+        let rope_position = self.cache.rope_position();
+
+        let swa_ring = if let Some(ring_params) = self.cache.ring_params() {
+            let k_codes_buf = (self.kv.k_codes.as_ref() as &dyn Any).downcast_ref::<B::GlobalGpuBuffer>();
+            let v_codes_buf = (self.kv.v_codes.as_ref() as &dyn Any).downcast_ref::<B::GlobalGpuBuffer>();
+            let k_scales_buf = (self.kv.k_scales.as_ref() as &dyn Any).downcast_ref::<B::GlobalGpuBuffer>();
+            let v_scales_buf = (self.kv.v_scales.as_ref() as &dyn Any).downcast_ref::<B::GlobalGpuBuffer>();
+
+            if let (Some(kc), Some(vc), Some(ks), Some(vs)) = (k_codes_buf, v_codes_buf, k_scales_buf, v_scales_buf)
+                && let (Some(kc), Some(vc), Some(ks), Some(vs)) =
+                    (kc.cpu_bytes(), vc.cpu_bytes(), ks.cpu_bytes(), vs.cpu_bytes())
+            {
+                let code_bytes = if ring_params.ring_length == 0 {
+                    0
+                } else {
+                    self.kv.layout.code_bytes(ring_params.ring_length)
+                };
+                let scale_bytes = if ring_params.ring_length == 0 {
+                    0
+                } else {
+                    self.kv.layout.scale_bytes(ring_params.ring_length)
+                };
+                Some(SwaRingSnapshot {
+                    ring_offset: ring_params.ring_offset,
+                    ring_length: ring_params.ring_length,
+                    k_codes: kc[..code_bytes].to_vec(),
+                    v_codes: vc[..code_bytes].to_vec(),
+                    k_scales: ks[..scale_bytes].to_vec(),
+                    v_scales: vs[..scale_bytes].to_vec(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (indexer_unpooled_keys, indexer_unpooled_rope) = match &self.indexer {
+            Some(indexer) => indexer.snapshot_cpu(self.cache.prefix_len()),
+            None => (None, None),
+        };
+
+        Ok(LayerStateSnapshot::Attention {
+            context_length,
+            rope_position,
+            swa_ring,
+            indexer_unpooled_keys,
+            indexer_unpooled_rope,
+        })
+    }
+
+    fn restore_cpu(
+        &mut self,
+        snapshot: &LayerStateSnapshot,
+    ) -> Result<(), B::Error> {
+        let LayerStateSnapshot::Attention {
+            context_length,
+            rope_position,
+            swa_ring,
+            indexer_unpooled_keys,
+            indexer_unpooled_rope,
+        } = snapshot
+        else {
+            panic!("mismatched snapshot type for AttentionState");
+        };
+
+        if let Some(ring) = swa_ring {
+            assert!(self.cache.ring_capacity.is_some(), "SWA ring snapshot restored into non-ring AttentionState");
+            let k_codes_buf = (self.kv.k_codes.as_mut() as &mut dyn Any).downcast_mut::<B::GlobalGpuBuffer>();
+            let v_codes_buf = (self.kv.v_codes.as_mut() as &mut dyn Any).downcast_mut::<B::GlobalGpuBuffer>();
+            let k_scales_buf = (self.kv.k_scales.as_mut() as &mut dyn Any).downcast_mut::<B::GlobalGpuBuffer>();
+            let v_scales_buf = (self.kv.v_scales.as_mut() as &mut dyn Any).downcast_mut::<B::GlobalGpuBuffer>();
+
+            if let (Some(kc), Some(vc), Some(ks), Some(vs)) = (k_codes_buf, v_codes_buf, k_scales_buf, v_scales_buf)
+                && let (Some(kc), Some(vc), Some(ks), Some(vs)) =
+                    (kc.cpu_bytes_mut(), vc.cpu_bytes_mut(), ks.cpu_bytes_mut(), vs.cpu_bytes_mut())
+            {
+                kc[..ring.k_codes.len()].copy_from_slice(&ring.k_codes);
+                vc[..ring.v_codes.len()].copy_from_slice(&ring.v_codes);
+                ks[..ring.k_scales.len()].copy_from_slice(&ring.k_scales);
+                vs[..ring.v_scales.len()].copy_from_slice(&ring.v_scales);
+                self.cache.context_length = *context_length;
+                self.cache.rope_position = *rope_position;
+                if let Some(indexer) = &mut self.indexer {
+                    indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
+                }
+                return Ok(());
+            }
+        }
+
+        // Full attention or SparseBuffer (STORAGE_MODE_PRIVATE): only rewind when target <= current
+        // and (for SWA) no live prefix rows were overwritten.
+        assert!(
+            *context_length <= self.cache.context_length,
+            "cannot restore AttentionState forward from {} to {} without full KV snapshot",
+            self.cache.context_length,
+            context_length,
+        );
+        if let Some(capacity) = self.cache.ring_capacity
+            && *context_length > 0
+        {
+            assert!(
+                self.cache.context_length <= (*context_length).max(capacity),
+                "cannot rewind SparseBuffer SWA ring from {} to {} (capacity {} overwritten)",
+                self.cache.context_length,
+                context_length,
+                capacity,
+            );
+        }
+        self.cache.context_length = *context_length;
+        self.cache.rope_position = *rope_position;
+        if let Some(indexer) = &mut self.indexer {
+            indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
+        }
+        Ok(())
+    }
+
+    fn rewind_kv(
+        &mut self,
+        target_context_length: u32,
+        target_rope_position: u32,
+        unmap_freed_sparse: bool,
+    ) -> Result<usize, B::Error> {
+        assert!(
+            target_context_length <= self.cache.context_length,
+            "cannot rewind AttentionState forward from {} to {}",
+            self.cache.context_length,
+            target_context_length,
+        );
+        if let Some(capacity) = self.cache.ring_capacity
+            && target_context_length > 0
+        {
+            assert!(
+                self.cache.context_length <= target_context_length.max(capacity),
+                "cannot rewind SWA ring from {} to {} without ring snapshot (capacity {} overwritten)",
+                self.cache.context_length,
+                target_context_length,
+                capacity,
+            );
+        }
+        let current_prefix = self.cache.prefix_len();
+        let target_prefix = self.cache.required_prefix_len(target_context_length);
+        if let Some(indexer) = &mut self.indexer {
+            indexer.rewind(current_prefix, target_prefix);
+        }
+        self.cache.context_length = target_context_length;
+        self.cache.rope_position = target_rope_position;
+        if unmap_freed_sparse {
+            self.unmap_sparse_beyond(target_context_length)
+        } else {
+            Ok(0)
+        }
     }
 }
 

@@ -17,6 +17,7 @@ pub mod classifier_model;
 pub mod decision_model;
 pub mod governor;
 pub mod language_model;
+pub mod radix_cache;
 
 pub struct Engine<B: Backend> {
     _capture_span: Option<CaptureMatcherSpan>,

@@ -3,7 +3,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, CommandBufferEncoding, Context, GpuBuffer, Kernels,
+        Backend, Buffer, CommandBuffer, CommandBufferEncoding, Context, GlobalGpuBuffer, GpuBuffer, Kernels,
         gpu_types::gdn_conv::{CONV_KERNEL_SIZE, CONV_STATE_TAPS},
         kernel::{
             DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
@@ -19,7 +19,7 @@ use crate::{
         batch_topology::BatchTopology,
         linear::{InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, OutputBasis},
         mixer::{
-            Mixer, MixerEncodeError, MixerState,
+            LayerStateSnapshot, Mixer, MixerEncodeError, MixerState,
             delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
         },
         residual::SublayerInput,
@@ -107,6 +107,102 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
             },
         }
         Ok(())
+    }
+
+    fn recurrent_byte_sizes(&self) -> (usize, usize) {
+        (self.conv_state.size(), self.ssm_state.size())
+    }
+
+    fn snapshot_cpu(&self) -> Result<LayerStateSnapshot, B::Error> {
+        assert!(self.suffix_status.is_none(), "cannot snapshot DeltaNetState with unaccepted suffix");
+        if self.is_empty {
+            return Ok(LayerStateSnapshot::DeltaNet {
+                is_empty: true,
+                conv_bytes: Vec::new(),
+                ssm_bytes: Vec::new(),
+            });
+        }
+        let conv_bytes =
+            self.conv_state.cpu_bytes().expect("DeltaNetState conv_state must be CPU-accessible for snapshot_cpu").to_vec();
+        let ssm_bytes =
+            self.ssm_state.cpu_bytes().expect("DeltaNetState ssm_state must be CPU-accessible for snapshot_cpu").to_vec();
+        Ok(LayerStateSnapshot::DeltaNet {
+            is_empty: false,
+            conv_bytes,
+            ssm_bytes,
+        })
+    }
+
+    fn restore_cpu(
+        &mut self,
+        snapshot: &LayerStateSnapshot,
+    ) -> Result<(), B::Error> {
+        let LayerStateSnapshot::DeltaNet {
+            is_empty,
+            conv_bytes,
+            ssm_bytes,
+        } = snapshot
+        else {
+            panic!("mismatched snapshot type for DeltaNetState");
+        };
+        assert!(self.suffix_status.is_none(), "cannot restore DeltaNetState with unaccepted suffix");
+        if *is_empty {
+            self.is_empty = true;
+            return Ok(());
+        }
+        let conv_dst =
+            self.conv_state.cpu_bytes_mut().expect("DeltaNetState conv_state must be CPU-accessible for restore_cpu");
+        assert_eq!(conv_dst.len(), conv_bytes.len(), "DeltaNetState conv_state size mismatch");
+        conv_dst.copy_from_slice(conv_bytes);
+
+        let ssm_dst =
+            self.ssm_state.cpu_bytes_mut().expect("DeltaNetState ssm_state must be CPU-accessible for restore_cpu");
+        assert_eq!(ssm_dst.len(), ssm_bytes.len(), "DeltaNetState ssm_state size mismatch");
+        ssm_dst.copy_from_slice(ssm_bytes);
+
+        self.is_empty = false;
+        Ok(())
+    }
+
+    fn snapshot_to_gpu(
+        &self,
+        dst_conv: &mut B::GlobalGpuBuffer,
+        dst_ssm: Option<&mut B::GlobalGpuBuffer>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, B::Error> {
+        assert!(self.suffix_status.is_none(), "cannot snapshot DeltaNetState with unaccepted suffix");
+        let dst_ssm = dst_ssm.expect("DeltaNetState snapshot_to_gpu requires dst_ssm buffer");
+        assert_eq!(dst_conv.size(), self.conv_state.size(), "DeltaNetState conv_state size mismatch");
+        assert_eq!(dst_ssm.size(), self.ssm_state.size(), "DeltaNetState ssm_state size mismatch");
+        if self.is_empty {
+            command_buffer.encode_fill(dst_conv, 0);
+            command_buffer.encode_fill(dst_ssm, 0);
+        } else {
+            command_buffer.encode_copy(&self.conv_state, dst_conv);
+            command_buffer.encode_copy(&self.ssm_state, dst_ssm);
+        }
+        Ok(true)
+    }
+
+    fn restore_from_gpu(
+        &mut self,
+        src_conv: &B::GlobalGpuBuffer,
+        src_ssm: Option<&B::GlobalGpuBuffer>,
+        is_empty: bool,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, B::Error> {
+        assert!(self.suffix_status.is_none(), "cannot restore DeltaNetState with unaccepted suffix");
+        if is_empty {
+            self.is_empty = true;
+            return Ok(true);
+        }
+        let src_ssm = src_ssm.expect("DeltaNetState restore_from_gpu requires src_ssm buffer");
+        assert_eq!(src_conv.size(), self.conv_state.size(), "DeltaNetState conv_state size mismatch");
+        assert_eq!(src_ssm.size(), self.ssm_state.size(), "DeltaNetState ssm_state size mismatch");
+        command_buffer.encode_copy(src_conv, &mut self.conv_state);
+        command_buffer.encode_copy(src_ssm, &mut self.ssm_state);
+        self.is_empty = false;
+        Ok(true)
     }
 }
 

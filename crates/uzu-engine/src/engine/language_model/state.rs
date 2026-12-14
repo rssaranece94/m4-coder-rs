@@ -3,9 +3,22 @@ use thiserror::Error;
 
 use crate::{
     backends::common::Backend,
-    encodable_block::{dflash::DFlashState, sampling::PRng, transformer::TransformerState},
+    encodable_block::{
+        dflash::{DFlashSnapshot, DFlashState},
+        sampling::PRng,
+        transformer::{TransformerSnapshot, TransformerState},
+    },
     engine::language_model::LanguageModel,
 };
+
+/// CPU-side snapshot of a [`LanguageModelState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageModelSnapshot {
+    pub tokens: Vec<u64>,
+    pub sampling_seed: u64,
+    pub transformer: TransformerSnapshot,
+    pub speculator: Option<DFlashSnapshot>,
+}
 
 pub struct LanguageModelState<B: Backend> {
     pub(super) tokens: Vec<u64>,
@@ -25,6 +38,54 @@ impl<B: Backend> LanguageModelState<B> {
         sampling_seed: u64,
     ) {
         self.prng = PRng::new(sampling_seed);
+    }
+
+    pub fn transformer_state(&self) -> &TransformerState<B> {
+        &self.transformer_state
+    }
+
+    pub fn transformer_state_mut(&mut self) -> &mut TransformerState<B> {
+        &mut self.transformer_state
+    }
+
+    /// Captures a CPU-side snapshot of tokens, PRNG seed, transformer state, and optional speculator state.
+    pub fn snapshot_cpu(&self) -> Result<LanguageModelSnapshot, B::Error> {
+        let transformer = self.transformer_state.snapshot_cpu()?;
+        let speculator = self.speculator_state.as_ref().map(|s| s.snapshot_cpu()).transpose()?;
+        Ok(LanguageModelSnapshot {
+            tokens: self.tokens.clone(),
+            sampling_seed: self.prng.seed(),
+            transformer,
+            speculator,
+        })
+    }
+
+    /// Restores tokens, PRNG seed, transformer state, and optional speculator state from a CPU-side snapshot.
+    pub fn restore_cpu(
+        &mut self,
+        snapshot: &LanguageModelSnapshot,
+    ) -> Result<(), B::Error> {
+        self.rewind_to(snapshot, false)?;
+        Ok(())
+    }
+
+    /// Restores/rewinds state to `snapshot`, optionally unmapping freed sparse KV pages.
+    pub fn rewind_to(
+        &mut self,
+        snapshot: &LanguageModelSnapshot,
+        unmap_freed_sparse: bool,
+    ) -> Result<usize, B::Error> {
+        let mut reclaimed = self.transformer_state.rewind_to(&snapshot.transformer, unmap_freed_sparse)?;
+        match (&mut self.speculator_state, &snapshot.speculator) {
+            (Some(state), Some(snap)) => {
+                reclaimed += state.rewind_to(snap, unmap_freed_sparse)?;
+            },
+            (None, None) => {},
+            _ => panic!("speculator snapshot presence mismatch"),
+        }
+        self.tokens = snapshot.tokens.clone();
+        self.prng = PRng::new(snapshot.sampling_seed);
+        Ok(reclaimed)
     }
 }
 

@@ -2,7 +2,8 @@ use std::mem;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, Kernels,
+        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalGpuBuffer,
+        Kernels,
         gpu_types::{
             embedding::EmbeddingTableKind, quantization::QuantizationMode, quantization_method::QuantizationMethod,
         },
@@ -43,6 +44,14 @@ enum NGramSuffixStatus<B: Backend> {
     Trie {
         conv_states: B::ScratchBuffer,
     },
+}
+
+/// CPU-side snapshot of an [`NGramInjectionState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NGramSnapshot {
+    pub history: Vec<u32>,
+    pub conv_bytes: Vec<u8>,
+    pub is_empty: bool,
 }
 
 pub struct NGramInjectionState<B: Backend> {
@@ -98,6 +107,49 @@ impl<B: Backend> NGramInjectionState<B> {
             },
         }
         self.is_empty = false;
+        Ok(())
+    }
+
+    /// Captures a CPU-side snapshot of the n-gram injection history and convolution state.
+    pub fn snapshot_cpu(&self) -> Result<NGramSnapshot, B::Error> {
+        assert!(self.suffix_status.is_none(), "cannot snapshot NGramInjectionState with unaccepted suffix");
+        assert!(self.pending_tokens.is_empty(), "cannot snapshot NGramInjectionState with pending tokens");
+        assert!(self.pending_rows.is_none(), "cannot snapshot NGramInjectionState with pending rows");
+        assert!(self.row_buffers.is_empty(), "cannot snapshot NGramInjectionState with active row buffers");
+        let conv_bytes = if self.is_empty {
+            Vec::new()
+        } else {
+            self.conv_state
+                .cpu_bytes()
+                .expect("NGramInjectionState conv_state must be CPU-accessible for snapshot_cpu")
+                .to_vec()
+        };
+        Ok(NGramSnapshot {
+            history: self.history.clone(),
+            conv_bytes,
+            is_empty: self.is_empty,
+        })
+    }
+
+    /// Restores the n-gram injection history and convolution state from a CPU-side snapshot.
+    pub fn restore_cpu(
+        &mut self,
+        snapshot: &NGramSnapshot,
+    ) -> Result<(), B::Error> {
+        self.pending_tokens.clear();
+        self.pending_rows = None;
+        self.row_buffers.clear();
+        self.suffix_status = None;
+        self.history = snapshot.history.clone();
+        self.is_empty = snapshot.is_empty;
+        if !snapshot.is_empty {
+            let conv_dst = self
+                .conv_state
+                .cpu_bytes_mut()
+                .expect("NGramInjectionState conv_state must be CPU-accessible for restore_cpu");
+            assert_eq!(conv_dst.len(), snapshot.conv_bytes.len(), "NGramInjectionState conv_state size mismatch");
+            conv_dst.copy_from_slice(&snapshot.conv_bytes);
+        }
         Ok(())
     }
 }

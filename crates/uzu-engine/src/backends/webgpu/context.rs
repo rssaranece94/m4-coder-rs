@@ -173,6 +173,10 @@ impl Context for WebGPUContext {
         Some(&self.device_name)
     }
 
+    fn clone_arc(&self) -> Arc<Self> {
+        self.weak_self.upgrade().expect("WebGPUContext Arc still alive")
+    }
+
     fn create_command_buffer(
         &self,
         name: Option<&str>,

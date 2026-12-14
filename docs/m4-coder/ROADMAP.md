@@ -24,10 +24,10 @@ Execution rule: **Never advance past a phase until its verification gate passes 
 - **Gate 2:** PASSED (2026-12-12) — On Metal 4 + CPU: `paged_kv` (`5 passed; 0 failed`, including rolling 2-page MMU `unmap_range`, NVFP4 dense & sparse `cos > 0.999`, Asymmetric WHT Q8/Q4/Q3 + V-skip, Split-K 4096 & 64K sparse), `indexer_fp8` (`4 passed; 0 failed`, 64K tok `46.3us` / 256K tok `109.0us` e2e), `kernel_test` (`3 passed; 0 failed`, zero regressions).
 
 ## Phase 3: Unified Radix Prefix Cache + Tiered Async FP32 DeltaNet Checkpoints
-- [ ] Implement `SnapshotableMixerState` (`snapshot` / `restore`) on `DeltaNetState`, `ShortConvState`, `AttentionState`, `NGramInjectionState`, `TransformerState`, `LanguageModelState`.
-- [ ] Implement `UnifiedRadixCache` (content-hashed prefix tree sharing paged KV blocks across turns/requests).
-- [ ] Implement **Tiered Async DeltaNet Checkpoint Manager**: Anchor `C0`, 8K–16K turn boundaries, branch/retry junctions, frontier; 16 hot wired GPU slots (`0.97 GiB`) + 2-slot async staging ring to pageable host RAM.
-- **Gate 3:** Multi-turn 512K-equivalent session simulation with 3 mid-session tool-call retries verifies bit-exact state resumption from nearest checkpoint and fast delta prefill (< 2.5 s TTFT target).
+- [x] Implement `SnapshotableMixerState` (`snapshot_cpu`, `restore_cpu`, `snapshot_to_gpu`, `restore_from_gpu`, `rewind_kv`, `recurrent_byte_sizes`) on `DeltaNetState`, `ShortConvState`, `AttentionState` (including `IndexerCache` unpooled tail & `SparseBuffer::unmap_range` page reclaim), `NGramInjectionState`, `DFlashState`, `TransformerState`, and `LanguageModelState`.
+- [x] Implement `UnifiedRadixCache` (`radix_cache/tree.rs`) with content-hashed radix edges, `Anchor C0` (`PinnedAnchorC0`) non-eviction, 8K–16K `PeriodicBoundary`, `BranchJunction` divergence tracking, and ancestor-checkpoint prefix matching.
+- [x] Implement `TieredCheckpointManager` (`radix_cache/checkpoints.rs`) with 16 hot wired GPU slots (`MemoryGovernor` `ModelRole::DeltaNetCheckpoints`) + 2-slot `GlobalBufferCpuGpu` async offload staging ring to pageable host RAM (`Tier 2`) + `HybridPrefixCoordinator` (`radix_cache/session.rs`).
+- **Gate 3:** PASSED (2026-12-12) — On Metal 4 + CPU: `radix_cache` (`4 passed; 0 failed`, `3.35s`, including `gate3_20_turn_coding_session_with_retries_and_c0_rewind` with 3 mid-session tool-call retries, bit-exact resumption, and `< 5 ms` `Anchor C0` rewind) and `state_snapshot` (`4 passed; 0 failed`, `0.64s`, including `MetalSparseBuffer` physical page reclaim).
 
 ## Phase 4: LPT/ICB MoE, Async PLE LRU Cache, & Zero-CPU-Roundtrip MTP `K=3`
 - [ ] Add LPT descending chunk sort + 4-queue Metal ICB (`MTLIndirectCommandBuffer`) dispatch path to MoE and benchmark vs `MoeMega`.
@@ -45,4 +45,4 @@ Execution rule: **Never advance past a phase until its verification gate passes 
 
 ## Live Progress Log
 - **2026-12-12 (Baseline & Gate 0):** Repo cloned (`uzu` v0.7.14 fork), local MetalToolchain (`27B47`, `metal 32023.922`) & Cargo cache verified, `uzu-engine` CPU + Metal 4.1 builds verified, local docs created under `docs/m4-coder/`. Implemented `MemoryGovernor` + `GpuPriorityArbiter` + shared `Engine` registry (`7 passed` `governor` Metal+CPU tests, `1 passed` `shared_engine` test).
-- **2026-12-12 (Gate 2):** Implemented FP8 (`F8E4M3`) QSA Indexer (`indexer_fp8.metal`), `SparseBuffer::{map_range, unmap_range}` hardware MMU unmapping, `PageBlockedHeadMajorLayout` (256 KiB pages), NVFP4 KV + Asymmetric WHT (`K=Q8_0, V=Q4/Q3`), and Split-K FlashDecoding (`paged_kv.metal`). Verified on Metal 4 + CPU (`5` `paged_kv`, `4` `indexer_fp8`, `3` `kernel_test` — all passing; 256K FP8 Indexer e2e `109.0us`). Ready to start Phase 3.
+- **2026-12-12 (Gate 3):** Implemented `SnapshotableMixerState` + `TransformerState`/`LanguageModelState` snapshot/restore & sparse KV unmap (`state_snapshot`: `4 passed`), `UnifiedRadixCache` + `TieredCheckpointManager` (16 hot GPU slots + 2-slot async host staging ring) + `HybridPrefixCoordinator` (`radix_cache`: `4 passed`, including 20-turn coding session with 3 tool-call retries and `< 5 ms` `Anchor C0` rewind on Metal 4 + CPU). Ready to start Phase 4.

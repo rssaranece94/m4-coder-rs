@@ -25,6 +25,38 @@ pub mod attention;
 pub mod delta_net;
 pub mod short_conv;
 
+/// CPU-side snapshot of a sliding-window attention KV ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwaRingSnapshot {
+    pub ring_offset: u32,
+    pub ring_length: u32,
+    pub k_codes: Vec<u8>,
+    pub v_codes: Vec<u8>,
+    pub k_scales: Vec<u8>,
+    pub v_scales: Vec<u8>,
+}
+
+/// CPU-side snapshot of an individual mixer layer's runtime state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerStateSnapshot {
+    Attention {
+        context_length: u32,
+        rope_position: u32,
+        swa_ring: Option<SwaRingSnapshot>,
+        indexer_unpooled_keys: Option<Vec<u8>>,
+        indexer_unpooled_rope: Option<Vec<u8>>,
+    },
+    DeltaNet {
+        is_empty: bool,
+        conv_bytes: Vec<u8>,
+        ssm_bytes: Vec<u8>,
+    },
+    ShortConv {
+        is_empty: bool,
+        conv_bytes: Vec<u8>,
+    },
+}
+
 // TODO(arch): This should be associated types on `Mixer`.
 pub trait MixerState<B: Backend>: Any + Send {
     fn prepare(
@@ -39,6 +71,57 @@ pub trait MixerState<B: Backend>: Any + Send {
         accepted_indices: &[u32],
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error>;
+
+    /// Returns `(conv_bytes, ssm_bytes)` for recurrent mixers (`(0, 0)` for attention).
+    fn recurrent_byte_sizes(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Captures a CPU-side snapshot of this mixer state after all GPU work has completed.
+    fn snapshot_cpu(&self) -> Result<LayerStateSnapshot, B::Error> {
+        unimplemented!("snapshot_cpu not implemented for this MixerState")
+    }
+
+    /// Restores this mixer state from a CPU-side snapshot.
+    fn restore_cpu(
+        &mut self,
+        _snapshot: &LayerStateSnapshot,
+    ) -> Result<(), B::Error> {
+        unimplemented!("restore_cpu not implemented for this MixerState")
+    }
+
+    /// Encodes a GPU-to-GPU copy of recurrent state into caller-owned buffers.
+    /// Returns `Ok(true)` if the mixer has recurrent state and encoded the checkpoint, or `Ok(false)` otherwise.
+    fn snapshot_to_gpu(
+        &self,
+        _dst_conv: &mut B::GlobalGpuBuffer,
+        _dst_ssm: Option<&mut B::GlobalGpuBuffer>,
+        _command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, B::Error> {
+        Ok(false)
+    }
+
+    /// Encodes a GPU-to-GPU restore of recurrent state from caller-owned buffers.
+    /// Returns `Ok(true)` if the mixer has recurrent state and handled the restore, or `Ok(false)` otherwise.
+    fn restore_from_gpu(
+        &mut self,
+        _src_conv: &B::GlobalGpuBuffer,
+        _src_ssm: Option<&B::GlobalGpuBuffer>,
+        _is_empty: bool,
+        _command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, B::Error> {
+        Ok(false)
+    }
+
+    /// Rewinds KV cache position metadata (and optionally unmaps freed sparse pages, returning reclaimed bytes).
+    fn rewind_kv(
+        &mut self,
+        _target_context_length: u32,
+        _target_rope_position: u32,
+        _unmap_freed_sparse: bool,
+    ) -> Result<usize, B::Error> {
+        Ok(0)
+    }
 }
 
 impl<'a, B: Backend> MaybeMut<'a, dyn MixerState<B>> {

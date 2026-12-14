@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, GlobalGpuBuffer, Kernels,
         gpu_types::{
             qkv_norm::{QKVL2Op, QKVNormParams},
             rope::RoPEKind,
@@ -290,6 +290,8 @@ pub struct IndexerCache<B: Backend> {
     block_scales: Option<B::GlobalGpuBuffer>,
     unpooled_rope_coordinates: Option<B::GlobalGpuBuffer>,
     accept: IndexerCacheAccept<B>,
+    head_dim: u32,
+    compression_ratio: u32,
 }
 
 impl<B: Backend> IndexerCache<B> {
@@ -332,7 +334,76 @@ impl<B: Backend> IndexerCache<B> {
                 .then(|| context.create_buffer_gpu(unpooled_rows * 3 * size_of::<u32>()))
                 .transpose()?,
             accept,
+            head_dim: config.head_dim,
+            compression_ratio: config.compression_ratio,
         })
+    }
+
+    /// Captures the unpooled tail rows `(prefix_len % compression_ratio)` on CPU.
+    pub fn snapshot_cpu(
+        &self,
+        prefix_len: u32,
+    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let unpooled_count = (prefix_len % self.compression_ratio) as usize;
+        if unpooled_count == 0 {
+            return (Some(Vec::new()), self.unpooled_rope_coordinates.as_ref().map(|_| Vec::new()));
+        }
+        let key_bytes = unpooled_count * self.head_dim as usize * DataType::BF16.size_in_bytes();
+        let keys = self
+            .unpooled_keys
+            .cpu_bytes()
+            .expect("IndexerCache unpooled_keys must be CPU-accessible for snapshot_cpu")[..key_bytes]
+            .to_vec();
+        let rope = self.unpooled_rope_coordinates.as_ref().map(|buf| {
+            let rope_bytes = unpooled_count * 3 * size_of::<u32>();
+            buf.cpu_bytes()
+                .expect("IndexerCache unpooled_rope_coordinates must be CPU-accessible for snapshot_cpu")[..rope_bytes]
+                .to_vec()
+        });
+        (Some(keys), rope)
+    }
+
+    /// Restores the unpooled tail rows captured by [`Self::snapshot_cpu`].
+    pub fn restore_cpu(
+        &mut self,
+        keys: Option<&[u8]>,
+        rope: Option<&[u8]>,
+    ) {
+        if let Some(keys) = keys
+            && !keys.is_empty()
+        {
+            let dst = self
+                .unpooled_keys
+                .cpu_bytes_mut()
+                .expect("IndexerCache unpooled_keys must be CPU-accessible for restore_cpu");
+            dst[..keys.len()].copy_from_slice(keys);
+        }
+        if let (Some(rope), Some(buf)) = (rope, self.unpooled_rope_coordinates.as_mut())
+            && !rope.is_empty()
+        {
+            let dst = buf
+                .cpu_bytes_mut()
+                .expect("IndexerCache unpooled_rope_coordinates must be CPU-accessible for restore_cpu");
+            dst[..rope.len()].copy_from_slice(rope);
+        }
+    }
+
+    /// Validates/adjusts indexer state when rewinding without a snapshot.
+    pub fn rewind(
+        &mut self,
+        current_prefix_len: u32,
+        target_prefix_len: u32,
+    ) {
+        if target_prefix_len % self.compression_ratio != 0 {
+            assert_eq!(
+                current_prefix_len / self.compression_ratio,
+                target_prefix_len / self.compression_ratio,
+                "cannot rewind IndexerCache across a compression_ratio ({}) boundary from {} to {} without snapshot",
+                self.compression_ratio,
+                current_prefix_len,
+                target_prefix_len,
+            );
+        }
     }
 
     pub fn encode_accept(

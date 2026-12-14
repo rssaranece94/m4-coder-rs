@@ -204,6 +204,10 @@ impl SparseBuffer for MetalSparseBuffer {
     fn mapped_page_count(&self) -> usize {
         self.pages.len()
     }
+
+    fn page_size(&self) -> usize {
+        self.context.heaps.page_size().in_bytes()
+    }
 }
 
 impl Drop for MetalSparseBuffer {

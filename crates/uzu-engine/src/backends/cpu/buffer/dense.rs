@@ -53,7 +53,15 @@ impl CpuBuffer for CpuDenseBuffer {
     }
 }
 
-impl GlobalGpuBuffer for CpuDenseBuffer {}
+impl GlobalGpuBuffer for CpuDenseBuffer {
+    fn cpu_bytes(&self) -> Option<&[u8]> {
+        Some(self.as_slice())
+    }
+
+    fn cpu_bytes_mut(&mut self) -> Option<&mut [u8]> {
+        Some(self.as_slice_mut())
+    }
+}
 
 impl GlobalBufferCpuGpu for CpuDenseBuffer {
     fn handoff(self) -> Result<Self, CpuError> {

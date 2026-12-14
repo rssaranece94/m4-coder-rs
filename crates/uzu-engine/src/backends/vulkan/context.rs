@@ -77,6 +77,10 @@ impl Context for VkContext {
         Some(&self.device.physical_device.name)
     }
 
+    fn clone_arc(&self) -> Arc<Self> {
+        self.arc()
+    }
+
     fn create_command_buffer(
         &self,
         name: Option<&str>,

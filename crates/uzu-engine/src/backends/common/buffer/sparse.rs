@@ -22,4 +22,9 @@ pub trait SparseBuffer: GpuBuffer<Backend: Backend<SparseBuffer = Self>> {
 
     /// Returns the number of currently mapped physical sparse pages.
     fn mapped_page_count(&self) -> usize;
+
+    /// Returns the sparse page size in bytes.
+    fn page_size(&self) -> usize {
+        256 * 1024
+    }
 }

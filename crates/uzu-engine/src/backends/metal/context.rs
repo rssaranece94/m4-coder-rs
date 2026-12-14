@@ -200,6 +200,10 @@ impl Context for MetalContext {
         Some(&self.device_name)
     }
 
+    fn clone_arc(&self) -> Arc<Self> {
+        self.weak_self.upgrade().expect("MetalContext Arc still alive")
+    }
+
     fn create_command_buffer(
         &self,
         name: Option<&str>,

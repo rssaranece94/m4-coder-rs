@@ -63,7 +63,15 @@ impl CpuBuffer for MetalDenseBuffer {
     }
 }
 
-impl GlobalGpuBuffer for BlockAllocation<MetalDenseBuffer> {}
+impl GlobalGpuBuffer for BlockAllocation<MetalDenseBuffer> {
+    fn cpu_bytes(&self) -> Option<&[u8]> {
+        Some(self.as_slice())
+    }
+
+    fn cpu_bytes_mut(&mut self) -> Option<&mut [u8]> {
+        Some(self.as_slice_mut())
+    }
+}
 
 impl GlobalBufferCpuGpu for BlockAllocation<MetalDenseBuffer> {
     fn handoff(self) -> Result<Self, MetalError> {

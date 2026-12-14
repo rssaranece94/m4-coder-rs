@@ -20,7 +20,7 @@ use crate::{
         embedding_table_disk::SharedFiles,
         linear::{InputRhtParameters, Linear, LinearBlockError, LinearEncodeError},
         mixer::{
-            MixerState,
+            LayerStateSnapshot, MixerState,
             attention::{ATTENTION_SUFFIX_CAPACITY, Attention, AttentionNewError, AttentionState},
         },
         mlp::MlpBlockNewError,
@@ -32,6 +32,13 @@ use crate::{
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
+/// CPU-side snapshot of a [`DFlashState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DFlashSnapshot {
+    pub context_length: u32,
+    pub layers: Vec<LayerStateSnapshot>,
+}
+
 pub struct DFlashState<B: Backend> {
     layer_states: Box<[Box<dyn MixerState<B>>]>,
     context_length: u32,
@@ -41,6 +48,39 @@ pub struct DFlashState<B: Backend> {
 impl<B: Backend> DFlashState<B> {
     pub fn context_length(&self) -> u32 {
         self.context_length
+    }
+
+    /// Captures a CPU-side snapshot of all draft attention layer states.
+    pub fn snapshot_cpu(&self) -> Result<DFlashSnapshot, B::Error> {
+        let layers = self.layer_states.iter().map(|state| state.snapshot_cpu()).collect::<Result<Vec<_>, _>>()?;
+        Ok(DFlashSnapshot {
+            context_length: self.context_length,
+            layers,
+        })
+    }
+
+    /// Restores/rewinds all draft attention layer states to `snapshot`, optionally unmapping freed sparse pages.
+    pub fn rewind_to(
+        &mut self,
+        snapshot: &DFlashSnapshot,
+        unmap_freed_sparse: bool,
+    ) -> Result<usize, B::Error> {
+        assert_eq!(self.layer_states.len(), snapshot.layers.len(), "DFlash snapshot layer count mismatch");
+        let mut reclaimed_bytes = 0usize;
+        for (state, layer_snapshot) in self.layer_states.iter_mut().zip(snapshot.layers.iter()) {
+            state.restore_cpu(layer_snapshot)?;
+            if unmap_freed_sparse
+                && let LayerStateSnapshot::Attention {
+                    context_length,
+                    rope_position,
+                    ..
+                } = layer_snapshot
+            {
+                reclaimed_bytes += state.rewind_kv(*context_length, *rope_position, true)?;
+            }
+        }
+        self.context_length = snapshot.context_length;
+        Ok(reclaimed_bytes)
     }
 }
 

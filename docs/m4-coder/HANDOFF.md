@@ -86,12 +86,26 @@
   - `crates/uzu-engine/src/backends/metal/kernel/attention/{paged_kv.metal, paged.rs}` & `backends/cpu/kernel/attention/paged.rs`: `PagedKVPrepare`, `PagedSplitKAttention` (`16..32` splits, V-dequant skip `< 1e-4`), `PagedSplitKCombine`.
   - `crates/uzu-engine/unit/backends/common/kernel/attention/paged_kv_attention_test.rs`: **5 passed; 0 failed** on Metal 4 + CPU (`kernel_test` **3 passed; 0 failed**).
 
+### Phase 3: Unified Radix Prefix Cache + Tiered Async FP32 DeltaNet Checkpoints (**COMPLETE — Gate 3 PASSED**)
+- **Track 3A (State Snapshot, Restore & Sparse KV Rewind):**
+  - `crates/uzu-engine/src/backends/common/buffer/{global.rs, sparse.rs}`, `cpu/buffer/dense.rs`, `metal/buffer/{dense.rs, sparse.rs}`: Added `cpu_bytes` / `cpu_bytes_mut` and `SparseBuffer::page_size()`.
+  - `crates/uzu-engine/src/encodable_block/mixer/{mod.rs, delta_net.rs, short_conv.rs, attention/state.rs, attention/indexer.rs}`: Added `LayerStateSnapshot`, `SwaRingSnapshot`, and `MixerState::{recurrent_byte_sizes, snapshot_cpu, restore_cpu, snapshot_to_gpu, restore_from_gpu, rewind_kv}` (with `MetalSparseBuffer::unmap_range` page reclaim on rewind and `IndexerCache::rewind`).
+  - `crates/uzu-engine/src/encodable_block/{stream_op/ngram_injection.rs, transformer_layer.rs, transformer.rs, dflash.rs}` & `engine/language_model/state.rs`: Added `NGramSnapshot`, `TransformerSnapshot`, `DFlashSnapshot`, and `LanguageModelSnapshot`.
+  - `crates/uzu-engine/unit/encodable_block/state_snapshot_test.rs`: **4 passed; 0 failed** on Metal 4 + CPU (`0.64s`).
+- **Track 3B + Gate 3 Integration (`UnifiedRadixCache`, `TieredCheckpointManager`, `HybridPrefixCoordinator`):**
+  - `crates/uzu-engine/src/backends/common/context.rs` & `backends/{metal,cpu,webgpu,vulkan}/context.rs`: Added `Context::clone_arc`.
+  - `crates/uzu-engine/src/engine/radix_cache/{mod.rs, tree.rs, checkpoints.rs, session.rs}`:
+    - `UnifiedRadixCache` with `CheckpointAnchorKind::{PinnedAnchorC0, PeriodicBoundary, BranchJunction, Frontier}`, exact radix edge matching, ancestor-checkpoint walking, and LRU eviction preserving pinned `Anchor C0`.
+    - `TieredCheckpointManager<B>` with 16 hot wired GPU slots (`ModelRole::DeltaNetCheckpoints` in `MemoryGovernor`), 2-slot `GlobalBufferCpuGpu` async staging ring (`deltanet-ckpt-offload` worker) into Tier 2 pageable host RAM, and `save_checkpoint_with_encoder`.
+    - `HybridPrefixCoordinator<B>` wiring `UnifiedRadixCache` + `TieredCheckpointManager<B>` + `TransformerState<B>` (`capture_checkpoint`, `rewind_or_match`, `rewind_to_anchor_c0`).
+  - `crates/uzu-engine/unit/engine/radix_cache_test.rs`: **4 passed; 0 failed** on Metal 4 + CPU (`3.35s`, including `gate3_20_turn_coding_session_with_retries_and_c0_rewind` verifying bit-exact 20-turn session with 3 mid-session tool-call retries and `< 5 ms` `Anchor C0` rewind).
+
 ---
 
 ## 3. What Is Pending (Step-by-Step Plan to Finish)
 
-### Immediate First Step on Resume: Start Phase 3
-Phase 0 (Gate 0), Phase 1 (Gate 1), and Phase 2 (Gate 2) are verified and passing on Metal 4 + CPU. Proceed directly to Phase 3 below.
+### Immediate First Step on Resume: Start Phase 4
+Phases 0–3 (Gates 0–3) are committed and verified on Metal 4 + CPU. Proceed directly to Phase 4 below.
 
 ---
 
@@ -170,4 +184,4 @@ Phase 0 (Gate 0), Phase 1 (Gate 1), and Phase 2 (Gate 2) are verified and passin
 
 ## 4. Copy-Paste Prompt for Next Session
 
-> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phases 0–2 are complete and verified on Metal 4 + CPU. Begin implementing Phase 3 (Unified Radix Prefix Cache + Tiered Async FP32 DeltaNet Checkpoints), keeping all docs under `docs/m4-coder/` updated after each gate.
+> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phases 0–3 (Gates 0–3) are complete, committed, and verified on Metal 4 + CPU. Begin implementing Phase 4 (MoE LPT + 4-queue Metal ICB, PLE NVMe `mmap` + 256 MiB hot-bigram LRU + P-core prefetch, and MTP `blk.40` `K=3` zero-CPU-roundtrip loop), keeping all docs under `docs/m4-coder/` updated after each gate.

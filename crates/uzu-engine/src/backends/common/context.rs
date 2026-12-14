@@ -9,6 +9,9 @@ pub trait Context: Sized + Send + Sync {
 
     fn new() -> impl Future<Output = Result<Arc<Self>, <Self::Backend as Backend>::Error>> + Send;
 
+    /// Returns a cloned [`Arc`] handle to this context.
+    fn clone_arc(&self) -> Arc<Self>;
+
     fn device_name(&self) -> Option<&str>;
 
     fn create_command_buffer(

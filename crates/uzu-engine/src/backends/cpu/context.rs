@@ -40,6 +40,10 @@ impl Context for CpuContext {
         None
     }
 
+    fn clone_arc(&self) -> Arc<Self> {
+        self.weak_self.upgrade().expect("CpuContext Arc still alive")
+    }
+
     fn create_command_buffer(
         &self,
         _name: Option<&str>,

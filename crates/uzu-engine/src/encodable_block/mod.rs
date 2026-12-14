@@ -28,3 +28,7 @@ pub mod weight_matrix;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../unit/encodable_block/lfm3_qwen4_parity_test.rs"]
 mod lfm3_qwen4_parity_test;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../unit/encodable_block/state_snapshot_test.rs"]
+mod state_snapshot_test;

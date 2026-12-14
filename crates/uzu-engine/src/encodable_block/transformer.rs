@@ -11,9 +11,10 @@ use crate::{
         batch_topology::BatchTopology,
         embedding_table_disk::{self, SharedFiles},
         linear::InputRhtParameters,
-        mixer::MixerState,
+        mixer::{LayerStateSnapshot, MixerState},
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         residual::{ResidualEncodeError, ResidualHead, ResidualNewError, ResidualStream},
+        stream_op::ngram_injection::NGramSnapshot,
         transformer_layer::{StreamOpStates, TransformerLayer, TransformerLayerError},
     },
     safetensors::ParameterTree,
@@ -273,6 +274,14 @@ impl LayerSchedule {
     }
 }
 
+/// CPU-side snapshot of an entire [`TransformerState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransformerSnapshot {
+    pub context_length: u32,
+    pub layers: Vec<LayerStateSnapshot>,
+    pub stream_ops: Vec<Option<NGramSnapshot>>,
+}
+
 pub struct TransformerState<B: Backend> {
     /// referenced by [`StateId`]s.
     states: Box<[Box<dyn MixerState<B>>]>,
@@ -303,6 +312,80 @@ impl<B: Backend> TransformerPass<B> {
 impl<B: Backend> TransformerState<B> {
     pub fn context_length(&self) -> u32 {
         self.context_length
+    }
+
+    /// Updates the tracked context length after per-layer GPU checkpoint restore / KV rewind.
+    pub fn set_context_length(
+        &mut self,
+        context_length: u32,
+    ) {
+        self.context_length = context_length;
+    }
+
+    pub fn states(&self) -> &[Box<dyn MixerState<B>>] {
+        &self.states
+    }
+
+    pub fn states_mut(&mut self) -> &mut [Box<dyn MixerState<B>>] {
+        &mut self.states
+    }
+
+    pub fn stream_ops(&self) -> &[StreamOpStates<B>] {
+        &self.stream_ops
+    }
+
+    pub fn stream_ops_mut(&mut self) -> &mut [StreamOpStates<B>] {
+        &mut self.stream_ops
+    }
+
+    /// Captures a CPU-side snapshot of all owned layer states and stream ops.
+    pub fn snapshot_cpu(&self) -> Result<TransformerSnapshot, B::Error> {
+        let layers = self.states.iter().map(|state| state.snapshot_cpu()).collect::<Result<Vec<_>, _>>()?;
+        let stream_ops = self.stream_ops.iter().map(|ops| ops.snapshot_cpu()).collect::<Result<Vec<_>, _>>()?;
+        Ok(TransformerSnapshot {
+            context_length: self.context_length,
+            layers,
+            stream_ops,
+        })
+    }
+
+    /// Restores all layer states and stream ops from a CPU-side snapshot without unmapping sparse KV pages.
+    pub fn restore_cpu(
+        &mut self,
+        snapshot: &TransformerSnapshot,
+    ) -> Result<(), B::Error> {
+        self.rewind_to(snapshot, false)?;
+        Ok(())
+    }
+
+    /// Restores/rewinds all layer states and stream ops to `snapshot`, optionally unmapping freed sparse KV pages.
+    /// Returns the total number of physical sparse bytes reclaimed across all layers.
+    pub fn rewind_to(
+        &mut self,
+        snapshot: &TransformerSnapshot,
+        unmap_freed_sparse: bool,
+    ) -> Result<usize, B::Error> {
+        assert_eq!(self.states.len(), snapshot.layers.len(), "snapshot layer count mismatch");
+        assert_eq!(self.stream_ops.len(), snapshot.stream_ops.len(), "snapshot stream_op count mismatch");
+
+        let mut reclaimed_bytes = 0usize;
+        for (state, layer_snapshot) in self.states.iter_mut().zip(snapshot.layers.iter()) {
+            state.restore_cpu(layer_snapshot)?;
+            if unmap_freed_sparse
+                && let LayerStateSnapshot::Attention {
+                    context_length,
+                    rope_position,
+                    ..
+                } = layer_snapshot
+            {
+                reclaimed_bytes += state.rewind_kv(*context_length, *rope_position, true)?;
+            }
+        }
+        for (stream_op_states, op_snapshot) in self.stream_ops.iter_mut().zip(snapshot.stream_ops.iter()) {
+            stream_op_states.restore_cpu(op_snapshot.as_ref())?;
+        }
+        self.context_length = snapshot.context_length;
+        Ok(reclaimed_bytes)
     }
 
     pub fn prepare(
