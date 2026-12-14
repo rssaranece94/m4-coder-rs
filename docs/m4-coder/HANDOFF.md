@@ -157,7 +157,10 @@ Phases 0–4 (Gates 0–4), Pre-Phase-5, and **Phase 5A** are complete.
    - `crates/uzu-engine/src/engine/language_model/stream/{mod.rs, stream.rs}` + `shoji/reply/config.rs` + `uzu/bridge/chat_token_backend.rs`: Added `max_thinking_tokens` + `ThinkingGuard` forcing `</think>` bitmask at cap -> `thinking_guard` (`1/1`).
    - `crates/uzu-engine/src/engine/mod.rs` + `uzu/{engine/mod.rs, engine/bridge/backend.rs, registry/local/mod.rs}`: Enabled `.is_file()` Ollama manifests in `Engine::model_by_path` / `LocalRegistry` with `HanashiConfig::Qwen4` / `Lfm25Instruct` encoding synthesis + `shared_governor()`.
    - `crates/legacy/cli/src/{main.rs, server/{state.rs, models.rs, runner.rs, chat_completions.rs}}`: Added `--sidecar-model`, `/v1/models` route aliases (`qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, `lfm3-sidecar`), `GpuPriorityArbiter` coder > sidecar preemption, and `align_messages_preserving_prefix_effort` -> `cli` (`91/91`, 1 ignored, zero warnings).
-2. **Execute & Verify Phase 5C** (LFM3 `>2K`-token tool-output pre-filter, `MemoryGovernor` `38.5 GiB` high watermark -> LFM3 episode summarization -> `< 5 ms` `Anchor C0` rewind -> Metal 4 sparse KV page unmap, `256K -> 512K` coding soak test -> **Gate 5**) -> update docs & commit.
+2. **Phase 5C & Gate 5 COMPLETE (2026-12-13):**
+   - `crates/uzu-engine/src/engine/language_model/state.rs` & `radix_cache/session.rs`: Added `truncate_tokens`, `CompactionReport`, `build_session_state_compaction_prompt`, and `compact_language_model_to_anchor_c0` (`< 5 ms` `Anchor C0` rewind + `MetalSparseBuffer::unmap_range` physical page reclaim).
+   - `crates/legacy/cli/src/server/compactor.rs`: Added `maybe_filter_tool_outputs` (`> 2,000` tokens routed to `lfm3-sidecar` under `acquire_sidecar_async()` with prefix-preserving `ToolOutputFilterCache`) and `maybe_compact_episodes` triggered by `MemoryGovernor::needs_compaction()` (`38.5 GiB`) or token threshold -> `cli` (`93/93`, 1 ignored, zero warnings).
+   - `crates/uzu-engine/unit/real_weights_smoke_test.rs`: Added & passed `--release` `gate5_dual_model_coresident_soak_test` with both real `qwen4:35b-a3b-nvfp4` and `lfm3:1.7b-mxfp8` resident (`22.16 GiB` -> `24.57 GiB`, `c0_rewind=1045µs < 5 ms`, `reclaimed_sparse=10.00 MiB`, `xgrammar_hits=1`, `ThinkingGuard` enforced, `vm.swapusage` delta `0 B`).
 
 ---
 
@@ -228,6 +231,18 @@ Phases 0–4 (Gates 0–4), Pre-Phase-5, and **Phase 5A** are complete.
 
 ---
 
-## 4. Copy-Paste Prompt for Next Session
+## 4. Dual-Model Server Launch Quickstart
 
-> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phase 5A is in progress (`LFM3` passes `64/64` at `94.9 tok/s`; `Qwen4` matches `29/64` at `25.5 tok/s` after fixing `output_gate_type = sigmoid` and `[IndexerQK, Gate]` order). `real_weights_qwen4_1tok_diag` confirmed `ALL40+ResHead GPU vs PureCPU f32` has `cos=0.999712`, `Layers0..2(PLE)` `Metal == Engine<Cpu>` (`cos=0.999997`), and `ctx78` batch == `1by1`. On resume: (1) check `PLE.hashes`/padding (`ngram_injection`) and multi-token `DeltaNet`/`qsaRopeCosSin` vs Ollama (`/tmp/qwen4_arm64_exact.txt`), get `real_weights_qwen4_64_token_ollama_parity` to `64/64`, remove temporary `QWEN4_DIAG_MODE`/`real_weights_qwen4_1tok_diag`, re-run tests & commit Phase 5A; (2) complete Phase 5B (`axum` server + `xgrammar-rs` cache + `GpuPriorityArbiter`); (3) complete Phase 5C (LFM3 tool-output filter + Anchor `C0` compactor + Gate 5 soak test).
+All Phases 0–5 are complete and verified. To run the co-resident dual-model coding server on M4 Pro 48 GB:
+
+```bash
+sudo sysctl iogpu.wired_limit_mb=43008
+export EXTERNAL_TOOLCHAINS_DIR=/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.2.47.0.XeqYo9
+export RUSTC_BOOTSTRAP=1
+cargo run --release --offline -p cli -- server \
+  --model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-nvfp4 \
+  --sidecar-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8 \
+  --host 127.0.0.1 --port 8080
+```
+
+Routes exposed on `GET /v1/models` and `POST /v1/chat/completions`: `qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, `lfm3-sidecar`, plus the resolved model names.

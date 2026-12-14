@@ -52,6 +52,27 @@ pub struct PrefixResumePlan {
     pub restore_elapsed_us: u64,
 }
 
+/// Telemetry emitted after rewinding a live session to pinned `Anchor C0` for episode compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CompactionReport {
+    pub pre_compaction_tokens: u32,
+    pub anchor_c0_tokens: usize,
+    pub reclaimed_sparse_bytes: usize,
+    pub rewind_elapsed_us: u64,
+}
+
+/// Builds the deterministic `SESSION_STATE.md` summarization prompt used to compact completed
+/// coding episodes before rewinding Qwen4 back to `Anchor C0`.
+pub fn build_session_state_compaction_prompt(episodes_text: &str) -> String {
+    format!(
+        "Summarize the completed coding episodes into a concise SESSION_STATE.md block covering:\n\
+         - Modified files and key symbols\n\
+         - Verified tests and exact results\n\
+         - Open bugs, failing assertions, and next actions\n\n\
+         Episodes:\n{episodes_text}"
+    )
+}
+
 /// Coordinates [`UnifiedRadixCache`], [`TieredCheckpointManager`], and [`TransformerState`]
 /// across multi-turn coding sessions with mid-session retries and `Anchor C0` rewinds.
 pub struct HybridPrefixCoordinator<B: Backend> {
@@ -508,6 +529,26 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             reclaimed_sparse_bytes,
             restore_elapsed_us: start.elapsed().as_micros() as u64,
         })
+    }
+
+    /// Rewinds `lm_state` (including DeltaNet/ShortConv recurrent states, Attention KV, sparse KV
+    /// physical pages via `MetalSparseBuffer::unmap_range`, and tracked token history) directly
+    /// to pinned `Anchor C0`, returning a [`PrefixResumePlan`] and [`CompactionReport`].
+    pub fn compact_language_model_to_anchor_c0(
+        &mut self,
+        lm_state: &mut crate::engine::language_model::state::LanguageModelState<B>,
+        context: &B::Context,
+    ) -> Result<(PrefixResumePlan, CompactionReport), CheckpointError<B>> {
+        let pre_compaction_tokens = lm_state.transformer_state().context_length();
+        let plan = self.rewind_to_anchor_c0(lm_state.transformer_state_mut(), true, context)?;
+        lm_state.truncate_tokens(plan.restored_checkpoint_len);
+        let report = CompactionReport {
+            pre_compaction_tokens,
+            anchor_c0_tokens: plan.restored_checkpoint_len,
+            reclaimed_sparse_bytes: plan.reclaimed_sparse_bytes,
+            rewind_elapsed_us: plan.restore_elapsed_us,
+        };
+        Ok((plan, report))
     }
 }
 

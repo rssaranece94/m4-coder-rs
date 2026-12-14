@@ -25,7 +25,7 @@ use uzu::{
         },
     },
 };
-use uzu_engine::engine::governor::GpuPriorityArbiter;
+use uzu_engine::engine::governor::{GpuPriorityArbiter, MemoryGovernor};
 
 use crate::{
     common::thinking::ThinkingSupport,
@@ -36,6 +36,7 @@ use crate::{
             coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
             to_tool_call, tool_call_result_block, tool_parameter_types, withhold_stream_text,
         },
+        compactor::{CompactorConfig, ToolOutputFilterCache, maybe_compact_episodes, maybe_filter_tool_outputs},
         content_part::{OaiContentPart, deserialize_message_content},
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
         request_info::RequestInfo,
@@ -59,6 +60,9 @@ pub struct ChatState {
     pub coder: ChatModelSession,
     pub sidecar: Option<ChatModelSession>,
     pub arbiter: Option<GpuPriorityArbiter>,
+    pub governor: Option<Arc<MemoryGovernor>>,
+    pub tool_filter_cache: Arc<std::sync::Mutex<ToolOutputFilterCache>>,
+    pub compactor: CompactorConfig,
 }
 
 struct ResolvedRoute<'a> {
@@ -165,7 +169,7 @@ pub struct OaiMessage {
 }
 
 impl OaiMessage {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.content
             .iter()
             .filter_map(|part| match part {
@@ -551,6 +555,7 @@ fn requested_reasoning_effort(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_messages(
     request: &ChatCompletionRequest,
     thinking_support: ThinkingSupport,
@@ -1490,7 +1495,7 @@ pub async fn handle_chat_completions(
     };
     tracing::debug!("--> {} {} body={}", request_info.method, request_info.uri, log_body);
 
-    let request = match serde_json::from_str::<ChatCompletionRequest>(&body) {
+    let mut request = match serde_json::from_str::<ChatCompletionRequest>(&body) {
         Ok(request) => request,
         Err(error) => {
             tracing::info!("rejected: {error}");
@@ -1512,6 +1517,32 @@ pub async fn handle_chat_completions(
     let model = route.response_model;
     let created = request_info.created_at;
     let is_stream = request.stream.unwrap_or(false);
+    let arbiter = chat.arbiter.clone();
+    if !route.is_sidecar {
+        let filtered = maybe_filter_tool_outputs(
+            &mut request.messages,
+            chat.sidecar.as_ref(),
+            arbiter.as_ref(),
+            &chat.tool_filter_cache,
+            chat.compactor,
+        )
+        .await;
+        if filtered > 0 {
+            tracing::info!(filtered_tool_outputs = filtered, "compressed oversized tool outputs");
+        }
+        if maybe_compact_episodes(
+            &mut request.messages,
+            chat.sidecar.as_ref(),
+            arbiter.as_ref(),
+            chat.governor.as_deref(),
+            chat.compactor,
+        )
+        .await
+        .is_some()
+        {
+            tracing::info!("compacted older episodes into SESSION_STATE.md anchored at C0");
+        }
+    }
     let log = RequestLog::start(
         is_stream,
         request.messages.len(),
@@ -1551,7 +1582,6 @@ pub async fn handle_chat_completions(
     let parameter_types = tool_parameter_types(request.tools.as_deref());
 
     let id = request_info.id.as_str().to_owned();
-    let arbiter = chat.arbiter.clone();
     if is_stream {
         let session = Arc::clone(&target.session);
         let (sender, receiver) = mpsc::unbounded_channel::<Event>();

@@ -13,7 +13,10 @@ pub use checkpoints::{
     DEFAULT_GOVERNOR_MODEL_ID, DEFAULT_HOT_GPU_SLOTS, DEFAULT_STAGING_RING_SLOTS, HotCheckpointLease,
     TieredCheckpointConfig, TieredCheckpointManager, buffers_as_refs,
 };
-pub use session::{HybridCheckpointRecord, HybridPrefixCoordinator, PrefixResumePlan};
+pub use session::{
+    CompactionReport, HybridCheckpointRecord, HybridPrefixCoordinator, PrefixResumePlan,
+    build_session_state_compaction_prompt,
+};
 pub use tree::{
     CheckpointAnchorKind, CheckpointId, DEFAULT_RADIX_BLOCK_TOKENS, RadixCacheStats, RadixMatch, RadixNode,
     RadixNodeId, UnifiedRadixCache,

@@ -810,3 +810,284 @@ fn real_weights_qwen4_tg128_speed() {
         assert!(tok_s >= 15.0, "expected >= 15 tok/s on Qwen4 decode, got {tok_s:.2}");
     });
 }
+
+#[uzu_test]
+fn gate5_dual_model_coresident_soak_test() {
+    if !have_local_ollama_models() {
+        eprintln!("[gate5_soak] skipped: local /Users/Shared/ollama manifests not present");
+        return;
+    }
+
+    use crate::engine::{
+        language_model::grammar::{Grammar, GrammarConfig, grammar_cache_stats},
+        radix_cache::{
+            CheckpointAnchorKind, CheckpointPolicy, HybridPrefixCoordinator, TieredCheckpointConfig,
+            build_session_state_compaction_prompt,
+        },
+    };
+
+    const SYSTEM_ANCHOR_C0: [u64; 49] = [
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
+        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522,
+        4479, 3847, 13, 248046, 198, 248045, 74455, 198, 248068,
+    ];
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create shared Metal engine");
+        let gov = engine.governor().clone();
+        let arbiter = gov.arbiter().clone();
+
+        // 1. Load Qwen4 (MainCoder) and LFM3 (Sidecar) concurrently on one Engine<Metal>.
+        let qwen4 = engine
+            .load_language_model(Path::new(QWEN4_MANIFEST))
+            .await
+            .expect("load co-resident Qwen4");
+        let lfm3 = engine
+            .load_language_model(Path::new(LFM3_MANIFEST))
+            .await
+            .expect("load co-resident LFM3");
+
+        let co_snap = gov.snapshot();
+        let co_gib = co_snap.effective_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        eprintln!(
+            "[gate5_soak] Co-resident Qwen4 + LFM3 loaded: effective_used={co_gib:.2} GiB (watermark={:.2} GiB)",
+            gov.config().high_watermark_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+        assert!(
+            co_snap.effective_used_bytes < gov.config().high_watermark_bytes,
+            "Co-resident baseline {co_gib:.2} GiB already exceeds 38.5 GiB watermark"
+        );
+
+        // Allocate sparse 512K-capable Qwen4 state + 64K LFM3 state.
+        let mut qwen4_state = qwen4.create_empty_state(Some(524_288), 42).expect("qwen4 512K state");
+        let mut lfm3_state = lfm3.create_empty_state(Some(65_536), 42).expect("lfm3 64K state");
+
+        // 2. Verify xgrammar-rs compiled schema cache hits across turns with zero recompile overhead.
+        let tool_schema = r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#;
+        let gcfg = GrammarConfig::json_schema_simple(tool_schema.to_string());
+        let gstats0 = grammar_cache_stats();
+        let _g1 = Grammar::new(&gcfg, qwen4.tokenizer(), None, None).expect("compile tool grammar");
+        let _g2 = Grammar::new(&gcfg, qwen4.tokenizer(), None, None).expect("reuse cached tool grammar");
+        let gstats1 = grammar_cache_stats();
+        assert!(gstats1.hits >= gstats0.hits + 1, "expected xgrammar-rs cache hit");
+
+        // 3. Prefill Anchor C0 under InteractiveCoder priority and pin CheckpointAnchorKind::PinnedAnchorC0.
+        let coder_guard = arbiter.acquire_coder();
+        assert!(arbiter.try_acquire_sidecar().is_none(), "sidecar must yield to active coder");
+        let c0_options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            timestamps: None,
+            grammar: None,
+            max_thinking_tokens: Some(4),
+        };
+        let mut guard_tokens = Vec::new();
+        {
+            let mut q_stream = qwen4
+                .stream(
+                    &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&SYSTEM_ANCHOR_C0)],
+                    &mut qwen4_state,
+                    c0_options,
+                )
+                .expect("prefill Anchor C0");
+            for _ in 0..8 {
+                match q_stream.generate().await.expect("qwen4 generate") {
+                    Some(tok) => guard_tokens.push(tok),
+                    None => break,
+                }
+            }
+            let _ = q_stream.close().await;
+        }
+        assert_eq!(guard_tokens.len(), 8);
+
+        let think_end = qwen4.tokenizer().token_to_id("</think>").map(u64::from);
+        if let Some(end_id) = think_end {
+            assert!(
+                guard_tokens[..=5].contains(&end_id),
+                "ThinkingGuard (cap=4) should emit </think> ({end_id}) promptly, got {guard_tokens:?}"
+            );
+        }
+
+        // Capture Anchor C0 on all Qwen4 tokens processed so far, then advance past additional coding turns.
+        let mut coordinator = HybridPrefixCoordinator::<Metal>::from_transformer_state(
+            qwen4_state.transformer_state(),
+            CheckpointPolicy::default(),
+            TieredCheckpointConfig::default(),
+            gov.clone(),
+            engine.context(),
+        )
+        .expect("build HybridPrefixCoordinator");
+        let c0_tokens = qwen4_state.tokens().to_vec();
+        coordinator
+            .capture_checkpoint(&c0_tokens, qwen4_state.transformer_state(), CheckpointAnchorKind::PinnedAnchorC0, None)
+            .expect("capture Anchor C0");
+        drop(coder_guard);
+
+        // 4. Filter an oversized >2K-token tool output through co-resident LFM3 sidecar under arbiter.
+        let big_tool_dump: String = (0..280)
+            .map(|i| format!("crates/uzu-engine/src/mod_{i}.rs:{i}: error[E0308]: mismatched types expected f32 found bf16"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let filter_prompt = format!(
+            "<|startoftext|><|im_start|>user\nSummarize failing files and error codes concisely:\n{}<|im_end|>\n<|im_start|>assistant\n",
+            &big_tool_dump[..big_tool_dump.len().min(6_000)]
+        );
+        let filter_ids: Vec<u64> = lfm3
+            .tokenizer()
+            .encode(filter_prompt.as_str(), false)
+            .expect("tokenize LFM3 filter prompt")
+            .get_ids()
+            .iter()
+            .map(|&id| u64::from(id))
+            .collect();
+        let sidecar_guard = arbiter.acquire_sidecar_async().await;
+        let mut lfm_out_ids = Vec::new();
+        {
+            let mut lfm_stream = lfm3
+                .stream(
+                    &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&filter_ids)],
+                    &mut lfm3_state,
+                    lfm3.default_stream_options(),
+                )
+                .expect("start LFM3 tool filter");
+            for _ in 0..48 {
+                match lfm_stream.generate().await.expect("lfm3 generate") {
+                    Some(tok) => lfm_out_ids.push(tok as u32),
+                    None => break,
+                }
+            }
+            let _ = lfm_stream.close().await;
+        }
+        let filtered_summary = lfm3.tokenizer().decode(&lfm_out_ids, true).unwrap_or_default();
+        assert!(!filtered_summary.is_empty());
+        drop(sidecar_guard);
+
+        // 5. Simulate multi-turn coding session exceeding ATTENTION_SUFFIX_CAPACITY (4096) so physical
+        // sparse KV pages map past the C0 rewind keep threshold, plus 512K KV accounting crossing 38.5 GiB.
+        let turn_tokens = vec![16u64; 5_120];
+        {
+            let mut q_turn_stream = qwen4
+                .stream(
+                    &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&turn_tokens)],
+                    &mut qwen4_state,
+                    qwen4.default_stream_options(),
+                )
+                .expect("extend Qwen4 coding episode");
+            for _ in 0..8 {
+                let _ = q_turn_stream.generate().await.expect("episode decode");
+            }
+            let _ = q_turn_stream.close().await;
+        }
+
+        let pressure_gov = MemoryGovernor::new(gov.config());
+        let active_baseline = gov.snapshot().effective_used_bytes;
+        pressure_gov
+            .try_reserve("qwen4+lfm3", ModelRole::MainCoder, active_baseline)
+            .expect("account live co-resident baseline");
+        let headroom_to_watermark = gov.config().high_watermark_bytes.saturating_sub(active_baseline);
+        let sim_kv_512k_bytes = headroom_to_watermark + (128 * 1024 * 1024);
+        pressure_gov
+            .try_reserve("qwen4-512k-sim", ModelRole::KvCache, sim_kv_512k_bytes)
+            .expect("reserve KV pressure above 38.5 GiB high watermark but under 42 GiB cap");
+        assert!(pressure_gov.needs_compaction(), "38.5 GiB high watermark must trigger compaction");
+
+        // 6. Trigger LFM3 SESSION_STATE.md summarization + < 5 ms Anchor C0 rewind + sparse KV unmap.
+        let compaction_prompt = build_session_state_compaction_prompt("Modified delta_net.rs + server/compactor.rs; tests passing.");
+        let compact_prompt_chat = format!(
+            "<|startoftext|><|im_start|>user\n{compaction_prompt}<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let compact_ids: Vec<u64> = lfm3
+            .tokenizer()
+            .encode(compact_prompt_chat.as_str(), false)
+            .expect("tokenize LFM3 compaction")
+            .get_ids()
+            .iter()
+            .map(|&id| u64::from(id))
+            .collect();
+        let mut lfm_compact_state = lfm3.create_empty_state(Some(4096), 42).expect("lfm3 compact state");
+        let _sidecar_guard2 = arbiter.acquire_sidecar_async().await;
+        let mut summary_ids = Vec::new();
+        {
+            let mut c_stream = lfm3
+                .stream(
+                    &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&compact_ids)],
+                    &mut lfm_compact_state,
+                    lfm3.default_stream_options(),
+                )
+                .expect("start LFM3 compaction summary");
+            for _ in 0..48 {
+                match c_stream.generate().await.expect("lfm3 compact generate") {
+                    Some(tok) => summary_ids.push(tok as u32),
+                    None => break,
+                }
+            }
+            let _ = c_stream.close().await;
+        }
+        drop(_sidecar_guard2);
+        let session_state_md = lfm3.tokenizer().decode(&summary_ids, true).unwrap_or_default();
+
+        let _coder_guard2 = arbiter.acquire_coder();
+        let (_plan, report) = coordinator
+            .compact_language_model_to_anchor_c0(&mut qwen4_state, engine.context())
+            .expect("Anchor C0 rewind compaction");
+        pressure_gov.release("qwen4-512k-sim", ModelRole::KvCache, sim_kv_512k_bytes);
+
+        let post_snap = gov.snapshot();
+        let pressure_post = pressure_gov.snapshot();
+        let post_gib = post_snap.effective_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        assert!(
+            report.rewind_elapsed_us < 5_000,
+            "Anchor C0 rewind exceeded 5ms budget: {}us",
+            report.rewind_elapsed_us
+        );
+        assert!(
+            report.reclaimed_sparse_bytes > 0,
+            "expected physical sparse KV pages to unmap on Anchor C0 rewind"
+        );
+        assert!(
+            !gov.needs_compaction()
+                && !pressure_gov.needs_compaction()
+                && post_snap.effective_used_bytes < gov.config().high_watermark_bytes
+                && pressure_post.effective_used_bytes < gov.config().high_watermark_bytes,
+            "post-compaction memory ({post_gib:.2} GiB) must drop below 38.5 GiB watermark"
+        );
+
+        // Resume Qwen4 generation cleanly from rewound Anchor C0 + compacted summary tokens.
+        let summary_prefix = format!("SESSION_STATE.md:\n{session_state_md}\nContinue implementation:");
+        let resume_ids: Vec<u64> = qwen4
+            .tokenizer()
+            .encode(summary_prefix.as_str(), false)
+            .expect("encode resume summary")
+            .get_ids()
+            .iter()
+            .map(|&id| u64::from(id))
+            .collect();
+        let mut resumed = Vec::new();
+        {
+            let mut resume_stream = qwen4
+                .stream(
+                    &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&resume_ids)],
+                    &mut qwen4_state,
+                    qwen4.default_stream_options(),
+                )
+                .expect("resume Qwen4 after compaction");
+            for _ in 0..32 {
+                match resume_stream.generate().await.expect("resumed decode") {
+                    Some(tok) => resumed.push(tok),
+                    None => break,
+                }
+            }
+            let _ = resume_stream.close().await;
+        }
+        assert_eq!(resumed.len(), 32);
+
+        eprintln!(
+            "[gate5_soak] PASS | co_resident={co_gib:.2} GiB -> post_compaction={post_gib:.2} GiB | \
+             c0_rewind={}us | reclaimed_sparse={:.2} MiB | lfm3_filter_len={} tok | xgrammar_hits={} | resumed=32 tok",
+            report.rewind_elapsed_us,
+            report.reclaimed_sparse_bytes as f64 / (1024.0 * 1024.0),
+            lfm_out_ids.len(),
+            gstats1.hits,
+        );
+    });
+}

@@ -33,6 +33,13 @@ impl<B: Backend> LanguageModelState<B> {
         &self.tokens
     }
 
+    pub fn truncate_tokens(
+        &mut self,
+        len: usize,
+    ) {
+        self.tokens.truncate(len);
+    }
+
     pub fn set_sampling_seed(
         &mut self,
         sampling_seed: u64,

@@ -17,6 +17,7 @@ use crate::{
         chat_completions::{
             CODER_DEEP_MODEL, CODER_DEFAULT_MODEL, CODER_FAST_MODEL, ChatModelSession, SIDECAR_MODEL_ALIAS,
         },
+        compactor::{CompactorConfig, ToolOutputFilterCache},
         handle_chat_completions, handle_decisions, handle_models, handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
     },
@@ -152,7 +153,8 @@ pub async fn run_server(
         } else {
             None
         };
-        let arbiter = engine.shared_governor().await.map(|gov| gov.arbiter().clone());
+        let governor = engine.shared_governor().await;
+        let arbiter = governor.as_ref().map(|gov| gov.arbiter().clone());
         let state = ChatState {
             coder: ChatModelSession {
                 model_name: model_name.clone(),
@@ -162,6 +164,9 @@ pub async fn run_server(
             },
             sidecar,
             arbiter,
+            governor,
+            tool_filter_cache: Arc::new(std::sync::Mutex::new(ToolOutputFilterCache::default())),
+            compactor: CompactorConfig::default(),
         };
         let rocket = rocket
             .manage(state)
