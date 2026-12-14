@@ -1,6 +1,6 @@
-# uzu
+# uzu (`m4-coder-rs` Fork)
 
-A high-performance inference engine for AI models.
+A high-performance inference engine for AI models, enhanced in this fork for concurrent dual-model local coding workflows on Apple Silicon (Metal GPU + Apple Neural Engine).
 
 [![Qwen4 35B A3B output speed, input speed and memory on Apple M5 Max](docs/images/benchmarks/qwen4-35b-a3b-m5-max.png)](https://trymirai.com/models/trymirai-qwen4-35b-a3b-m?device=macos-m5-max)
 
@@ -11,7 +11,28 @@ A high-performance inference engine for AI models.
 
 </details>
 
-For more benchmarks details, see [trymirai.com/metrics](https://trymirai.com/metrics).
+For more upstream benchmark details, see [trymirai.com/metrics](https://trymirai.com/metrics).
+
+## Fork Enhancements (`m4-coder-rs`)
+
+This fork extends `uzu` to run a primary coding model and a background sidecar model simultaneously across Apple Silicon's GPU and Neural Engine, tailored for agentic coding setups (such as Hermes Agent):
+
+- **Apple Neural Engine (ANE) Prefill Coprocessor (`--features ane`, `--enable-ane-lfm3`):** Offloads LFM3-1.7B batched prompt prefill (32+ tokens) to the ANE using FP16 IOSurface weights (24 layers, ~2.8 GiB, 15 compiled Orion buckets), keeping the Metal GPU idle (`< 0.14 W`) during large sidecar prefills.
+- **Exact ANE → Metal State Handoff:** Exports raw projected `[K, V]` rows (compacted from QKVG) and chronological gated short-convolution states directly into Metal's sparse quantized KV cache and conv buffers for `B=1` decode. Verified at **16/16 exact greedy decode token parity** and **0.999793 prefill-logit cosine** against pure Metal on real weights.
+- **Concurrent Dual-Model Serving (`--sidecar-model`):** Serves a primary model (e.g., Qwen4-35B-A3B NVFP4) alongside a dedicated sidecar route (`lfm3-sidecar`) on independent HTTP model lanes. Primary and sidecar requests execute in parallel across GPU and ANE without blocking on a shared priority arbiter, while same-model requests remain serialized per session and background tasks retain priority-aware scheduling.
+- **DFlash 2 Speculative Decoding (`--drafter-model`):** Supports speculative drafting on Metal GPU for Qwen4-35B-A3B (averaging >2 tokens/pass in live server runs).
+- **Local Ollama Manifest Loading & Prefix Caching:** Loads local Ollama model manifests directly (`nvfp4`, `mxfp8`, and drafter checkpoints) with server-side prefix caching enabled.
+- **Sampling Stability Fixes:** Clamped Metal Gumbel RNG (`rng.h`) to strictly open `(0, 1)` to prevent Token ID `0` collapse, and resolved omitted OpenAI `/v1/chat/completions` sampling fields to safe defaults (`temperature: 0.7`, `top_p: 0.95`) while preserving explicit parameters and `temperature: 0.0` greedy decoding.
+
+### Observed M4 Pro Concurrent Overlap (GPU + ANE)
+
+Measured on an Apple M4 Pro (48 GB unified RAM, 20-core GPU) running `qwen4/35b-a3b-nvfp4` + DFlash 2 (256-token decode) and `lfm3/1.7b-mxfp8` (2,655-token prefill + 128-token decode) via `/v1/chat/completions`:
+
+| Metric | Serialized | Concurrent (GPU + ANE) | Improvement |
+|---|---|---|---|
+| **Total wall time (both jobs)** | `19.51 s` | **`14.61 s`** | **-4.90 s (-25%)** |
+| **LFM3 standalone ANE prefill** | — | `323.5 tok/s` (`522–909 mW` ANE, `< 140 mW` GPU) | GPU kept free |
+| **Simultaneous GPU + ANE overlap** | `0 ms` | **~11,700 ms** (`2.6–9.1 W` GPU + `163–573 mW` ANE) | True hardware overlap |
 
 ## Mirai Quantization
 
@@ -36,11 +57,13 @@ We designed our quantization format with the goal of maximising decode performan
 
 ## Installation
 
-Install the Mirai app together with `mirai`, the uzu command line tool, using [Homebrew](https://formulae.brew.sh/cask/mirai#default). It needs an Apple Silicon Mac with macOS 27 Golden Gate or newer:
+Install the upstream Mirai app together with `mirai`, the uzu command line tool, using [Homebrew](https://formulae.brew.sh/cask/mirai#default). It needs an Apple Silicon Mac with macOS 27 Golden Gate or newer:
 
 ```bash
 brew install --cask mirai
 ```
+
+To use this fork's ANE offload, dual-model concurrency, and speculative decoding enhancements, build the CLI from source with `--features ane` (see [Development](#development)).
 
 Run `mirai` to browse, download, and chat with models. Preselect a model with `--model`, passing its identifier or repository id:
 
@@ -54,7 +77,7 @@ If the model is not downloaded yet, `mirai` starts downloading it automatically.
 <summary><b>Server</b></summary>
 <blockquote>
 
-`mirai server` runs an OpenAI-compatible HTTP server:
+`mirai server` (or the locally built `cli server` binary) runs an OpenAI-compatible HTTP server:
 
 ```bash
 mirai server --model trymirai/Qwen3.8-27B-M
@@ -66,16 +89,34 @@ The model is loaded on startup (and downloaded first if needed). By default the 
 mirai server --model trymirai/Qwen3.8-27B-M --host 0.0.0.0 --port 8080
 ```
 
-It exposes the following endpoints, available both at the root and under `/v1`:
+### Dual-Model, Speculative Decoding & ANE Offload
 
-- `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, and `seed`. Requests without a `seed` use the one passed with `--seed`, or a random one.
-- `GET /v1/models` — lists the loaded model.
+Run a primary coding model with a speculative drafter alongside an ANE-offloaded sidecar model on the same endpoint:
 
 ```bash
-curl http://127.0.0.1:8000/v1/chat/completions \
+./target/release/cli server \
+  --model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-nvfp4 \
+  --drafter-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4 \
+  --sidecar-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8 \
+  --enable-ane-lfm3 \
+  --host 127.0.0.1 \
+  --port 8080
+```
+
+- `--drafter-model` — attaches a speculative drafter (such as DFlash 2) to accelerate primary decode.
+- `--sidecar-model` — loads a second model exposed under the `lfm3-sidecar` alias on an independent concurrent request lane.
+- `--enable-ane-lfm3` — routes fresh LFM3 sidecar prefills (`>= 32` tokens) through the Apple Neural Engine and hands off KV/convolution state to Metal for decode (requires building with `--features ane`).
+
+It exposes the following endpoints, available both at the root and under `/v1`:
+
+- `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, and `seed` (omitted `temperature`/`top_p` resolve to `0.7` / `0.95`; `temperature: 0.0` runs greedy decoding). Requests without a `seed` use the one passed with `--seed`, or a random one.
+- `GET /v1/models` — lists the loaded primary and sidecar models.
+
+```bash
+curl [http://127.0.0.1:8080/v1/chat/completions](http://127.0.0.1:8080/v1/chat/completions) \
     -H "Content-Type: application/json" \
     -d '{
-        "model": "trymirai/Qwen3.8-27B-M",
+        "model": "lfm3-sidecar",
         "messages": [{"role": "user", "content": "Hello!"}],
         "stream": true
     }'
@@ -103,7 +144,7 @@ The request body has a `state` string and a `questions` object that maps your qu
 - `score` — rates on a scale. `criteria` lists 2 to 10 distinct levels from lowest to highest. The answer `score` is the expected level index, with a probability for each level index and a `legend` mapping indices to levels.
 
 ```bash
-curl http://127.0.0.1:8000/v1/systemone \
+curl [http://127.0.0.1:8000/v1/systemone](http://127.0.0.1:8000/v1/systemone) \
     -H "Content-Type: application/json" \
     -d '{
         "state": "The headphones arrived a day early and sound amazing. The battery lasts all week, and I have already recommended them to two friends.",
@@ -174,7 +215,7 @@ Add the dependency:
 
 ```toml
 [dependencies]
-uzu = { git = "https://github.com/trymirai/uzu", branch = "main", package = "uzu" }
+uzu = { git = "[https://github.com/trymirai/uzu](https://github.com/trymirai/uzu)", branch = "main", package = "uzu" }
 ```
 
 Run the code below:
@@ -279,7 +320,7 @@ Add the dependency:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/trymirai/uzu.git", from: "0.7.14")
+    .package(url: "[https://github.com/trymirai/uzu.git](https://github.com/trymirai/uzu.git)", from: "0.7.14")
 ]
 ```
 
@@ -420,7 +461,7 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/") {
+        maven("[https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/](https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/)") {
             content {
                 includeGroup("org.rustls")
             }
@@ -490,7 +531,7 @@ Everything from model downloading to inference configuration is handled automati
 
 ## Development
 
-`uzu` is a Rust crate with bindings for Swift and Kotlin ([uniffi-rs](https://github.com/mozilla/uniffi-rs)), Python ([pyo3](https://github.com/PyO3/pyo3)) and TypeScript ([napi-rs](https://github.com/napi-rs/napi-rs)). It runs on Metal, Vulkan (experimental) and CPU.
+`uzu` is a Rust crate with bindings for Swift and Kotlin ([uniffi-rs](https://github.com/mozilla/uniffi-rs)), Python ([pyo3](https://github.com/PyO3/pyo3)) and TypeScript ([napi-rs](https://github.com/napi-rs/napi-rs)). It runs on Metal, Apple Neural Engine (LFM3 prefill offload in this fork), Vulkan (experimental), and CPU.
 
 `cargo tools` covers setup, builds, tests and examples for every language:
 
@@ -501,6 +542,20 @@ cargo tools build rust --targets apple
 cargo tools test python
 cargo tools example swift chat
 cargo run --release -p cli               # the CLI from source, same arguments as mirai
+```
+
+### Building & Testing with ANE Offload (Apple Silicon)
+
+```bash
+# Release build with ANE LFM3 prefill coprocessor enabled
+# (Set EXTERNAL_TOOLCHAINS_DIR if using a standalone Apple Metal toolchain cryptex)
+RUSTC_BOOTSTRAP=1 cargo build --release -p cli --features ane
+
+# Run ANE -> Metal KV/conv state handoff parity test (16/16 greedy token parity)
+RUSTC_BOOTSTRAP=1 cargo test -p uzu-engine --features ane gate6c_live_stream_ane_prefill_metal_decode_parity -- --nocapture
+
+# Run dual-model primary/sidecar concurrency regression test
+RUSTC_BOOTSTRAP=1 cargo test -p cli --features ane primary_and_sidecar_requests_start_on_independent_model_lanes -- --nocapture
 ```
 
 <details>
@@ -519,7 +574,7 @@ On Linux, `nix develop` provides everything but the GPU driver.
 
 ## Troubleshooting
 
-If you experience any problems, please contact us via [Discord](https://discord.com/invite/trymirai) or [email](mailto:contact@getmirai.co).
+If you experience any problems with upstream `uzu`, please contact Mirai via [Discord](https://discord.com/invite/trymirai) or [email](mailto:contact@getmirai.co). For issues specific to the ANE coprocessor, dual-model server lanes, or speculative drafter integration, open an issue in this fork.
 
 ## License
 
