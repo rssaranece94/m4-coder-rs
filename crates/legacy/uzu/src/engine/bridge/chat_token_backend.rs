@@ -31,6 +31,7 @@ use uzu_engine::{
     engine::{
         Engine,
         language_model::{LanguageModel, stream::LanguageModelInput},
+        radix_cache::{CheckpointPolicy, HybridPrefixCoordinator, TieredCheckpointConfig},
     },
 };
 
@@ -123,10 +124,28 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                     seed,
                 } => *seed as u64,
             };
-            self.model
+            let value = self
+                .model
                 .create_empty_state(self.max_context_length, sampling_seed)
-                .map_err(|err| ShojiBackendError::from(err.to_string()))
-                .map(|state| Box::new(UzuChatTokenBackendInstanceState::new(state, sampling_seed)) as Box<dyn State>)
+                .map_err(|err| ShojiBackendError::from(err.to_string()))?;
+            let mut checkpoint_policy = CheckpointPolicy::default();
+            // The live serving path pins C0 only when Nagare supplies the renderer-derived
+            // stable-prefix boundary. Do not guess an approximate 512-token anchor if it cannot.
+            checkpoint_policy.auto_anchor_c0 = false;
+            let coordinator = HybridPrefixCoordinator::from_transformer_state(
+                value.transformer_state(),
+                checkpoint_policy,
+                TieredCheckpointConfig::default(),
+                Arc::clone(self.engine.governor()),
+                self.engine.context().as_ref(),
+            )
+            .map_err(|error| ShojiBackendError::from(error.to_string()))?;
+            Ok(Box::new(UzuChatTokenBackendInstanceState::new(
+                value,
+                coordinator,
+                Arc::clone(self.engine.context()),
+                sampling_seed,
+            )) as Box<dyn State>)
         })
     }
 
@@ -190,6 +209,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         options.sampling_method = sampling_method;
         options.grammar = grammar;
         options.max_thinking_tokens = config.max_thinking_tokens;
+        options.anchor_c0_tokens = input.anchor_c0_tokens;
 
         let mut model_input = Vec::<LanguageModelInput>::new();
         let images = match scale_images(&self.model, &input.images) {
@@ -219,7 +239,8 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
             }
         }
 
-        let stream = match self.model.stream(&model_input, model_state, options) {
+        let coordinator = &mut state.coordinator;
+        let stream = match self.model.stream_with_prefix_coordinator(&model_input, model_state, coordinator, options) {
             Ok(stream) => stream,
             Err(err) => {
                 return Box::pin(NoMetricsStream::new(error_to_stream_output(stream_error_to_backend_error(err))));

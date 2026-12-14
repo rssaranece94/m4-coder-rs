@@ -9,9 +9,7 @@ use crate::{
         Backend, CommandBuffer, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
     },
     encodable_block::{
-        mixer::LayerStateSnapshot,
-        stream_op::ngram_injection::NGramSnapshot,
-        transformer::TransformerState,
+        mixer::LayerStateSnapshot, stream_op::ngram_injection::NGramSnapshot, transformer::TransformerState,
     },
     engine::{
         governor::MemoryGovernor,
@@ -81,6 +79,7 @@ pub struct HybridPrefixCoordinator<B: Backend> {
     policy: CheckpointPolicy,
     records: HashMap<CheckpointId, HybridCheckpointRecord>,
     anchor_c0_id: Option<CheckpointId>,
+    branch_pending: bool,
     next_checkpoint_id: u64,
 }
 
@@ -110,12 +109,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         let checkpoints = if layer_specs.is_empty() {
             None
         } else {
-            Some(TieredCheckpointManager::new(
-                context.clone_arc(),
-                governor,
-                layer_specs,
-                config,
-            )?)
+            Some(TieredCheckpointManager::new(context.clone_arc(), governor, layer_specs, config)?)
         };
 
         Ok(Self {
@@ -124,6 +118,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             policy,
             records: HashMap::new(),
             anchor_c0_id: None,
+            branch_pending: false,
             next_checkpoint_id: 1,
         })
     }
@@ -146,6 +141,19 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
     /// Returns the active [`CheckpointPolicy`].
     pub fn policy(&self) -> CheckpointPolicy {
         self.policy
+    }
+
+    /// Token length of the most recently captured checkpoint, if any.
+    pub fn latest_checkpoint_len(&self) -> Option<usize> {
+        self.records.values().map(|record| record.token_len as usize).max()
+    }
+
+    pub fn branch_pending(&self) -> bool {
+        self.branch_pending
+    }
+
+    pub fn mark_branch_pending(&mut self) {
+        self.branch_pending = true;
     }
 
     /// Returns the pinned `Anchor C0` [`CheckpointId`], if captured.
@@ -239,6 +247,9 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         if matches!(anchor, CheckpointAnchorKind::PinnedAnchorC0) {
             self.anchor_c0_id = Some(ckpt_id);
         }
+        if matches!(anchor, CheckpointAnchorKind::BranchJunction) {
+            self.branch_pending = false;
+        }
         self.next_checkpoint_id = self.next_checkpoint_id.wrapping_add(1);
         Ok(ckpt_id)
     }
@@ -257,7 +268,10 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         let radix_match = self.radix_cache.match_prefix(target_tokens);
 
         let Some(ckpt_id) = radix_match.nearest_checkpoint_id else {
-            let reclaimed_sparse_bytes = if state.context_length() > 0 {
+            // A cache match without a checkpoint is still useful: preserve the live
+            // recurrent state and let the caller replay from the matched prefix.
+            // Clearing to token zero here discarded reusable prefix work.
+            let reclaimed_sparse_bytes = if radix_match.matched_tokens == 0 && state.context_length() > 0 {
                 reset_state_to_empty(state, unmap_freed_sparse)?
             } else {
                 0
@@ -265,20 +279,13 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             return Ok(PrefixResumePlan {
                 matched_tokens: radix_match.matched_tokens,
                 restored_checkpoint_len: 0,
-                replay_start: 0,
+                replay_start: radix_match.matched_tokens,
                 reclaimed_sparse_bytes,
                 restore_elapsed_us: start.elapsed().as_micros() as u64,
             });
         };
 
-        self.restore_checkpoint_internal(
-            ckpt_id,
-            radix_match.matched_tokens,
-            state,
-            unmap_freed_sparse,
-            context,
-            start,
-        )
+        self.restore_checkpoint_internal(ckpt_id, radix_match.matched_tokens, state, unmap_freed_sparse, context, start)
     }
 
     /// Restores the pinned `Anchor C0` checkpoint directly from Tier 1 GPU memory and optionally
@@ -338,7 +345,8 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                 for layer_state in state.states() {
                     let (conv_bytes, _) = layer_state.recurrent_byte_sizes();
                     if conv_bytes > 0 {
-                        let (dst_pri, dst_sec) = dest_bufs.get_mut(rec_idx).ok_or(CheckpointError::LayerSpecMismatch)?;
+                        let (dst_pri, dst_sec) =
+                            dest_bufs.get_mut(rec_idx).ok_or(CheckpointError::LayerSpecMismatch)?;
                         let handled = layer_state
                             .snapshot_to_gpu(dst_pri, dst_sec.as_mut(), command_buffer)
                             .map_err(CheckpointError::Backend)?;
@@ -452,18 +460,10 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                 )
             });
 
-        let lease = self
-            .checkpoints
-            .as_ref()
-            .map(|manager| manager.get_or_promote(ckpt_id))
-            .transpose()?;
+        let lease = self.checkpoints.as_ref().map(|manager| manager.get_or_promote(ckpt_id)).transpose()?;
 
         let mut gpu_cb = if needs_gpu_copy {
-            Some(
-                context
-                    .create_command_buffer(Some("hybrid_ckpt_restore"), None)
-                    .map_err(CheckpointError::Backend)?,
-            )
+            Some(context.create_command_buffer(Some("hybrid_ckpt_restore"), None).map_err(CheckpointError::Backend)?)
         } else {
             None
         };
@@ -509,14 +509,15 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
 
         if let Some(cb) = gpu_cb {
             let pending = cb.end_encoding().submit();
+            // This method is synchronous and waits for GPU/offload completion. Async
+            // callers must invoke it from `tokio::task::spawn_blocking`.
             futures::executor::block_on(pending.wait_until_completed()).map_err(CheckpointError::Backend)?;
         }
         drop(lease);
 
-        for (stream_op_states, op_snapshot) in state.stream_ops_mut().iter_mut().zip(record.stream_op_snapshots.iter()) {
-            stream_op_states
-                .restore_cpu(op_snapshot.as_ref())
-                .map_err(CheckpointError::Backend)?;
+        for (stream_op_states, op_snapshot) in state.stream_ops_mut().iter_mut().zip(record.stream_op_snapshots.iter())
+        {
+            stream_op_states.restore_cpu(op_snapshot.as_ref()).map_err(CheckpointError::Backend)?;
         }
 
         let ckpt_len = record.token_len as usize;
@@ -574,9 +575,7 @@ fn reset_state_to_empty<B: Backend>(
             };
             layer_state.restore_cpu(&empty_snap).map_err(CheckpointError::Backend)?;
         } else {
-            reclaimed_bytes += layer_state
-                .rewind_kv(0, 0, unmap_freed_sparse)
-                .map_err(CheckpointError::Backend)?;
+            reclaimed_bytes += layer_state.rewind_kv(0, 0, unmap_freed_sparse).map_err(CheckpointError::Backend)?;
         }
     }
     let empty_ngram = NGramSnapshot {
@@ -587,9 +586,7 @@ fn reset_state_to_empty<B: Backend>(
     for stream_op_states in state.stream_ops_mut().iter_mut() {
         // Only layers with an NGramInjectionState accept a snapshot; probe by checking snapshot_cpu.
         if stream_op_states.snapshot_cpu().map_err(CheckpointError::Backend)?.is_some() {
-            stream_op_states
-                .restore_cpu(Some(&empty_ngram))
-                .map_err(CheckpointError::Backend)?;
+            stream_op_states.restore_cpu(Some(&empty_ngram)).map_err(CheckpointError::Backend)?;
         }
     }
     state.set_context_length(0);

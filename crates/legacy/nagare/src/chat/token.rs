@@ -23,7 +23,7 @@ use shoji::{
         model::{Checkpoint, Model},
         session::chat::{
             ChatConfig, ChatContentBlock, ChatMessage, ChatReplyConfig, ChatReplyFinishReason,
-            ChatReplySpeculatorStats, ChatReplyStats, ReplyEnergy,
+            ChatReplySpeculatorStats, ChatReplyStats, ChatRole, ReplyEnergy,
         },
     },
 };
@@ -48,13 +48,28 @@ pub struct Session {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     energy_recorder: EnergyRecorder,
     prefix_valid: bool,
+    rewind_replay_start: Option<usize>,
     cached_image_ids: Vec<ImageHash>,
     image_extra_tokens: usize,
     // Declared last: the model files stay in place until everything reading them is gone.
     _checkpoint: Option<Checkpoint>,
 }
 
+struct EmptyBackendState;
+impl State for EmptyBackendState {}
+
 impl Session {
+    pub(crate) fn take_backend_state(&mut self) -> Box<dyn State> {
+        std::mem::replace(&mut self.state, Box::new(EmptyBackendState))
+    }
+
+    pub(crate) fn put_backend_state(
+        &mut self,
+        state: Box<dyn State>,
+    ) {
+        self.state = state;
+    }
+
     pub async fn create_instance(
         backend: &dyn Backend,
         config: ChatConfig,
@@ -124,6 +139,7 @@ impl Session {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             energy_recorder: EnergyRecorder::new(_measure_energy),
             prefix_valid: true,
+            rewind_replay_start: None,
             cached_image_ids: Vec::new(),
             image_extra_tokens: 0,
             _checkpoint: checkpoint,
@@ -248,6 +264,7 @@ impl Session {
     async fn state_reset(&mut self) -> Result<(), ChatSessionError> {
         self.state = self.instance.state().await.map_err(ChatSessionError::from)?;
         self.image_extra_tokens = 0;
+        self.rewind_replay_start = None;
         Ok(())
     }
 
@@ -269,10 +286,21 @@ impl Session {
         let all_images: Vec<&[u8]> = ordered.iter().flat_map(|message| get_msg_images(message)).collect();
         let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
         let cached = self.encoding.state().tokens.clone();
+        if let Some(replay_start) = self.rewind_replay_start.take() {
+            let rendered_ids = self.build_tokens_input(messages)?;
+            if replay_start > rendered_ids.len() {
+                return Err(ChatSessionError::backend("checkpoint replay offset exceeds rendered input"));
+            }
+            self.input = Self::attach_images(pad, suffix_images, rendered_ids[replay_start..].to_vec())?;
+            self.cached_image_ids = image_hashes;
+            return Ok(replay_start);
+        }
         if cached_images_match
             && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
         {
             self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
+            let full_ids = self.encoding.state().tokens.iter().map(|token| u64::from(token.id)).collect::<Vec<_>>();
+            self.input.anchor_c0_tokens = self.stable_prefix_boundary(messages, &full_ids)?;
             self.cached_image_ids = image_hashes;
             return Ok(cached.len());
         }
@@ -281,6 +309,7 @@ impl Session {
         let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
         if cached_images_match && rendered_ids.starts_with(&cached_ids) {
             self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
+            self.input.anchor_c0_tokens = self.stable_prefix_boundary(messages, &rendered_ids)?;
             self.cached_image_ids = image_hashes;
             return Ok(cached_ids.len());
         }
@@ -298,8 +327,50 @@ impl Session {
         }
 
         self.input = Self::attach_images(pad, all_images.into_iter(), rendered_ids)?;
+        let full_ids = self.encoding.state().tokens.iter().map(|token| u64::from(token.id)).collect::<Vec<_>>();
+        self.input.anchor_c0_tokens = self.stable_prefix_boundary(messages, &full_ids)?;
         self.cached_image_ids = image_hashes;
         Ok(0)
+    }
+
+    pub async fn rewind_prefix(
+        &mut self,
+        messages: &[ChatMessage],
+    ) -> Result<Option<usize>, ChatSessionError> {
+        let ordered = self.encoding.ordered_messages(messages);
+        if ordered.iter().any(|message| get_msg_images(message).next().is_some()) {
+            return Ok(None);
+        }
+        let previous_messages = self.encoding.state().messages.clone();
+        let target_tokens = self.build_tokens_input(messages)?;
+        let target_tokens = target_tokens.into_iter().map(u64::from).collect::<Vec<_>>();
+        self.build_tokens_input(&previous_messages)?;
+        let state = self.take_backend_state();
+        let target_for_task = target_tokens.clone();
+        let (state, result) = tokio::task::spawn_blocking(move || {
+            let mut state = state;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(control) = state.as_mut().session_control() else {
+                    return Ok(None);
+                };
+                control.rewind_or_match(&target_for_task).map(Some)
+            }))
+            .map_err(|_| "backend prefix rewind panicked".to_string())
+            .and_then(|result| result);
+            (state, result)
+        })
+        .await
+        .map_err(|error| ChatSessionError::backend(format!("backend prefix rewind task failed: {error}")))?;
+        self.put_backend_state(state);
+        let Some(report) = result.map_err(ChatSessionError::backend)? else {
+            return Ok(None);
+        };
+        if report.restored_checkpoint_len == 0 && report.replay_start == 0 {
+            return Ok(None);
+        }
+        self.rewind_replay_start = Some(report.replay_start);
+        self.prefix_valid = true;
+        Ok(Some(report.replay_start))
     }
 
     fn build_tokens_input(
@@ -310,6 +381,32 @@ impl Session {
         self.encoding.encode(all_messages.to_vec()).map_err(ChatSessionError::backend)?;
         let all_tokens = self.encoding.state().tokens.iter().map(|token| token.id as u64).collect::<Vec<u64>>();
         Ok(all_tokens)
+    }
+
+    /// Finds the token boundary after all leading setup messages. A sentinel user turn is added
+    /// only to let chat templates that require a user message render the setup prefix; the token
+    /// common-prefix comparison stops before sentinel-specific content and returns the exact
+    /// corresponding offset in the actual rendered prompt.
+    fn stable_prefix_boundary(
+        &mut self,
+        messages: &[ChatMessage],
+        full_tokens: &[u64],
+    ) -> Result<Option<usize>, ChatSessionError> {
+        let stable_count = messages
+            .iter()
+            .take_while(|message| matches!(message.role, ChatRole::System {} | ChatRole::Developer {}))
+            .count();
+        if stable_count == 0 {
+            return Ok(None);
+        }
+        let mut stable = messages[..stable_count].to_vec();
+        stable.push(ChatMessage::user().with_text("__UZU_STABLE_PREFIX_SENTINEL__".into()));
+        let boundary = self.build_tokens_input(&stable).ok().map(|boundary_tokens| {
+            boundary_tokens.iter().zip(full_tokens).take_while(|(left, right)| left == right).count()
+        });
+        // Restore the encoding's full prompt state after the probe render.
+        self.build_tokens_input(messages)?;
+        Ok(boundary.filter(|&boundary| boundary > 0 && boundary < full_tokens.len()))
     }
 
     fn attach_images<'a>(
@@ -340,6 +437,7 @@ impl Session {
         Ok(StreamInput {
             tokens,
             images,
+            ..Default::default()
         })
     }
 

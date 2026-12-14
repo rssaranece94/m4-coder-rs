@@ -99,4 +99,34 @@ pub trait Instance: Send + Sync {
     fn peak_memory_usage(&self) -> Option<usize>;
 }
 
-pub trait State: Send + Sync + Any + 'static {}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionCompactionReport {
+    pub pre_compaction_tokens: u32,
+    pub anchor_c0_tokens: usize,
+    pub reclaimed_sparse_bytes: usize,
+    pub rewind_elapsed_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionRewindReport {
+    pub matched_tokens: usize,
+    pub restored_checkpoint_len: usize,
+    pub replay_start: usize,
+    pub reclaimed_sparse_bytes: usize,
+    pub restore_elapsed_us: u64,
+}
+
+pub trait SessionControl: Send + Sync {
+    fn current_token_count(&self) -> usize;
+    fn compact_to_anchor_c0(&mut self) -> Result<SessionCompactionReport, String>;
+    fn rewind_or_match(
+        &mut self,
+        target_tokens: &[u64],
+    ) -> Result<SessionRewindReport, String>;
+}
+
+pub trait State: Send + Sync + Any + 'static {
+    fn session_control(&mut self) -> Option<&mut dyn SessionControl> {
+        None
+    }
+}

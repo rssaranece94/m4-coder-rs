@@ -627,6 +627,7 @@ fn real_weights_lfm3_64_token_ollama_parity() {
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
+            anchor_c0_tokens: None,
         };
         let mut stream = model
             .stream(
@@ -702,6 +703,7 @@ fn real_weights_qwen4_64_token_ollama_parity() {
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
+            anchor_c0_tokens: None,
         };
         let mut stream = model
             .stream(
@@ -781,6 +783,7 @@ fn real_weights_qwen4_tg128_speed() {
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
+            anchor_c0_tokens: None,
         };
         let mut stream = model
             .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)], &mut state, options)
@@ -886,6 +889,7 @@ fn gate5_dual_model_coresident_soak_test() {
             timestamps: None,
             grammar: None,
             max_thinking_tokens: Some(4),
+            anchor_c0_tokens: None,
         };
         let mut guard_tokens = Vec::new();
         {
@@ -1127,6 +1131,7 @@ fn real_weights_qwen4_profile_1tok() {
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,
+            anchor_c0_tokens: None,
             };
             let mut stream = model
                 .stream(
@@ -1151,6 +1156,7 @@ fn real_weights_qwen4_profile_1tok() {
                 timestamps: Some(sender),
                 grammar: None,
                 max_thinking_tokens: None,
+            anchor_c0_tokens: None,
             };
             let mut stream = model
                 .stream(
@@ -1266,6 +1272,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,
+            anchor_c0_tokens: None,
             };
             let mut stream = model
                 .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&prompt_ids)], &mut state, options)
@@ -1317,6 +1324,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
+            anchor_c0_tokens: None,
         };
         let mut stream64 = spec_model
             .stream(
@@ -1348,6 +1356,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
+            anchor_c0_tokens: None,
         };
         let mut stream128 = spec_model
             .stream(
@@ -1405,6 +1414,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
             timestamps: Some(crate::utils::timestamps::TimestampSender::from(tx)),
             grammar: None,
             max_thinking_tokens: None,
+            anchor_c0_tokens: None,
         };
         let mut stream_prof = spec_model
             .stream(
@@ -1740,6 +1750,7 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,
+            anchor_c0_tokens: None,
             }
         }
 
@@ -2252,6 +2263,7 @@ fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,
+            anchor_c0_tokens: None,
             };
             let _coder_guard = engine.governor().arbiter().acquire_coder();
             let mut stream = qwen4

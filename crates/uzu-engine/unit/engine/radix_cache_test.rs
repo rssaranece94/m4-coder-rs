@@ -115,10 +115,7 @@ fn radix_tree_hybrid_prefix_match_and_branch_junction() {
     // Explicit split_at_divergence creates a BranchJunction at 12000 without moving C2 upward.
     let split_match = tree.split_at_divergence(&trunk[..12_000]);
     assert_eq!(split_match.matched_tokens, 12_000);
-    assert_eq!(
-        tree.node(split_match.matched_node).and_then(|n| n.anchor),
-        Some(CheckpointAnchorKind::BranchJunction)
-    );
+    assert_eq!(tree.node(split_match.matched_node).and_then(|n| n.anchor), Some(CheckpointAnchorKind::BranchJunction));
     assert_eq!(tree.node(split_match.matched_node).and_then(|n| n.checkpoint_id), None);
     assert_eq!(split_match.nearest_checkpoint_id, Some(c1));
     assert_eq!(split_match.checkpoint_token_len, 8_192);
@@ -248,9 +245,13 @@ fn run_tiered_checkpoint_test<B: Backend>() {
     assert_eq!(config.staging_ring_slots, 2);
 
     {
-        let manager =
-            TieredCheckpointManager::<B>::new(Arc::clone(&context), Arc::clone(&governor), layer_specs.clone(), config.clone())
-                .expect("create tiered checkpoint manager");
+        let manager = TieredCheckpointManager::<B>::new(
+            Arc::clone(&context),
+            Arc::clone(&governor),
+            layer_specs.clone(),
+            config.clone(),
+        )
+        .expect("create tiered checkpoint manager");
 
         // Verify MemoryGovernor accounting matches 16 * slot_bytes under "deltanet_checkpoints".
         let expected_reserved = 16 * slot_bytes;
@@ -277,9 +278,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
             } else {
                 Some(CheckpointAnchorKind::PeriodicBoundary)
             };
-            let tier = manager
-                .save_checkpoint(CheckpointId(idx), anchor, &refs)
-                .expect("save checkpoint");
+            let tier = manager.save_checkpoint(CheckpointId(idx), anchor, &refs).expect("save checkpoint");
             assert_eq!(tier, CheckpointTier::HotGpu);
             expected_payloads.push((l0_pri, Some(l0_sec), l1_pri));
         }
@@ -344,10 +343,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
         let mut dst_l0_sec = create_buffer::<B, u8>(&context, 512);
         let mut dst_l1_pri = create_buffer::<B, u8>(&context, 1024);
         let restored_from = manager
-            .restore_into(
-                CheckpointId(2),
-                &mut [(&mut dst_l0_pri, Some(&mut dst_l0_sec)), (&mut dst_l1_pri, None)],
-            )
+            .restore_into(CheckpointId(2), &mut [(&mut dst_l0_pri, Some(&mut dst_l0_sec)), (&mut dst_l1_pri, None)])
             .expect("restore_into C2");
         assert_eq!(restored_from, CheckpointTier::ColdHost);
         assert_eq!(buffer_to_vec::<B, u8>(&context, &dst_l0_pri), expected_payloads[2].0);
@@ -363,10 +359,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
             .restore_host_snapshot(
                 CheckpointId(42),
                 Some(CheckpointAnchorKind::Frontier),
-                &[
-                    (snap_layers[0].0.as_slice(), snap_layers[0].1.as_deref()),
-                    (snap_layers[1].0.as_slice(), None),
-                ],
+                &[(snap_layers[0].0.as_slice(), snap_layers[0].1.as_deref()), (snap_layers[1].0.as_slice(), None)],
             )
             .expect("restore_host_snapshot");
         let captured = manager.capture_host_snapshot(CheckpointId(42)).expect("capture_host_snapshot");
@@ -376,12 +369,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
 
         // Verify MemoryGovernor blocks a second manager if wired limit would be exceeded.
         let tight_gov = MemoryGovernor::new(MemoryGovernorConfig::with_wired_limit_bytes(slot_bytes * 4));
-        let err = TieredCheckpointManager::<B>::new(
-            Arc::clone(&context),
-            Arc::clone(&tight_gov),
-            layer_specs,
-            config,
-        );
+        let err = TieredCheckpointManager::<B>::new(Arc::clone(&context), Arc::clone(&tight_gov), layer_specs, config);
         assert!(err.is_err());
         assert_eq!(tight_gov.snapshot().logical_reserved_bytes, 0);
     }
@@ -783,9 +771,10 @@ fn run_gate3_coding_session<B: Backend>(
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let transformer = runtime.block_on(async {
         let loader = ParameterLoader::<B>::new(weights_path, &context).await.expect("load synthetic safetensors");
-        let transformer = Transformer::new(DataType::BF16, DataType::BF16, None, config, None, &loader.tree(), &context)
-            .await
-            .unwrap_or_else(|e| panic!("construct Transformer failed: {e}"));
+        let transformer =
+            Transformer::new(DataType::BF16, DataType::BF16, None, config, None, &loader.tree(), &context)
+                .await
+                .unwrap_or_else(|e| panic!("construct Transformer failed: {e}"));
         loader.assert_all_tensors_read().expect("every synthetic tensor read");
         transformer
     });
@@ -837,6 +826,18 @@ fn run_gate3_coding_session<B: Backend>(
 
     let c0_id = coordinator.anchor_c0_id().expect("Anchor C0 captured");
     assert_eq!(coordinator.checkpoints().unwrap().tier_of(c0_id), Some(CheckpointTier::HotGpu));
+
+    // A shared prefix that diverges before C0 has no ancestor checkpoint. Matching
+    // it must not clear the existing live state to token zero.
+    let mut uncheckpointed_branch = c0_tokens[..2].to_vec();
+    uncheckpointed_branch.extend_from_slice(&make_token_stream(101, 2));
+    coordinator.radix_cache_mut().insert_prefix(&uncheckpointed_branch, Some(CheckpointAnchorKind::Frontier), None);
+    let no_checkpoint_plan = coordinator
+        .rewind_or_match(&uncheckpointed_branch, &mut state, true, &context)
+        .expect("matching prefix without checkpoint");
+    assert_eq!(no_checkpoint_plan.matched_tokens, uncheckpointed_branch.len());
+    assert_eq!(no_checkpoint_plan.restored_checkpoint_len, 0);
+    assert_eq!(state.context_length(), c0_tokens.len() as u32);
 
     // Also keep an independent clean state that only ever saw Anchor C0 for post-rewind verification.
     let mut c0_only_ref_state =
@@ -892,11 +893,7 @@ fn run_gate3_coding_session<B: Backend>(
             &session_tokens,
             None,
         );
-        assert_bf16_bit_exact(
-            &format!("Gate3 ({}) turn {turn}", B::NAME),
-            &ref_turn_out,
-            &session_turn_out,
-        );
+        assert_bf16_bit_exact(&format!("Gate3 ({}) turn {turn}", B::NAME), &ref_turn_out, &session_turn_out);
 
         // Mid-session tool-call retries diverging after turns 5, 11, and 16.
         if matches!(turn, 5 | 11 | 16) {
@@ -1034,9 +1031,7 @@ fn run_gate3_coding_session<B: Backend>(
     assert!(coordinator.radix_cache().stats().pinned_nodes >= 1);
 
     // 3. Rewind directly to Anchor C0 from Tier 1 GPU memory (zero cold re-prefill of C0).
-    let c0_plan = coordinator
-        .rewind_to_anchor_c0(&mut state, true, &context)
-        .expect("rewind_to_anchor_c0");
+    let c0_plan = coordinator.rewind_to_anchor_c0(&mut state, true, &context).expect("rewind_to_anchor_c0");
     assert_eq!(c0_plan.matched_tokens, 8);
     assert_eq!(c0_plan.restored_checkpoint_len, 8);
     assert_eq!(c0_plan.replay_start, 8);

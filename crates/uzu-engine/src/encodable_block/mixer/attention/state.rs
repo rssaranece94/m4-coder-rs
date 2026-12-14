@@ -468,8 +468,8 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
 
     fn rewind_kv(
         &mut self,
-        target_context_length: u32,
-        target_rope_position: u32,
+        mut target_context_length: u32,
+        mut target_rope_position: u32,
         unmap_freed_sparse: bool,
     ) -> Result<usize, B::Error> {
         assert!(
@@ -489,10 +489,11 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
                 capacity,
             );
         }
-        let current_prefix = self.cache.prefix_len();
         let target_prefix = self.cache.required_prefix_len(target_context_length);
         if let Some(indexer) = &mut self.indexer {
-            indexer.rewind(current_prefix, target_prefix);
+            let removed_suffix = indexer.rewind(target_prefix);
+            target_context_length = target_context_length.saturating_sub(removed_suffix);
+            target_rope_position = target_rope_position.saturating_sub(removed_suffix);
         }
         self.cache.context_length = target_context_length;
         self.cache.rope_position = target_rope_position;

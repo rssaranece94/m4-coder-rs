@@ -349,15 +349,20 @@ impl<B: Backend> IndexerCache<B> {
             return (Some(Vec::new()), self.unpooled_rope_coordinates.as_ref().map(|_| Vec::new()));
         }
         let key_bytes = unpooled_count * self.head_dim as usize * DataType::BF16.size_in_bytes();
-        let keys =
-            self.unpooled_keys.cpu_bytes().expect("IndexerCache unpooled_keys must be CPU-accessible for snapshot_cpu")
-                [..key_bytes]
-                .to_vec();
-        let rope = self.unpooled_rope_coordinates.as_ref().map(|buf| {
+        // Private GPU buffers cannot be copied to CPU synchronously here. Return
+        // no snapshot and let rewind snap to a complete compression boundary.
+        let Some(key_bytes_host) = self.unpooled_keys.cpu_bytes() else {
+            return (None, None);
+        };
+        if let Some(rope_buffer) = &self.unpooled_rope_coordinates
+            && rope_buffer.cpu_bytes().is_none()
+        {
+            return (None, None);
+        }
+        let keys = key_bytes_host[..key_bytes].to_vec();
+        let rope = self.unpooled_rope_coordinates.as_ref().and_then(|buf| {
             let rope_bytes = unpooled_count * 3 * size_of::<u32>();
-            buf.cpu_bytes().expect("IndexerCache unpooled_rope_coordinates must be CPU-accessible for snapshot_cpu")
-                [..rope_bytes]
-                .to_vec()
+            buf.cpu_bytes().map(|bytes| bytes[..rope_bytes].to_vec())
         });
         (Some(keys), rope)
     }
@@ -371,38 +376,27 @@ impl<B: Backend> IndexerCache<B> {
         if let Some(keys) = keys
             && !keys.is_empty()
         {
-            let dst = self
-                .unpooled_keys
-                .cpu_bytes_mut()
-                .expect("IndexerCache unpooled_keys must be CPU-accessible for restore_cpu");
-            dst[..keys.len()].copy_from_slice(keys);
+            if let Some(dst) = self.unpooled_keys.cpu_bytes_mut() {
+                dst[..keys.len()].copy_from_slice(keys);
+            }
         }
         if let (Some(rope), Some(buf)) = (rope, self.unpooled_rope_coordinates.as_mut())
             && !rope.is_empty()
         {
-            let dst = buf
-                .cpu_bytes_mut()
-                .expect("IndexerCache unpooled_rope_coordinates must be CPU-accessible for restore_cpu");
-            dst[..rope.len()].copy_from_slice(rope);
+            if let Some(dst) = buf.cpu_bytes_mut() {
+                dst[..rope.len()].copy_from_slice(rope);
+            }
         }
     }
 
     /// Validates/adjusts indexer state when rewinding without a snapshot.
     pub fn rewind(
         &mut self,
-        current_prefix_len: u32,
         target_prefix_len: u32,
-    ) {
-        if target_prefix_len % self.compression_ratio != 0 {
-            assert_eq!(
-                current_prefix_len / self.compression_ratio,
-                target_prefix_len / self.compression_ratio,
-                "cannot rewind IndexerCache across a compression_ratio ({}) boundary from {} to {} without snapshot",
-                self.compression_ratio,
-                current_prefix_len,
-                target_prefix_len,
-            );
-        }
+    ) -> u32 {
+        // Without a CPU snapshot, a partial compressed block cannot be restored.
+        // Rewind to the last complete compression boundary instead of asserting.
+        rewind_suffix_to_boundary(target_prefix_len, self.compression_ratio)
     }
 
     pub fn encode_accept(
@@ -436,5 +430,25 @@ impl<B: Backend> IndexerCache<B> {
                 ),
             }
         }
+    }
+}
+
+fn rewind_suffix_to_boundary(
+    target_prefix_len: u32,
+    compression_ratio: u32,
+) -> u32 {
+    let snapped_target = target_prefix_len / compression_ratio * compression_ratio;
+    target_prefix_len - snapped_target
+}
+
+#[cfg(test)]
+mod rewind_tests {
+    use super::rewind_suffix_to_boundary;
+    use uzu_engine_macros::uzu_test;
+
+    #[uzu_test]
+    fn rewind_across_compression_boundary_snaps_down_without_panicking() {
+        assert_eq!(rewind_suffix_to_boundary(11, 4), 3);
+        assert_eq!(rewind_suffix_to_boundary(12, 4), 0);
     }
 }

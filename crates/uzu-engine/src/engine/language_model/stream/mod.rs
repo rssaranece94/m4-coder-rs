@@ -33,6 +33,8 @@ pub struct LanguageModelStreamOptions {
     pub timestamps: Option<TimestampSender>,
     pub grammar: Option<Grammar>,
     pub max_thinking_tokens: Option<u32>,
+    /// Exact rendered token offset for the stable system/developer prefix to pin as Anchor C0.
+    pub anchor_c0_tokens: Option<usize>,
 }
 
 #[derive(Debug, Error)]
@@ -45,6 +47,8 @@ pub enum LanguageModelStreamError<B: Backend> {
     Decoder(#[from] DecoderError<B>),
     #[error("N-gram embedding read error: {0}")]
     NGramEmbeddingRead(#[source] std::io::Error),
+    #[error("Checkpoint error: {0}")]
+    Checkpoint(String),
     #[error("Grammar error: {0}")]
     Grammar(#[from] GrammarError),
     #[error("Trie accept error: {0}")]
@@ -67,6 +71,7 @@ impl<B: Backend> LanguageModel<B> {
             timestamps: trace::sender_from_env(),
             grammar: None,
             max_thinking_tokens: None,
+            anchor_c0_tokens: None,
         }
     }
 
@@ -77,5 +82,15 @@ impl<B: Backend> LanguageModel<B> {
         options: LanguageModelStreamOptions,
     ) -> Result<LanguageModelStream<'a, B>, LanguageModelStreamError<B>> {
         LanguageModelStream::new(self, input, state, options)
+    }
+
+    pub fn stream_with_prefix_coordinator<'a>(
+        &'a self,
+        input: &[LanguageModelInput<'_>],
+        state: &'a mut LanguageModelState<B>,
+        coordinator: &'a mut crate::engine::radix_cache::HybridPrefixCoordinator<B>,
+        options: LanguageModelStreamOptions,
+    ) -> Result<LanguageModelStream<'a, B>, LanguageModelStreamError<B>> {
+        LanguageModelStream::new_with_prefix_coordinator(self, input, state, Some(coordinator), options)
     }
 }

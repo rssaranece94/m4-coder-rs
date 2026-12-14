@@ -98,8 +98,8 @@ fn resolve_route<'a>(
             Some(sidecar) => Ok(ResolvedRoute {
                 target: sidecar,
                 response_model: SIDECAR_MODEL_ALIAS.to_string(),
-                default_effort: None,
-                default_thinking_budget: None,
+                default_effort: Some(ReasoningEffort::Disabled),
+                default_thinking_budget: Some(0),
                 is_sidecar: true,
             }),
             None => Err(("model_not_found", "lfm3-sidecar requested but no --sidecar-model is loaded".to_string())),
@@ -109,8 +109,8 @@ fn resolve_route<'a>(
             Ok(ResolvedRoute {
                 target: sidecar,
                 response_model: sidecar.model_name.clone(),
-                default_effort: None,
-                default_thinking_budget: None,
+                default_effort: Some(ReasoningEffort::Disabled),
+                default_thinking_budget: Some(0),
                 is_sidecar: true,
             })
         },
@@ -579,6 +579,9 @@ fn build_messages_with_default_effort(
     let mut messages = to_chat_messages(&request.messages);
     let requested = match requested_reasoning_effort(request)? {
         Some(pair) => Some(pair),
+        None if request.max_thinking_tokens.is_some_and(|budget| budget > 0) => {
+            Some((ReasoningEffort::Default, ReasoningSource::ReasoningEffort))
+        },
         None => route_default_effort.map(|effort| (effort, ReasoningSource::ReasoningEffort)),
     };
     if let Some((effort, source)) = requested {
@@ -683,7 +686,12 @@ fn build_reply_config_with_budget(
     route_default_budget: Option<u32>,
 ) -> Result<ChatReplyConfig, ResponseFormatError> {
     let config = build_reply_config(request)?;
-    let requested_effort = requested_reasoning_effort(request).ok().flatten().map(|(e, _)| e).or(route_default_effort);
+    let requested_effort = requested_reasoning_effort(request)
+        .ok()
+        .flatten()
+        .map(|(e, _)| e)
+        .or_else(|| request.max_thinking_tokens.filter(|budget| *budget > 0).map(|_| ReasoningEffort::Default))
+        .or(route_default_effort);
     let thinking_budget = request.max_thinking_tokens.or_else(|| {
         if supports_thinking(thinking_support) {
             requested_effort.and_then(thinking_budget_for_effort).or(route_default_budget)
@@ -964,12 +972,23 @@ async fn prepare_input(
     mut messages: Vec<ChatMessage>,
     prefix_cache: bool,
 ) -> Result<Vec<ChatMessage>, uzu::session::chat::ChatSessionError> {
-    if prefix_cache {
+    let checkpoint_rewound = session.take_checkpoint_rewound();
+    if prefix_cache || checkpoint_rewound {
         let current = session.messages().await;
         if !current.is_empty() {
             align_messages_preserving_prefix_effort(&mut messages, &current);
-            if messages.len() > current.len() && messages_have_prefix(&messages, &current) {
+            if prefix_cache && messages.len() > current.len() && messages_have_prefix(&messages, &current) {
                 return Ok(messages.split_off(current.len()));
+            }
+
+            let shared_count = (1..=messages.len().min(current.len()))
+                .take_while(|&count| messages_have_prefix(&messages[..count], &current[..count]))
+                .last()
+                .unwrap_or(0);
+            if shared_count > 0
+                && let Ok(Some(_)) = session.rewind_prefix(&messages, shared_count).await
+            {
+                return Ok(messages.split_off(shared_count));
             }
         }
     }
@@ -1512,6 +1531,7 @@ pub async fn handle_chat_completions(
         }
         if maybe_compact_episodes(
             &mut request.messages,
+            Some(target),
             chat.sidecar.as_ref(),
             arbiter.as_ref(),
             chat.governor.as_deref(),

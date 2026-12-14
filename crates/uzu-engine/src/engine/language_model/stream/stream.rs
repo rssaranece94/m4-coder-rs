@@ -32,6 +32,7 @@ use crate::{
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
+    engine::radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
     speculators::dflash_tfm::TreeDraft,
     trie,
     utils::{
@@ -120,6 +121,7 @@ struct StreamEnqueuer<'a, B: Backend> {
     metrics: TokenStreamMetrics,
     propose_trie: bool,
     thinking_guard: Option<ThinkingGuard>,
+    prefix_coordinator: Option<&'a mut HybridPrefixCoordinator<B>>,
 }
 
 enum GenerationJob<B: Backend> {
@@ -340,6 +342,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     fn new(
         model: &'a LanguageModel<B>,
         model_state: &'a mut LanguageModelState<B>,
+        prefix_coordinator: Option<&'a mut HybridPrefixCoordinator<B>>,
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
         let allocation_pool = model.engine.context.create_allocation_pool();
@@ -381,7 +384,73 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             metrics,
             propose_trie: true,
             thinking_guard,
+            prefix_coordinator,
         })
+    }
+
+    async fn capture_checkpoint_if_due(&mut self) -> Result<(), LanguageModelStreamError<B>> {
+        let state = &self.model_state.transformer_state;
+        let current_tokens = state.context_length() as usize;
+        let anchor = {
+            let Some(coordinator) = self.prefix_coordinator.as_ref() else {
+                return Ok(());
+            };
+            let has_c0 = coordinator.anchor_c0_id().is_some();
+            let last_checkpoint = coordinator.latest_checkpoint_len().unwrap_or(0);
+            coordinator.policy().classify_checkpoint(
+                has_c0,
+                last_checkpoint,
+                current_tokens,
+                coordinator.branch_pending(),
+            )
+        };
+        let Some(anchor) = anchor else {
+            return Ok(());
+        };
+        if current_tokens == 0 || current_tokens > self.model_state.tokens.len() {
+            return Ok(());
+        }
+
+        let tokens = &self.model_state.tokens[..current_tokens];
+        let mut command_buffer = self.start_recording("hybrid_checkpoint_capture")?;
+        let coordinator = self.prefix_coordinator.as_deref_mut().expect("prefix coordinator remains present");
+        coordinator
+            .capture_checkpoint(tokens, state, anchor, Some(&mut command_buffer))
+            .map_err(|error| LanguageModelStreamError::Checkpoint(error.to_string()))?;
+        let pending = command_buffer.end_encoding().submit();
+        wait(pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+        Ok(())
+    }
+
+    fn capture_anchor_c0(
+        coordinator: Option<&mut HybridPrefixCoordinator<B>>,
+        model_state: &LanguageModelState<B>,
+        token_boundary: usize,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), LanguageModelStreamError<B>> {
+        let state = model_state.transformer_state();
+        let actual_boundary = state.context_length() as usize;
+        if actual_boundary != token_boundary || model_state.tokens().len() < token_boundary {
+            return Err(LanguageModelStreamError::Checkpoint(format!(
+                "Anchor C0 boundary mismatch: expected {token_boundary}, state at {actual_boundary}, token history has {}",
+                model_state.tokens().len()
+            )));
+        }
+        let Some(coordinator) = coordinator else {
+            return Ok(());
+        };
+        if coordinator.anchor_c0_id().is_some() {
+            return Ok(());
+        }
+        coordinator
+            .capture_checkpoint(
+                &model_state.tokens()[..token_boundary],
+                state,
+                CheckpointAnchorKind::PinnedAnchorC0,
+                Some(command_buffer),
+            )
+            .map_err(|error| LanguageModelStreamError::Checkpoint(error.to_string()))?;
+        Ok(())
     }
 
     fn start_recording(
@@ -676,23 +745,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         // Only the last nonempty text chunk supplies logits for sampling.
         let mut last_chunks = prefill_token_chunks(last_tokens, batch_size, use_ngram_ramp);
-        let mut final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
+        let final_chunk = last_chunks.pop().expect("last_tokens is non-empty");
         let prefill_end = self.model_state.transformer_state.context_length() + total_input_length as u32;
-        let new_context_length = prefill_end - final_chunk.len() as u32;
-        self.model_state
-            .transformer_state
-            .prepare(new_context_length, max_batch_length as u32)
-            .map_err(LanguageModelStreamError::Backend)?;
-
-        let mut command_buffer = self.start_recording("prefill")?;
-        let mut pendings = Vec::with_capacity(number_of_batches);
-
-        command_buffer.debug_point(&format!(
-            "prefill at context {}, suffix {} ({} batches)",
-            self.model_state.transformer_state.context_length(),
-            total_input_length,
-            number_of_batches
-        ));
 
         let prefix_steps = prefill_parts
             .flat_map(|part| match part {
@@ -702,9 +756,63 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     .collect::<Vec<_>>(),
                 image => vec![image],
             })
-            .chain(last_chunks.into_iter().map(LanguageModelInput::Tokens));
+            .chain(last_chunks.into_iter().map(LanguageModelInput::Tokens))
+            .chain(once(LanguageModelInput::Tokens(final_chunk)));
 
+        // Split the initial prefill exactly at the renderer-provided stable-prefix boundary.
+        // Each step is accepted before its checkpoint is captured, so recurrent suffix markers
+        // have been cleared and the checkpoint contains no conversational tokens.
+        let initial_context = self.model_state.transformer_state.context_length() as usize;
+        let anchor_boundary = self
+            .options
+            .anchor_c0_tokens
+            .filter(|&boundary| initial_context == 0 && boundary > 0 && boundary < prefill_end as usize)
+            .filter(|_| {
+                self.prefix_coordinator.as_ref().is_some_and(|coordinator| coordinator.anchor_c0_id().is_none())
+            });
+        let mut scheduled_steps = Vec::new();
+        let mut consumed_tokens = initial_context;
         for step in prefix_steps {
+            match step {
+                LanguageModelInput::Tokens(tokens) => {
+                    let split_at = anchor_boundary
+                        .filter(|&boundary| boundary > consumed_tokens && boundary < consumed_tokens + tokens.len())
+                        .map(|boundary| boundary - consumed_tokens);
+                    if let Some(split_at) = split_at {
+                        scheduled_steps.push((LanguageModelInput::Tokens(&tokens[..split_at]), true));
+                        scheduled_steps.push((LanguageModelInput::Tokens(&tokens[split_at..]), false));
+                    } else {
+                        let capture_after = anchor_boundary == Some(consumed_tokens + tokens.len());
+                        scheduled_steps.push((LanguageModelInput::Tokens(tokens), capture_after));
+                    }
+                    consumed_tokens += tokens.len();
+                },
+                image @ LanguageModelInput::Image {
+                    ..
+                } => scheduled_steps.push((image, false)),
+            }
+        }
+        let Some((last_step, capture_after_last)) = scheduled_steps.pop() else {
+            return Err(LanguageModelStreamError::NoSeedToken);
+        };
+        let LanguageModelInput::Tokens(mut final_chunk) = last_step else {
+            return Err(VisionEncodeError::<B>::ImageAtEnd.into());
+        };
+        let new_context_length = prefill_end - final_chunk.len() as u32;
+        self.model_state
+            .transformer_state
+            .prepare(new_context_length, max_batch_length as u32)
+            .map_err(LanguageModelStreamError::Backend)?;
+        let mut command_buffer = self.start_recording("prefill")?;
+        let mut pendings = Vec::with_capacity(number_of_batches);
+        command_buffer.debug_point(&format!(
+            "prefill at context {}, suffix {} ({} batches)",
+            self.model_state.transformer_state.context_length(),
+            total_input_length,
+            number_of_batches
+        ));
+
+        for (step, capture_after) in scheduled_steps {
             match step {
                 LanguageModelInput::Tokens(chunk) => {
                     Self::prefill_tokens(
@@ -719,6 +827,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                         &mut command_buffer,
                         &mut pendings,
                     )?;
+                    if capture_after {
+                        Self::capture_anchor_c0(
+                            self.prefix_coordinator.as_deref_mut(),
+                            self.model_state,
+                            anchor_boundary.expect("capture boundary is set"),
+                            &mut command_buffer,
+                        )?;
+                    }
                     pendings.push(command_buffer.end_encoding().submit());
                     command_buffer = self.start_recording("prefill")?;
                 },
@@ -768,6 +884,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             &mut command_buffer,
             &mut pendings,
         )?;
+        if capture_after_last {
+            Self::capture_anchor_c0(
+                self.prefix_coordinator.as_deref_mut(),
+                self.model_state,
+                anchor_boundary.expect("capture boundary is set"),
+                &mut command_buffer,
+            )?;
+        }
         let batch_dim = BatchTopology::flat(final_chunk.len() as u32);
         let logits = decoder_output.logits.unwrap();
 
@@ -1490,7 +1614,17 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         model_state: &'a mut LanguageModelState<B>,
         options: LanguageModelStreamOptions,
     ) -> Result<Self, LanguageModelStreamError<B>> {
-        let mut submitter = StreamEnqueuer::new(model, model_state, options)?;
+        Self::new_with_prefix_coordinator(model, input, model_state, None, options)
+    }
+
+    pub fn new_with_prefix_coordinator(
+        model: &'a LanguageModel<B>,
+        input: &[LanguageModelInput<'_>],
+        model_state: &'a mut LanguageModelState<B>,
+        prefix_coordinator: Option<&'a mut HybridPrefixCoordinator<B>>,
+        options: LanguageModelStreamOptions,
+    ) -> Result<Self, LanguageModelStreamError<B>> {
+        let mut submitter = StreamEnqueuer::new(model, model_state, prefix_coordinator, options)?;
         let job = submitter.prefill(input)?;
 
         Ok(Self {
@@ -1535,6 +1669,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
                 self.emitting = Some((last_job, 0));
             } else {
                 let resolved = self.submitter.resolve_take(job).await?;
+                self.submitter.capture_checkpoint_if_due().await?;
                 self.emitting = Some((resolved, 0))
             }
         } else if let Some((mut queued, emitted_len)) = self.emitting.take() {
@@ -1564,6 +1699,7 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             // Important to keep `last_resolved` alive
             if let Some((last_resolved, new_job)) = queued_pass {
                 let resolved_new = self.submitter.resolve_take(new_job).await?;
+                self.submitter.capture_checkpoint_if_due().await?;
                 drop(last_resolved);
                 self.emitting = Some((resolved_new, 0))
             } else {

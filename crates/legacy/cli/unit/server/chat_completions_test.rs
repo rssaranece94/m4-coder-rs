@@ -119,6 +119,49 @@ fn any_levels() -> ThinkingSupport {
     }
 }
 
+#[test]
+fn sidecar_defaults_to_disabled_thinking_and_zero_budget() {
+    let req = request(r#"{"messages":[]}"#);
+    let messages = build_messages_with_default_effort(&req, any_levels(), Some(ReasoningEffort::Disabled))
+        .expect("default sidecar request is valid");
+    assert_eq!(messages[0].reasoning_effort(), Some(ReasoningEffort::Disabled));
+    let config = build_reply_config_with_budget(&req, any_levels(), Some(ReasoningEffort::Disabled), Some(0))
+        .expect("reply config is valid");
+    assert_eq!(config.max_thinking_tokens, Some(0));
+}
+
+#[test]
+fn sidecar_explicit_thinking_overrides_disabled_default() {
+    for (body, support) in [
+        (r#"{"messages":[{"role":"user","content":"hi"}],"enable_thinking":true}"#, ThinkingSupport::Toggle(false)),
+        (r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low"}"#, any_levels()),
+        (r#"{"messages":[{"role":"user","content":"hi"}],"max_thinking_tokens":12}"#, ThinkingSupport::Toggle(false)),
+    ] {
+        let req = request(body);
+        let messages = build_messages_with_default_effort(&req, support, Some(ReasoningEffort::Disabled))
+            .expect("explicit thinking override is valid");
+        assert!(messages.iter().all(|message| message.reasoning_effort() != Some(ReasoningEffort::Disabled)), "{body}");
+        let config = build_reply_config_with_budget(&req, support, Some(ReasoningEffort::Disabled), Some(0))
+            .expect("reply config is valid");
+        assert!(config.max_thinking_tokens.unwrap_or(0) > 0, "{body}");
+    }
+}
+
+#[test]
+fn qwen_route_default_efforts_remain_unchanged() {
+    let req = request(r#"{"messages":[]}"#);
+    for (effort, budget) in
+        [(ReasoningEffort::Low, 1024), (ReasoningEffort::High, 6144), (ReasoningEffort::XHigh, 16384)]
+    {
+        let messages =
+            build_messages_with_default_effort(&req, any_levels(), Some(effort)).expect("qwen route request is valid");
+        assert_eq!(messages[0].reasoning_effort(), Some(effort));
+        let config = build_reply_config_with_budget(&req, any_levels(), Some(effort), Some(budget))
+            .expect("reply config is valid");
+        assert_eq!(config.max_thinking_tokens, Some(budget));
+    }
+}
+
 fn messages_with_support(
     json: &str,
     thinking_support: ThinkingSupport,

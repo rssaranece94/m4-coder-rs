@@ -39,6 +39,8 @@ pub struct StreamImage {
 pub struct StreamInput {
     pub tokens: Vec<u64>,
     pub images: Vec<StreamImage>,
+    /// Absolute rendered token boundary after the leading stable system/developer setup.
+    pub anchor_c0_tokens: Option<usize>,
 }
 pub type StreamOutput = TokenStreamOutput;
 pub type StreamMetrics = Option<TokenStreamMetrics>;

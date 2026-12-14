@@ -1,13 +1,17 @@
 use std::{
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use hanashi::chat::{EncodingConfig, hanashi::config::HanashiConfig};
 use shoji::{
     traits::backend::{
-        Error, Instance as BackendInstance, InstanceStream, NoMetricsStream, State,
+        Error, Instance as BackendInstance, InstanceStream, NoMetricsStream, SessionControl, SessionRewindReport,
+        State,
         chat_token::{Instance as TokenInstance, StreamConfig, StreamInput, StreamOutput, TokenStreamMetrics},
     },
     types::{
@@ -19,8 +23,37 @@ use tokenizers::{AddedToken, Tokenizer, models::bpe::BPE, pre_tokenizers::byte_l
 
 use super::*;
 
-struct EmptyState;
-impl State for EmptyState {}
+struct EmptyState(Arc<AtomicUsize>);
+impl SessionControl for EmptyState {
+    fn current_token_count(&self) -> usize {
+        16
+    }
+    fn compact_to_anchor_c0(&mut self) -> Result<shoji::traits::backend::SessionCompactionReport, String> {
+        Ok(shoji::traits::backend::SessionCompactionReport {
+            pre_compaction_tokens: 16,
+            anchor_c0_tokens: 8,
+            reclaimed_sparse_bytes: 4096,
+            rewind_elapsed_us: 73,
+        })
+    }
+    fn rewind_or_match(
+        &mut self,
+        target_tokens: &[u64],
+    ) -> Result<SessionRewindReport, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(SessionRewindReport {
+            matched_tokens: target_tokens.len(),
+            restored_checkpoint_len: 8,
+            replay_start: 8,
+            ..Default::default()
+        })
+    }
+}
+impl State for EmptyState {
+    fn session_control(&mut self) -> Option<&mut dyn SessionControl> {
+        Some(self)
+    }
+}
 
 // Exercise the real token session, including its cached prefix and FunctionGemma
 // renderer/parser. Only the model's sampled tokens are scripted.
@@ -29,6 +62,9 @@ struct FunctionGemma {
     fail_next_prefill: StdMutex<bool>,
     cached_tokens: StdMutex<Vec<u32>>,
     prompts: StdMutex<Vec<String>>,
+    rewinds: Arc<AtomicUsize>,
+    anchor_offsets: StdMutex<Vec<Option<usize>>>,
+    state_calls: Arc<AtomicUsize>,
 }
 
 impl BackendInstance for FunctionGemma {
@@ -40,7 +76,8 @@ impl BackendInstance for FunctionGemma {
     fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
         Box::pin(async {
             self.cached_tokens.lock().unwrap().clear();
-            Ok(Box::new(EmptyState) as Box<dyn State>)
+            self.state_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(EmptyState(self.rewinds.clone())) as Box<dyn State>)
         })
     }
 
@@ -56,6 +93,7 @@ impl BackendInstance for FunctionGemma {
             return Box::pin(NoMetricsStream::new(futures::stream::iter([Err("prefill failed".to_string().into())])));
         }
         let mut cached = self.cached_tokens.lock().unwrap();
+        self.anchor_offsets.lock().unwrap().push(input.anchor_c0_tokens);
         cached.extend(input.tokens.iter().map(|id| *id as u32));
         let prompt = self.tokenizer.decode(&cached, false).unwrap();
         let output = if prompt.contains("Follow up") {
@@ -88,6 +126,9 @@ impl TokenInstance for FunctionGemma {
             fail_next_prefill: StdMutex::default(),
             cached_tokens: StdMutex::new(Vec::new()),
             prompts: StdMutex::new(Vec::new()),
+            rewinds: self.rewinds.clone(),
+            anchor_offsets: StdMutex::default(),
+            state_calls: self.state_calls.clone(),
         })
     }
 
@@ -137,6 +178,9 @@ async fn session() -> (ChatSession, Arc<FunctionGemma>) {
         fail_next_prefill: StdMutex::default(),
         cached_tokens: StdMutex::new(Vec::new()),
         prompts: StdMutex::new(Vec::new()),
+        rewinds: Arc::new(AtomicUsize::new(0)),
+        anchor_offsets: StdMutex::default(),
+        state_calls: Arc::new(AtomicUsize::new(0)),
     });
     let mut encoding = serde_json::to_value(EncodingConfig::Hanashi {
         config: HanashiConfig::Custom {
@@ -167,6 +211,7 @@ async fn session() -> (ChatSession, Arc<FunctionGemma>) {
         state: Arc::new(Mutex::new(ChatSessionState::Idle)),
         messages: Arc::new(Mutex::new(Vec::new())),
         tool_registry: Some(Arc::new(Mutex::new(ToolRegistry::new()))),
+        checkpoint_rewound: Arc::new(AtomicBool::new(false)),
     };
     session
         .add_tool(ToolDescriptor::new(
@@ -259,6 +304,21 @@ async fn normal_tool_continuation_keeps_the_existing_model_turn_open() {
 }
 
 #[tokio::test]
+async fn initial_prefill_passes_exact_stable_prefix_boundary_to_backend() {
+    let (session, backend) = session().await;
+    session.reply(vec![ChatMessage::user().with_text("Time?".into())], ChatReplyConfig::default()).await.unwrap();
+    let anchor = backend.anchor_offsets.lock().unwrap()[0].expect("stable setup should produce Anchor C0 boundary");
+    let prompt_tokens = backend.cached_tokens.lock().unwrap().len();
+    assert!(
+        anchor > 0 && anchor < prompt_tokens,
+        "anchor {anchor} must precede the user turn ({prompt_tokens} tokens)"
+    );
+    let cached = backend.cached_tokens.lock().unwrap();
+    let anchor_text = backend.tokenizer.decode(&cached[..anchor], false).unwrap();
+    assert!(!anchor_text.contains("Time?"), "Anchor C0 must exclude conversational content: {anchor_text}");
+}
+
+#[tokio::test]
 async fn retry_after_prefill_failure_resends_the_prompt() {
     let (session, backend) = session().await;
     let mut instance = session.instance.lock().await;
@@ -278,4 +338,33 @@ async fn retry_after_prefill_failure_resends_the_prompt() {
         while stream.next().await.is_some() {}
     }
     assert!(backend.prompts.lock().unwrap()[0].contains("Follow up"));
+}
+
+#[tokio::test]
+async fn session_control_runs_in_blocking_pool_without_prefill() {
+    let (session, backend) = session().await;
+    let replay_start = session
+        .with_backend_state_blocking(|state| {
+            state
+                .session_control()
+                .ok_or_else(|| "missing session control".to_string())?
+                .rewind_or_match(&[1, 2, 3])
+                .map(|report| report.replay_start)
+        })
+        .await
+        .unwrap();
+    assert_eq!(replay_start, Some(8));
+    assert_eq!(backend.rewinds.load(Ordering::SeqCst), 1, "checkpoint control must handle divergence");
+    let report = session
+        .with_backend_state_blocking(|state| {
+            state.session_control().ok_or_else(|| "missing session control".to_string())?.compact_to_anchor_c0()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.anchor_c0_tokens, 8);
+    assert_eq!(report.reclaimed_sparse_bytes, 4096);
+    assert_eq!(report.rewind_elapsed_us, 73);
+    assert_eq!(backend.state_calls.load(Ordering::SeqCst), 1, "checkpoint control must not invoke session.reset()");
+    assert_eq!(backend.prompts.lock().unwrap().len(), 0, "rewind must not trigger model prefill or reset");
 }

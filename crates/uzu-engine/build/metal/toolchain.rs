@@ -63,6 +63,7 @@ const METAL_MIN_OS: &str = "27.0";
 #[derive(Debug)]
 pub struct MetalToolchain {
     sdk: MetalSdk,
+    use_metal_toolchain: bool,
     opt_flags: Box<[OsString]>,
     extra_options: Box<[OsString]>,
     modules_cache_path: PathBuf,
@@ -93,6 +94,22 @@ impl MetalToolchain {
 
         let opt_flags = [opt_level_flags, debug_flags].concat().into_boxed_slice();
 
+        // Prefer the SDK-selected compiler when present, then fall back to Apple's separately
+        // downloaded MetalToolchain. Some Xcode installs have only the former; others expose a
+        // stub there and require the latter.
+        let default_probe = Self::xcrun_probe(&sdk, false, &["metal", "--version"]);
+        let use_metal_toolchain = !default_probe.as_ref().is_ok_and(|output| output.status.success());
+        if use_metal_toolchain {
+            let explicit_probe = Self::xcrun_probe(&sdk, true, &["metal", "--version"])
+                .context("default xcrun Metal compiler failed and MetalToolchain fallback could not run")?;
+            if !explicit_probe.status.success() {
+                bail!(
+                    "neither SDK-selected metal nor MetalToolchain works: {}",
+                    String::from_utf8_lossy(&explicit_probe.stderr)
+                );
+            }
+        }
+
         let extra_options: Box<[OsString]> =
             Box::new([OsString::from(format!("-m{}-version-min={METAL_MIN_OS}", sdk.os()))]);
 
@@ -109,10 +126,7 @@ impl MetalToolchain {
             }
 
             for args in [&["metal", "--version"][..], &["--show-sdk-version"][..], &["--show-sdk-build-version"][..]] {
-                let output = Command::new("xcrun")
-                    .args(["-sdk", sdk.to_str()])
-                    .args(args)
-                    .output()
+                let output = Self::xcrun_probe(&sdk, use_metal_toolchain, args)
                     .with_context(|| format!("cannot execute xcrun {}", args.join(" ")))?;
                 if !output.status.success() {
                     bail!("xcrun {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr));
@@ -128,6 +142,7 @@ impl MetalToolchain {
 
         Ok(Self {
             sdk,
+            use_metal_toolchain,
             opt_flags,
             extra_options,
             modules_cache_path,
@@ -136,8 +151,23 @@ impl MetalToolchain {
         })
     }
 
+    fn xcrun_probe(
+        sdk: &MetalSdk,
+        use_metal_toolchain: bool,
+        args: &[&str],
+    ) -> std::io::Result<std::process::Output> {
+        let mut cmd = Command::new("xcrun");
+        if use_metal_toolchain {
+            cmd.args(["--toolchain", "MetalToolchain"]);
+        }
+        cmd.args(["-sdk", sdk.to_str()]).args(args).output()
+    }
+
     fn xcrun(&self) -> Command {
         let mut cmd = Command::new("xcrun");
+        if self.use_metal_toolchain {
+            cmd.args(["--toolchain", "MetalToolchain"]);
+        }
         cmd.args(["-sdk", self.sdk.to_str()]);
         cmd
     }

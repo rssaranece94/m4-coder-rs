@@ -15,7 +15,13 @@ pub mod tool_call;
 #[cfg(test)]
 mod tool_cancellation_tests;
 
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 pub use chat_instance::{ChatInstance, ChatInstanceKind};
 pub use error::ChatSessionError;
@@ -94,6 +100,36 @@ enum Instance {
 }
 
 impl Instance {
+    async fn rewind_prefix(
+        &mut self,
+        messages: &[ChatMessage],
+    ) -> Result<Option<usize>, ChatSessionError> {
+        match self {
+            Instance::Token(session) => session.rewind_prefix(messages).await,
+            Instance::Message(_) => Ok(None),
+        }
+    }
+
+    fn take_backend_state(&mut self) -> Option<Box<dyn shoji::traits::State>> {
+        match self {
+            Instance::Token(session) => Some(session.take_backend_state()),
+            Instance::Message(_) => None,
+        }
+    }
+
+    fn put_backend_state(
+        &mut self,
+        state: Box<dyn shoji::traits::State>,
+    ) -> bool {
+        match self {
+            Instance::Token(session) => {
+                session.put_backend_state(state);
+                true
+            },
+            Instance::Message(_) => false,
+        }
+    }
+
     pub fn peak_memory_usage(&self) -> Option<usize> {
         match self {
             Instance::Token(session) => session.peak_memory_usage(),
@@ -130,9 +166,65 @@ pub struct ChatSession {
     state: Arc<Mutex<ChatSessionState>>,
     messages: Arc<Mutex<Vec<ChatMessage>>>,
     tool_registry: Option<Arc<Mutex<ToolRegistry>>>,
+    checkpoint_rewound: Arc<AtomicBool>,
 }
 
 impl ChatSession {
+    pub fn mark_checkpoint_rewound(&self) {
+        self.checkpoint_rewound.store(true, Ordering::Release);
+    }
+
+    pub fn take_checkpoint_rewound(&self) -> bool {
+        self.checkpoint_rewound.swap(false, Ordering::AcqRel)
+    }
+
+    /// Rewinds a token backend to a stored prefix checkpoint and replaces its
+    /// visible message history with the shared prefix before the retry suffix is sent.
+    pub async fn rewind_prefix(
+        &self,
+        target: &[ChatMessage],
+        shared_message_count: usize,
+    ) -> Result<Option<usize>, ChatSessionError> {
+        if shared_message_count > target.len() {
+            return Err(ChatSessionError::backend("shared message prefix exceeds target history"));
+        }
+        if *self.state.lock().await != ChatSessionState::Idle {
+            return Err(ChatSessionError::UnableToPerformOperationInCurrentState {});
+        }
+        let result = self.instance.lock().await.rewind_prefix(target).await?;
+        if result.is_some() {
+            *self.messages.lock().await = target[..shared_message_count].to_vec();
+        }
+        Ok(result)
+    }
+
+    /// Runs a token backend state operation on Tokio's blocking pool while preserving
+    /// exclusive ownership of the session state for the duration of the operation.
+    pub async fn with_backend_state_blocking<R, F>(
+        &self,
+        operation: F,
+    ) -> Result<Option<R>, String>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut dyn shoji::traits::State) -> Result<R, String> + Send + 'static,
+    {
+        let mut instance = self.instance.lock().await;
+        let Some(state) = instance.take_backend_state() else {
+            return Ok(None);
+        };
+        let (state, result) = tokio::task::spawn_blocking(move || {
+            let mut state = state;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(state.as_mut())))
+                .map_err(|_| "backend state operation panicked".to_string())
+                .and_then(|result| result);
+            (state, result)
+        })
+        .await
+        .map_err(|error| format!("backend state blocking task failed: {error}"))?;
+        instance.put_backend_state(state);
+        result.map(Some)
+    }
+
     pub async fn new(
         backend: Arc<dyn Backend>,
         config: ChatConfig,
@@ -184,6 +276,7 @@ impl ChatSession {
             state: Arc::new(Mutex::new(ChatSessionState::Idle)),
             messages: Arc::new(Mutex::new(Vec::new())),
             tool_registry: supports_tool_calls.then(|| Arc::new(Mutex::new(ToolRegistry::new()))),
+            checkpoint_rewound: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -622,6 +715,7 @@ impl ChatSession {
         };
 
         self.messages.lock().await.clear();
+        self.checkpoint_rewound.store(false, Ordering::Release);
         *self.state.lock().await = ChatSessionState::Idle;
 
         result
@@ -1075,6 +1169,7 @@ mod tests {
             state: Arc::new(Mutex::new(ChatSessionState::Idle)),
             messages: Arc::new(Mutex::new(Vec::new())),
             tool_registry: Some(Arc::new(Mutex::new(ToolRegistry::new()))),
+            checkpoint_rewound: Arc::new(AtomicBool::new(false)),
         };
         session
             .add_tool(ToolDescriptor::new(
