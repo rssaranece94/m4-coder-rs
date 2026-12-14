@@ -560,7 +560,10 @@ impl<B: Backend> DeltaNet<B> {
             .map_err(MixerEncodeError::Backend)?;
         command_buffer.encode_fill(&mut ssm_state, 0);
 
-        let in_projected = self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?;
+        let in_projected = {
+            let command_buffer = &mut *command_buffer.debug_group("delta net proj");
+            self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?
+        };
 
         self.encode_flat(in_projected, batch_dim.size(), &mut conv_state, &mut ssm_state, command_buffer)
     }
@@ -577,6 +580,7 @@ impl<B: Backend> DeltaNet<B> {
             .allocate_scratch_for_shape(&[suffix_length, self.value_dim], self.outer_data_type)
             .map_err(MixerEncodeError::Backend)?;
         if suffix_length == 1 {
+            let command_buffer = &mut *command_buffer.debug_group("delta net recurrence");
             self.conv_update.encode(
                 &self.conv_weight,
                 self.conv_bias.as_ref(),
@@ -735,7 +739,11 @@ impl<B: Backend> DeltaNet<B> {
             }
         }
 
-        Ok(self.out_projection.encode(delta_output, suffix_length, command_buffer)?)
+        let output = {
+            let command_buffer = &mut *command_buffer.debug_group("delta net out");
+            self.out_projection.encode(delta_output, suffix_length, command_buffer)?
+        };
+        Ok(output)
     }
 }
 
@@ -809,7 +817,10 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             state.is_empty = false;
         }
 
-        let in_projected = self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?;
+        let in_projected = {
+            let command_buffer = &mut *command_buffer.debug_group("delta net proj");
+            self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?
+        };
 
         if !batch_dim.full_accept() {
             let output = self.encode_tree_verify(in_projected, batch_dim, state, command_buffer)?;

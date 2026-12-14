@@ -309,14 +309,17 @@ impl<B: Backend> Attention<B> {
         mut state: Option<MaybeMut<AttentionState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, AttentionEncodeError<B>> {
-        let qkvg = match hidden {
-            SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
-            #[expect(unused_variables)]
-            SublayerInput::Separate {
-                query,
-                key,
-                value,
-            } => todo!("separate QKV projections"),
+        let qkvg = {
+            let command_buffer = &mut *command_buffer.debug_group("attention proj");
+            match hidden {
+                SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
+                #[expect(unused_variables)]
+                SublayerInput::Separate {
+                    query,
+                    key,
+                    value,
+                } => todo!("separate QKV projections"),
+            }
         };
 
         let gate = if self.has_gate {
@@ -341,6 +344,7 @@ impl<B: Backend> Attention<B> {
                 .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
                 .map_err(AttentionEncodeError::Backend)?;
             let key_blocks = if let Some(indexer) = &self.indexer {
+                let command_buffer = &mut *command_buffer.debug_group("attention indexer");
                 let Some(MaybeMut::Mut(state)) = state.as_mut() else {
                     panic!("sparse attention requires mutable state");
                 };
@@ -377,45 +381,52 @@ impl<B: Backend> Attention<B> {
             };
 
             let trie = batch_dim.nodes();
-            self.prepare(
-                &qkvg,
-                self.projection_dim,
-                Some((&mut queries, &mut query_scales)),
-                &mut kv,
-                cache,
-                batch_dim.kind(),
-                batch_dim.size(),
-                trie,
-                command_buffer,
-            );
-            let input = AttentionInput {
-                query_codes: &queries,
-                query_scales: &query_scales,
-                k_codes: kv.k_codes.as_ref(),
-                k_scales: kv.k_scales.as_ref(),
-                v_codes: kv.v_codes.as_ref(),
-                v_scales: kv.v_scales.as_ref(),
-            };
-            self.kernel
-                .encode(
-                    input,
-                    AttentionArguments {
-                        suffix_length: batch_dim.size(),
-                        trie,
-                        key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
-                            query_blocks: &blocks.query_blocks,
-                            blocks_per_query: blocks.blocks_per_query,
-                        }),
-                        sinks: self.sinks.as_ref(),
-                        cache,
-                        gate,
-                    },
+            {
+                let command_buffer = &mut *command_buffer.debug_group("attention split-k");
+                self.prepare(
+                    &qkvg,
+                    self.projection_dim,
+                    Some((&mut queries, &mut query_scales)),
+                    &mut kv,
+                    cache,
+                    batch_dim.kind(),
+                    batch_dim.size(),
+                    trie,
                     command_buffer,
-                )
-                .map_err(AttentionEncodeError::Kernel)?
+                );
+                let input = AttentionInput {
+                    query_codes: &queries,
+                    query_scales: &query_scales,
+                    k_codes: kv.k_codes.as_ref(),
+                    k_scales: kv.k_scales.as_ref(),
+                    v_codes: kv.v_codes.as_ref(),
+                    v_scales: kv.v_scales.as_ref(),
+                };
+                self.kernel
+                    .encode(
+                        input,
+                        AttentionArguments {
+                            suffix_length: batch_dim.size(),
+                            trie,
+                            key_blocks: key_blocks.as_ref().map(|blocks| KeyBlocks {
+                                query_blocks: &blocks.query_blocks,
+                                blocks_per_query: blocks.blocks_per_query,
+                            }),
+                            sinks: self.sinks.as_ref(),
+                            cache,
+                            gate,
+                        },
+                        command_buffer,
+                    )
+                    .map_err(AttentionEncodeError::Kernel)?
+            }
         };
 
-        Ok(self.out_projection.encode(attention_output, batch_dim.size(), command_buffer)?)
+        let output = {
+            let command_buffer = &mut *command_buffer.debug_group("attention out");
+            self.out_projection.encode(attention_output, batch_dim.size(), command_buffer)?
+        };
+        Ok(output)
     }
 
     /// Appends `batch_dim` rows of projected keys and values, `row_stride` elements apart.

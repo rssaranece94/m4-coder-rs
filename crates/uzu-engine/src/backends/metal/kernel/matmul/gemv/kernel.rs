@@ -107,7 +107,12 @@ impl GemvSpecialization {
         if bits == 2 && gemm_b_layout == GemmBLayout::MxuTiled && !shape.gathered {
             return None;
         }
-        if !is_quant && (shape.n < DEFAULT_RESULTS_PER_SIMDGROUP || shape.m > GEMV_MAX_BATCH) {
+        let min_n = if shape.m == 1 && tile.output_row_tile() <= shape.n {
+            1
+        } else {
+            DEFAULT_RESULTS_PER_SIMDGROUP
+        };
+        if !is_quant && (shape.n < min_n || shape.m > GEMV_MAX_BATCH) {
             return None;
         }
         let block_size = if !is_quant {

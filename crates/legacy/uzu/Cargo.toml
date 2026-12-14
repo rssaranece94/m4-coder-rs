@@ -19,6 +19,7 @@ default = ["metal", "cpu"]
 metal = ["uzu-engine/metal"]
 webgpu = ["uzu-engine/webgpu"]
 cpu = ["uzu-engine/cpu"]
+ane = ["uzu-engine/ane"]
 bindings = [
     "bindings-uniffi",
     "bindings-napi",

@@ -21,6 +21,7 @@ pub struct MlpGateActMulEncodable<B: Backend> {
     data_type: DataType,
     hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
     quantized_kernel: Option<GatedActMul<B>>,
+    is_plain_silu: bool,
 }
 
 impl<B: Backend> MlpGateActMulEncodable<B> {
@@ -43,6 +44,12 @@ impl<B: Backend> MlpGateActMulEncodable<B> {
         };
         let hadamard_size = rht.as_ref().map(|rht| rht.hadamard_size);
         let act_type = activation.act_type();
+        let is_plain_silu = hadamard_size.is_none()
+            && format == ActivationFormat::Bf16
+            && act_type == ActivationType::SILU
+            && activation.custom_alpha().is_none()
+            && gate_clipping.into_pair().is_none()
+            && value_clipping.into_pair().is_none();
         let fp_kernel = GatedActMul::full_precision(context, data_type, true, hadamard_size, act_type, settings)?;
         let quantized_kernel = hadamard_size
             .filter(|_| format != ActivationFormat::Bf16)
@@ -55,7 +62,12 @@ impl<B: Backend> MlpGateActMulEncodable<B> {
             data_type,
             hadamard_factors: rht.map(|rht| rht.signs),
             quantized_kernel,
+            is_plain_silu,
         })
+    }
+
+    pub(super) fn is_plain_silu(&self) -> bool {
+        self.is_plain_silu
     }
 
     pub fn encode_for_linear(

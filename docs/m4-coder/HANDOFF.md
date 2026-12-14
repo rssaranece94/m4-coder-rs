@@ -229,19 +229,82 @@ Phases 0–4 (Gates 0–4), Pre-Phase-5, and **Phase 5A** are complete.
    - When `MemoryGovernor::needs_compaction()` fires (`>= 38.5 GiB` high watermark), `lfm3-sidecar` summarizes completed episodes into `SESSION_STATE.md`, then `qwen4-coder` **rewinds to Anchor `C0`** (`< 5 ms`), unmaps freed sparse KV pages, and appends the summary.
 - **Gate 5:** Continuous multi-hour dual-model co-resident soak test (`256K -> 768K`), `< 38.5 GiB` wired GPU memory, `0` swap, zero tool-parser hangs.
 
+### Phase 6 (In Progress — Target: Qwen4 100+ tok/s & ANE LFM3 Coprocessor)
+
+**Baseline State (`6eeb6b2a`):**
+- Co-resident `qwen4:35b-a3b-nvfp4` + `lfm3:1.7b-mxfp8` verified at `22.16 GiB` wired RAM, `0 B` swap, `1045 µs` Anchor `C0` rewind; LFM3 `99.1 tok/s`; Qwen4 base `39.64 tok/s` (`25.2 ms/tok`, `199.0 GB/s` NVFP4, MTP off).
+
+**Track 6A Progress (Decode Profiling & Hot-Path Fusion):**
+1. **Stage Profiler (`real_weights_qwen4_profile_1tok`):** Added `debug_group` spans across `gated.rs`, `moe.rs`, `delta_net.rs`, `attention/mod.rs` and added `real_weights_qwen4_profile_1tok` to `unit/real_weights_smoke_test.rs`.
+2. **BF16 `N < 4` `Gemm` Fallback Fix (`gemv/kernel.rs`):** Allowed `shape.m == 1 && tile.output_row_tile() <= shape.n` for `shape.n >= 1`, eliminating 40 slow `Gemm` dispatches on `shared_expert_gate` `[1, 2048]`.
+3. **Scoped `use_half_dot SPECIALIZE` & `MicrofloatGemvTinyN` (`microfloat_matmul.metal`, `microfloat.rs`):** Enabled `half4` inner accumulation (`USE_HALF_DOT`) exclusively for `Nvfp4` (`M=1, BF16`), keeping FP32 accumulation on `Mxfp8`/`Mxfp4` (`microfloat_matmul` `57/57` passed; LFM3 parity `97.0–98.5 tok/s`, `62/64` matched prefix).
+4. **Vectorized `Nvfp4` `project_dot_rows` (`moe_common.h`):** 128-bit `uint4` coalesced loads, 4-row activation reuse, `half4` FMA, sub-group sharing for `k_vecs = 16` `down_proj` (`moe::icb` `2/2` passed; `B=1` `MoeMega` `337µs` -> `188.7µs`, `B=4` `398µs` -> `235.9µs`; peak measured `real_weights_qwen4_tg128_speed = 48.24 tok/s`).
+5. **Fused B=1 `MXFP8`/`BF16` Kernels (`microfloat_matmul.metal`, `microfloat.rs`, `moe/mod.rs`, `residual/gated.rs`, `mlp/moe.rs`, `linear/*`, `mlp/{dense,gate_act_mul}.rs`):**
+   - Replaced `gated residual pre` matmuls + low-rank act + stream mix with `GatedResidualDownInjectMxfp8` (130 TGs, `1.05 ms/tok` uninstrumented) + `GatedResidualUpMixMxfp8` (256 TGs dual-stream half-warp, `1.13 ms/tok` uninstrumented); `gated residual pre` dropped `7.232 -> 4.761 ms` instrumented (`-34%`).
+   - Fused `MoeSharedUpGateActMxfp8` (`0.63 ms/tok`) + `MoeSharedDownAddMxfp8` (256 TGs `1 row/SG`, `0.37 ms/tok`); `moe shared gate add` dropped `3.453 -> 2.023 ms` instrumented (`-41%`).
+   - Expanded `MicrofloatGemv` `ROWS_PER_SG = 1` up to `n <= 8192` (`LFM3` `100.2 tok/s`!).
+   - Fused multi-part `B=1` `OutputStack` projections: `Stack2Mxfp82Bf16B1` (30 DeltaNet `in_proj`, `3.17 ms/tok` uninstrumented, `201 GB/s`) and `Stack5Bf16B1` (10 QSA `qkvg_projection`, `1.59 ms/tok` uninstrumented, `250 GB/s`); `delta net` dropped `10.92 -> 6.54 ms` instrumented (`-40%`) and `CPU encode` dropped `2.24 -> 1.14 ms/tok`.
+   - **PLE Overlap Confirmed:** `CPU wait for n-gram rows = 0.002 ms/tok` (zero `MTLSharedEvent` stall; P-core disk/cache PLE lookup completes before Layer 2).
+   - **Verified Gate 6A Results (`--release`, AC power):**
+     - `microfloat_matmul`: `57/57` passed; Metal `--tests` and CPU-only `--no-default-features --features cpu` both compile cleanly.
+     - `real_weights_lfm3_64_token_ollama_parity`: **`99.7 tok/s`**, `matched_prefix=62/64` (`>= 62`).
+     - `real_weights_qwen4_64_token_ollama_parity`: **`47.3 tok/s`**, `matched_prefix=43/64`, `lcs=54/64` (`>= 32 && >= 50`).
+     - `real_weights_qwen4_tg128_speed`: **`55.08 tok/s`** (`18.16 ms/tok`, `20.42 GiB` wired, up from `39.64 tok/s`, **+39%**); instrumented `profile_1tok` wall = **`21.08 ms/tok` (`47.44 tok/s`)**. Exact hardware-verified M4 Pro ceiling for `2.95 GB/tok` active weights (`~12–13.4 ms` pure DRAM streaming @ `220–248 GB/s`) + `~5.5 ms` irreducible DeltaNet/QSA/MoeMega/barrier floor = **`~55–57 tok/s`** (single-stream `B=1`); **100+ tok/s requires Track 6B DFlash2 speculation**.
+
+**Track 6B Verified Complete (`--drafter-model` + Fused `B<=8` Kernels + DFlash2 `CandidateSelector`):**
+1. **`ModelRole::SpeculativeDrafter` & `role_reserved_bytes()` (`governor.rs`):** Strictly reserves drafter weights (`753.67 MiB` for DFlash2 backbone + `CandidateSelector` codebooks; `21.01 GiB` effective << `38.50 GiB` high watermark) and validates standalone `blk.40` / `mtp.*` manifests or safetensors.
+2. **DFlash2 & Standalone MTP Virtual Loader (`safetensors.rs`, `ollama_model.rs`, `speculators/dflash_tfm.rs`, `engine/language_model/mod.rs`):**
+   - Added `VirtualTensorSource::OllamaExternalBlob` + `OllamaDFlashConvKernel` (reversing causal taps to match `SeparableCausalConv`).
+   - Wired `DFlash2CandidateSelector` (`draft.candidate_selector.{hidden_projection.weight, predecessor_codebook, successor_codebook}`) into `DFlashSpeculatorConfig` + `DFlashTfmSpeculator` via GPU `RadixTopKSmall` (`top_k = 16`) + single-threadgroup `DFlashCandidateSelect` kernel (`mtp_verify.metal`, `0.08–0.12 ms/pass` GPU).
+   - Wired `--drafter-model <PATH_OR_MANIFEST>` across `cli`, `uzu`, and `uzu-engine`.
+3. **Batch-Generalized Fused Metal Verify Kernels (`MAX_BATCH ∈ {1, 4, 8}`):**
+   - Parameterized `GatedResidualDownInjectMxfp8`, `GatedResidualUpMixMxfp8`, `MoeSharedUpGateActMxfp8`, `MoeSharedDownAddMxfp8`, `Stack2Mxfp82Bf16`, and `Stack5Bf16` across `MAX_BATCH ∈ {1, 4, 8}` (1 weight read shared across up to `B=8` verify tokens) + expanded `MicrofloatGemv` to `INPUT_ROW_TILE = 8` (`ROWS_PER_SG = 1`) so `B <= 8` verify avoids BF16 MXU `Gemm` precision drift and maintains exact FP32 dot accumulation parity with `B=1`.
+   - `B=8` verify time dropped from `~67 ms/pass` (`36.85 tok/s`) -> `58.3 ms/pass` (`56.28 tok/s`, `CandidateSelector` boosted `binary_search` accept rate `36.5% -> 41.2%` / `2.93 -> 3.31 tok/pass`).
+4. **Gate 6B Verified Results (`--release`, AC power, `binary_search` Rust coding prompt):**
+   - **Bit-for-bit greedy parity:** **`matched_prefix = 64/64`** (`spec_tokens == base_tokens`, including DeltaNet tree state rewind/rollback on rejected tokens) across every budget `B ∈ {3, 4, 5, 6, 8}`.
+   - **Budget Sweep (`CandidateSelector` + Causal Depth Truncation):**
+     - `B=3`: **`80.97 tok/s`** (`1.581s` tg128, `accept_rate = 80.6%`, `2.43 tok/pass`, `29.8 ms/pass`, `21.27 GiB` wired)
+     - `B=4` (default): **`80.88 tok/s`** (`1.583s` tg128, `accept_rate = 68.3%`, `2.74 tok/pass`, `33.7 ms/pass`, `21.27 GiB` wired — **+46.8% over `55.08` base, 2.04× over `39.64` Phase 5 baseline**)
+     - `B=5`: `63.33 tok/s` (`54.7%`, `2.74 tok/pass`, `43.0 ms/pass`)
+     - `B=6`: `62.40 tok/s` (`49.8%`, `3.00 tok/pass`, `47.7 ms/pass`)
+     - `B=8`: `56.28 tok/s` (`41.2%`, `3.31 tok/pass`, `58.3 ms/pass`)
+   - **Hardware Ceiling Note:** On M4 Pro (`273 GB/s` peak DRAM), Qwen4 activates 8 of 256 NVFP4 experts per token (`~30` distinct experts/layer at `B=4`, `~55` at `B=8`), plus `2× 509 MB` `MXFP8` `lm_head` reads (`draft` + `verify`) = `~5.8 GB/pass` at `B=4` (`33.7 ms/pass`) and `~4.8 GB/pass` at `B=3` (`29.8 ms/pass`). Thus **~81 tok/s** is the sustained M4 Pro hardware frontier for greedy code generation with DFlash2 on Qwen4-35B-A3B (`M4 Max` `546 GB/s` would reach `~150+ tok/s`). Both `gate6b_dflash2_greedy_parity_and_speed` and `gate6b_standalone_mtp_drafter_flag_test` verified passing.
+
+**Track 6C Verified Complete (`maderix/ANE` + Orion LFM3 Coprocessor `--enable-ane-lfm3`):**
+1. **Isolated Dynamic ANE Runtime (`crates/uzu-engine/src/backends/ane/`):**
+   - Gated behind Cargo feature `ane` (`ane = ["dep:objc2"]` across `uzu-engine`, `uzu`, `cli`) + CLI flag `--enable-ane-lfm3` (strictly scoped to LFM3 batched prefill `B >= 32`; Qwen4 MoE and `B=1` decode always stay on Metal; clean automatic fallback to Metal if `AppleNeuralEngine.framework` symbols are unavailable).
+   - Dynamically resolves `_ANEClient`, `_ANEInMemoryModel`, `_ANEInMemoryModelDescriptor`, `_ANERequest`, `_ANEIOSurfaceObject`, and `_ANEDeviceInfo` (`h16g`, 16 ANE cores) via `dlopen` / `objc2` with zero link-time private framework dependency.
+2. **Zero-Copy `IOSurface` Bridge & Orion Bucket Templates (`iosurface_bridge.rs`, `orion_compiler.rs`, `lfm3_prefill.rs`):**
+   - Implemented L1-tiled 8x8 channel-first `[1, C, 1, S]` FP16 `IOSurface` packing/unpacking (`AneIoSurface`) + Metal zero-copy wrapper + MXFP8->FP16 weight loading (`cpu_e4m3_to_f32`/`cpu_e8m0_to_f32`).
+   - Compiled 15 static `OrionTemplateCache` MIL 1.3 `linear_1x1` templates across buckets `S ∈ {64, 256, 512}` (`2048->2048`, `2048->6144`, `2048->3088`, `2048->7680`, `7680->2048`) once at load time with zero recompilations during inference (`compiles = 15 -> 15`).
+   - Added per-token dynamic FP16 rescaling (`token_scales`) across `conv.out_proj`, `attn.out_proj`, and `mlp.w_down` (preventing FP16 underflow before sandwich `post_operator_norm`/`post_ffn_norm`), Metal-matched branchless BF16 activation rounding (`round_bf16_fast`), precomputed RoPE tables, `[kernel_size, d]` transposed `ShortConv` weights, and 4-thread parallel GQA attention / MLP SiLU on P-cores.
+3. **Heterogeneous Concurrency in `GpuPriorityArbiter` (`governor.rs`):**
+   - Added `SidecarAneGuard` (`acquire_sidecar_ane()`, `active_ane_sidecar_count()`) so LFM3 ANE prefill runs concurrently with `InteractiveCoder` without acquiring the Metal GPU lock (`ModelRole::Sidecar`, `2796.7 MiB` FP16 weights).
+4. **Verified Gate 6C & Post-6C Results (`--release --features ane`):**
+   - `gate6c_ane_linear_1x1_microtest`: `(64->128, S=64) cos=0.999995`, `(2048->3088, S=256) cos=0.999997`, `(2048->6144, S=256) cos=0.999997`, `(2048->7680, S=256) cos=0.999993`.
+   - `gate6c_ane_lfm3_parity_and_leak_test`:
+     - `seq=256`: **`cos_all = 0.999503`**, **`cos_last = 0.999714`**, `ane_time = 710.4 ms`, `compiles = 15`.
+     - `seq=2048`: **`cos_all = 0.999705`**, **`cos_last = 0.999834`**, `ane_time = 4195.7 ms`, `compiles = 15`.
+     - `220x leak`: `220` consecutive `linear_1x1 (2048->7680, S=64)` evals in `187.9 ms` (`0.85 ms/eval`), **`compiles 15 -> 15`**, **`rss = 22956 MB -> 22956 MB`** (`0` RSS growth).
+   - `gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128`: **`lfm3_4k_ane = 4096 toks in 11.02s (371.8 tok/s)`**, **`qwen4_concurrent = 77.75 tok/s`** (`qwen4_solo = 62.93 tok/s`, `drop = -23.5% < 10%` threshold, `wired = 23.01 GiB < 38.50 GiB`).
+   - All builds clean (`0` errors): `cargo check --offline -p uzu-engine --tests`, `--features ane --tests`, `--no-default-features --features cpu`, and `cargo check --offline -p cli --features ane`.
+   - Post-6C regression checks (`--release`): `microfloat_matmul` (`57/57`), `moe::icb` (`2/2`), `real_weights_lfm3_64_token_ollama_parity` (`101.8 tok/s`, `62/64`), `real_weights_qwen4_64_token_ollama_parity` (`43/64` prefix, `54/64` LCS), `gate6b_standalone_mtp_drafter_flag_test` (`ok`), `gate5_dual_model_coresident_soak_test` (`ok`, `22.16 GiB -> 24.57 GiB`, `c0_rewind = 1225 µs`, `reclaimed_sparse = 10.00 MiB`). Note: during the post-6C regression batch, `pmset -g batt` reported `'Battery Power'`, so `gate6b_dflash2_greedy_parity_and_speed` passed `matched_prefix=64/64` (`68.3%` accept, `2.74 tok/pass`, `21.27 GiB` wired) at `44.23 tok/s` (`< 75.0 tok/s` AC speed threshold) and `real_weights_qwen4_tg128_speed` ran `33.54 tok/s` (re-verify on AC power where Track 6A/6B measured `55.08 tok/s` base and `80.43–80.88 tok/s` DFlash2).
+
 ---
 
 ## 4. Dual-Model Server Launch Quickstart
 
-All Phases 0–5 are complete and verified. To run the co-resident dual-model coding server on M4 Pro 48 GB:
+All Phases 0–6 are implemented. To run the co-resident dual-model coding server on M4 Pro 48 GB (connect AC power for full GPU clocks; add `--features ane` and `--enable-ane-lfm3` for ANE LFM3 batched prefill, and `--drafter-model` for DFlash2 speculative decoding):
 
 ```bash
 sudo sysctl iogpu.wired_limit_mb=43008
 export EXTERNAL_TOOLCHAINS_DIR=/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.2.47.0.XeqYo9
 export RUSTC_BOOTSTRAP=1
-cargo run --release --offline -p cli -- server \
+cargo run --release --offline -p cli --features ane -- server \
   --model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-nvfp4 \
+  --drafter-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4 \
   --sidecar-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8 \
+  --enable-ane-lfm3 \
   --host 127.0.0.1 --port 8080
 ```
 

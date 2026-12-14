@@ -6,10 +6,9 @@ use tokenizers::Tokenizer;
 use crate::{
     backends::common::{Backend, Kernels, kernel::ContextRingUpdateKernel},
     config::{
-        activation::AnyActivation,
-        activation::sigmoid::Sigmoid,
-        activation::silu::SiLU,
+        activation::{AnyActivation, sigmoid::Sigmoid, silu::SiLU},
         decoder::DecoderConfig,
+        dflash::DFlashDraftConfig,
         embedding::{AnyEmbeddingConfig, tied_embedding::TiedEmbeddingConfig, untied_embedding::UntiedEmbeddingConfig},
         linear::LinearConfig,
         mlp::{
@@ -19,6 +18,7 @@ use crate::{
         normalization::{NormalizationConfig, UpcastMode},
         residual::{AnyResidualConfig, additive::AdditiveResidualConfig, gated::GatedResidualConfig},
         rope::{AnyRoPEConfig, unscaled_rope::UnscaledRoPEConfig},
+        speculator::dflash::{DFlashCandidateSelectorConfig, DFlashSpeculatorConfig},
         stream_op::{
             AnyStreamOpConfig,
             ngram_injection::{NGramHashConfig, NGramInjectionConfig},
@@ -33,7 +33,10 @@ use crate::{
             sparse_attention::{SparseAttentionConfig, SparseAttentionIndexerConfig},
         },
         transformer::TransformerConfig,
-        transformer_layer::{MixerSublayerConfig, MlpSublayerConfig, SublayerConfigCommon, TransformerLayerConfig},
+        transformer_layer::{
+            MixerSublayerConfig, MlpSublayerConfig, SublayerConfigCommon, TransformerLayerConfig,
+            TransformerLayerConvConfig,
+        },
         weight_matrix::{
             AnyWeightMatrixSpec, Layout,
             full_precision_spec::FullPrecisionSpec,
@@ -46,11 +49,12 @@ use crate::{
     encodable_block::{decoder::Decoder, embedding_table_disk::DEFAULT_HOT_ROW_CACHE_BYTES, sampling::Sampling},
     engine::{
         Engine,
-        governor::MemoryGovernor,
+        governor::{MemoryGovernor, ModelRole},
         language_model::{EngineLoadLanguageModelError, LanguageModel},
     },
-    safetensors::{VirtualParameterProvider, VirtualTensorSource},
+    safetensors::{ParameterLoader, VirtualParameterProvider, VirtualTensorSource},
     safetensors_ollama::{OllamaManifest, OllamaShardedPleTable},
+    speculators::dflash_tfm::{DFlashTfmSpeculator, DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape},
 };
 
 #[derive(Debug, Deserialize)]
@@ -159,9 +163,37 @@ fn detect_linear_spec(
     }
 }
 
-fn register_weight_tensors<B: Backend>(
+fn make_ollama_blob_source(
+    ext_manifest: Option<&Arc<OllamaManifest>>,
+    blob_key: &str,
+    subtensor_name: &str,
+    dtype: DataType,
+    shape: Box<[u32]>,
+    bf16_to_f32: bool,
+) -> VirtualTensorSource {
+    match ext_manifest {
+        Some(manifest) => VirtualTensorSource::OllamaExternalBlob {
+            manifest: Arc::clone(manifest),
+            blob_key: blob_key.to_owned(),
+            subtensor_name: subtensor_name.to_owned(),
+            dtype,
+            shape,
+            bf16_to_f32,
+        },
+        None => VirtualTensorSource::OllamaBlob {
+            blob_key: blob_key.to_owned(),
+            subtensor_name: subtensor_name.to_owned(),
+            dtype,
+            shape,
+            bf16_to_f32,
+        },
+    }
+}
+
+fn register_weight_tensors_from<B: Backend>(
     provider: &mut VirtualParameterProvider<'_, B>,
     manifest: &OllamaManifest,
+    ext_manifest: Option<&Arc<OllamaManifest>>,
     virtual_weight_prefix: &str,
     blob_key: &str,
 ) -> std::io::Result<AnyWeightMatrixSpec> {
@@ -170,13 +202,14 @@ fn register_weight_tensors<B: Backend>(
         AnyWeightMatrixSpec::FullPrecisionSpec(_) => {
             provider.insert_tensor(
                 format!("{virtual_weight_prefix}.weights"),
-                VirtualTensorSource::OllamaBlob {
-                    blob_key: blob_key.to_owned(),
-                    subtensor_name: blob_key.to_owned(),
-                    dtype: DataType::BF16,
-                    shape: [out_dim, in_dim].into(),
-                    bf16_to_f32: false,
-                },
+                make_ollama_blob_source(
+                    ext_manifest,
+                    blob_key,
+                    blob_key,
+                    DataType::BF16,
+                    [out_dim, in_dim].into(),
+                    false,
+                ),
             );
         },
         AnyWeightMatrixSpec::MicrofloatSpec(mf) => {
@@ -191,34 +224,37 @@ fn register_weight_tensors<B: Backend>(
             };
             provider.insert_tensor(
                 format!("{virtual_weight_prefix}.weights"),
-                VirtualTensorSource::OllamaBlob {
-                    blob_key: blob_key.to_owned(),
-                    subtensor_name: blob_key.to_owned(),
-                    dtype: weight_dtype,
-                    shape: [out_dim, packed_cols].into(),
-                    bf16_to_f32: false,
-                },
+                make_ollama_blob_source(
+                    ext_manifest,
+                    blob_key,
+                    blob_key,
+                    weight_dtype,
+                    [out_dim, packed_cols].into(),
+                    false,
+                ),
             );
             provider.insert_tensor(
                 format!("{virtual_weight_prefix}.scales"),
-                VirtualTensorSource::OllamaBlob {
-                    blob_key: blob_key.to_owned(),
-                    subtensor_name: format!("{blob_key}.scale"),
-                    dtype: scale_dtype,
-                    shape: [out_dim, in_dim / mf.group_size].into(),
-                    bf16_to_f32: false,
-                },
+                make_ollama_blob_source(
+                    ext_manifest,
+                    blob_key,
+                    &format!("{blob_key}.scale"),
+                    scale_dtype,
+                    [out_dim, in_dim / mf.group_size].into(),
+                    false,
+                ),
             );
             if matches!(mf.scale_mode, MicrofloatScaleMode::Nvfp4) {
                 provider.insert_tensor(
                     format!("{virtual_weight_prefix}.global_scale"),
-                    VirtualTensorSource::OllamaBlob {
-                        blob_key: blob_key.to_owned(),
-                        subtensor_name: format!("{blob_key}.global_scale"),
-                        dtype: DataType::F32,
-                        shape: [1].into(),
-                        bf16_to_f32: false,
-                    },
+                    make_ollama_blob_source(
+                        ext_manifest,
+                        blob_key,
+                        &format!("{blob_key}.global_scale"),
+                        DataType::F32,
+                        [1].into(),
+                        false,
+                    ),
                 );
             }
         },
@@ -227,14 +263,24 @@ fn register_weight_tensors<B: Backend>(
     Ok(spec)
 }
 
-fn register_linear<B: Backend>(
+fn register_weight_tensors<B: Backend>(
     provider: &mut VirtualParameterProvider<'_, B>,
     manifest: &OllamaManifest,
+    virtual_weight_prefix: &str,
+    blob_key: &str,
+) -> std::io::Result<AnyWeightMatrixSpec> {
+    register_weight_tensors_from(provider, manifest, None, virtual_weight_prefix, blob_key)
+}
+
+fn register_linear_from<B: Backend>(
+    provider: &mut VirtualParameterProvider<'_, B>,
+    manifest: &OllamaManifest,
+    ext_manifest: Option<&Arc<OllamaManifest>>,
     virtual_linear_prefix: &str,
     blob_key: &str,
 ) -> std::io::Result<()> {
     let w_prefix = format!("{virtual_linear_prefix}.weights");
-    let spec = register_weight_tensors(provider, manifest, &w_prefix, blob_key)?;
+    let spec = register_weight_tensors_from(provider, manifest, ext_manifest, &w_prefix, blob_key)?;
     provider.insert_metadata(
         format!("{w_prefix}.spec"),
         serde_json::to_string(&spec).expect("serialize WeightMatrixSpec"),
@@ -242,16 +288,26 @@ fn register_linear<B: Backend>(
     Ok(())
 }
 
-fn register_output_stack<B: Backend>(
+fn register_linear<B: Backend>(
     provider: &mut VirtualParameterProvider<'_, B>,
     manifest: &OllamaManifest,
+    virtual_linear_prefix: &str,
+    blob_key: &str,
+) -> std::io::Result<()> {
+    register_linear_from(provider, manifest, None, virtual_linear_prefix, blob_key)
+}
+
+fn register_output_stack_from<B: Backend>(
+    provider: &mut VirtualParameterProvider<'_, B>,
+    manifest: &OllamaManifest,
+    ext_manifest: Option<&Arc<OllamaManifest>>,
     stack_prefix: &str,
     parts: &[(&str, u32)],
 ) -> std::io::Result<()> {
     let mut stack_parts = Vec::with_capacity(parts.len());
     for (idx, &(blob_key, rows)) in parts.iter().enumerate() {
         let part_prefix = format!("{stack_prefix}.parts.{idx}");
-        let spec = register_weight_tensors(provider, manifest, &part_prefix, blob_key)?;
+        let spec = register_weight_tensors_from(provider, manifest, ext_manifest, &part_prefix, blob_key)?;
         stack_parts.push(OutputStackPart {
             rows,
             spec,
@@ -269,6 +325,25 @@ fn register_output_stack<B: Backend>(
     Ok(())
 }
 
+fn register_output_stack<B: Backend>(
+    provider: &mut VirtualParameterProvider<'_, B>,
+    manifest: &OllamaManifest,
+    stack_prefix: &str,
+    parts: &[(&str, u32)],
+) -> std::io::Result<()> {
+    register_output_stack_from(provider, manifest, None, stack_prefix, parts)
+}
+
+fn register_stacked_linear_from<B: Backend>(
+    provider: &mut VirtualParameterProvider<'_, B>,
+    manifest: &OllamaManifest,
+    ext_manifest: Option<&Arc<OllamaManifest>>,
+    virtual_linear_prefix: &str,
+    parts: &[(&str, u32)],
+) -> std::io::Result<()> {
+    register_output_stack_from(provider, manifest, ext_manifest, &format!("{virtual_linear_prefix}.weights"), parts)
+}
+
 fn register_stacked_linear<B: Backend>(
     provider: &mut VirtualParameterProvider<'_, B>,
     manifest: &OllamaManifest,
@@ -278,22 +353,26 @@ fn register_stacked_linear<B: Backend>(
     register_output_stack(provider, manifest, &format!("{virtual_linear_prefix}.weights"), parts)
 }
 
-fn register_rmsnorm<B: Backend>(
+fn register_rmsnorm_from<B: Backend>(
     provider: &mut VirtualParameterProvider<'_, B>,
+    ext_manifest: Option<&Arc<OllamaManifest>>,
     virtual_norm_prefix: &str,
     blob_key: &str,
     shape: &[u32],
 ) {
     provider.insert_tensor(
         format!("{virtual_norm_prefix}.scales"),
-        VirtualTensorSource::OllamaBlob {
-            blob_key: blob_key.to_owned(),
-            subtensor_name: blob_key.to_owned(),
-            dtype: DataType::F32,
-            shape: shape.into(),
-            bf16_to_f32: true,
-        },
+        make_ollama_blob_source(ext_manifest, blob_key, blob_key, DataType::F32, shape.into(), true),
     );
+}
+
+fn register_rmsnorm<B: Backend>(
+    provider: &mut VirtualParameterProvider<'_, B>,
+    virtual_norm_prefix: &str,
+    blob_key: &str,
+    shape: &[u32],
+) {
+    register_rmsnorm_from(provider, None, virtual_norm_prefix, blob_key, shape);
 }
 
 #[derive(Debug, Deserialize)]
@@ -1311,9 +1390,395 @@ fn translate_lfm3<B: Backend>(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct HfDFlash2InnerConfig {
+    block_size: u32,
+    target_layer_ids: Box<[u32]>,
+    #[serde(default = "default_dflash2_mask_token")]
+    mask_token_id: u64,
+    #[serde(default)]
+    conv_kernel_size: u32,
+    #[serde(default)]
+    conv_group_size: u32,
+    #[serde(default)]
+    selector_rank: u32,
+    #[serde(default)]
+    selector_top_k: u32,
+}
+
+fn default_dflash2_mask_token() -> u64 {
+    248077
+}
+
+#[derive(Debug, Deserialize)]
+struct HfDFlash2Config {
+    hidden_size: u32,
+    vocab_size: u32,
+    max_position_embeddings: u32,
+    num_hidden_layers: u32,
+    intermediate_size: u32,
+    #[serde(default = "default_norm_eps")]
+    rms_norm_eps: f32,
+    num_attention_heads: u32,
+    num_key_value_heads: u32,
+    head_dim: u32,
+    #[serde(default)]
+    sliding_window: Option<u32>,
+    #[serde(default = "default_dflash2_rope_theta")]
+    rope_theta: f32,
+    #[serde(default)]
+    block_size: Option<u32>,
+    #[serde(default)]
+    dflash_config: Option<HfDFlash2InnerConfig>,
+}
+
+fn default_dflash2_rope_theta() -> f32 {
+    10_000_000.0
+}
+
+fn dflash_norm(eps: f32) -> NormalizationConfig {
+    NormalizationConfig {
+        epsilon: eps,
+        scale_offset: None,
+        upcast_mode: UpcastMode::OnlyNormalization,
+        subtract_mean: false,
+        has_scale: true,
+        has_biases: false,
+    }
+}
+
+fn translate_ollama_dflash2<B: Backend>(
+    provider: &mut VirtualParameterProvider<'_, B>,
+    dflash_manifest: &Arc<OllamaManifest>,
+    is_external: bool,
+    num_target_layers: u32,
+) -> std::io::Result<(DFlashSpeculatorConfig, DFlashTfmTreeShape, usize)> {
+    let cfg_bytes = dflash_manifest.read_json_bytes("draft/config.json")?;
+    let df: HfDFlash2Config = serde_json::from_slice(&cfg_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let inner = df.dflash_config.as_ref().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "draft/config.json missing dflash_config")
+    })?;
+    let ext = is_external.then_some(dflash_manifest);
+    let prefix = "speculator.draft_model";
+    let h = df.hidden_size;
+    let i_dim = df.intermediate_size;
+    let kv_rows = df.num_key_value_heads * df.head_dim;
+    let block_size = df.block_size.unwrap_or(inner.block_size);
+    let conv_ksz = inner.conv_kernel_size;
+    let conv_gsz = inner.conv_group_size;
+
+    let mut total_bytes = 0usize;
+    let mut track_blob = |name: &str| {
+        if let Some(p) = dflash_manifest.blob_path_for(name)
+            && let Ok(meta) = std::fs::metadata(p)
+        {
+            total_bytes += meta.len() as usize;
+        }
+    };
+
+    register_linear_from(provider, dflash_manifest, ext, &format!("{prefix}.context_projection"), "draft.fc.weight")?;
+    track_blob("draft.fc.weight");
+    register_rmsnorm_from(provider, ext, &format!("{prefix}.context_norm"), "draft.hidden_norm.weight", &[h]);
+    track_blob("draft.hidden_norm.weight");
+    register_rmsnorm_from(provider, ext, &format!("{prefix}.output_norm"), "draft.norm.weight", &[h]);
+    track_blob("draft.norm.weight");
+
+    let mut kv_parts = Vec::with_capacity(df.num_hidden_layers as usize * 2);
+    for layer_idx in 0..df.num_hidden_layers {
+        kv_parts.push((format!("draft.layers.{layer_idx}.self_attn.k_proj.weight"), kv_rows));
+        kv_parts.push((format!("draft.layers.{layer_idx}.self_attn.v_proj.weight"), kv_rows));
+    }
+    let kv_refs: Vec<(&str, u32)> = kv_parts.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+    register_stacked_linear_from(
+        provider,
+        dflash_manifest,
+        ext,
+        &format!("{prefix}.state_kv_projection"),
+        &kv_refs,
+    )?;
+
+    let rope_config = AnyRoPEConfig::UnscaledRoPEConfig(UnscaledRoPEConfig {
+        ty: Default::default(),
+        base: df.rope_theta,
+        max_sequence_length: df.max_position_embeddings,
+        head_dim: df.head_dim,
+    });
+    let norm_cfg = dflash_norm(df.rms_norm_eps);
+    let q_rows = df.num_attention_heads * df.head_dim;
+
+    let conv_config = (conv_ksz > 0 && conv_gsz > 0).then(|| TransformerLayerConvConfig {
+        conv_config: SeparableCausalConvConfig {
+            has_biases: false,
+        },
+        kernel_projection_config: LinearConfig {},
+        conv_kernel_size: conv_ksz,
+        conv_group_size: conv_gsz,
+    });
+
+    let mut layer_configs = Vec::with_capacity(df.num_hidden_layers as usize);
+    for layer_idx in 0..df.num_hidden_layers {
+        let vp = format!("{prefix}.layers.{layer_idx}");
+        let hp = format!("draft.layers.{layer_idx}");
+
+        register_rmsnorm_from(
+            provider,
+            ext,
+            &format!("{vp}.mixer.pre_norm"),
+            &format!("{hp}.input_layernorm.weight"),
+            &[h],
+        );
+        if conv_config.is_some() {
+            for (sub, hp_conv) in [("mixer.conv", "attention_conv"), ("mlp.conv", "mlp_conv")] {
+                let bk = format!("{hp}.{hp_conv}.base_kernel");
+                let kp = format!("{hp}.{hp_conv}.kernel_projection.weight");
+                track_blob(&bk);
+                track_blob(&kp);
+                provider.insert_tensor(
+                    format!("{vp}.{sub}.pre_conv.weights"),
+                    VirtualTensorSource::OllamaDFlashConvKernel {
+                        manifest: Arc::clone(dflash_manifest),
+                        blob_key: bk.clone(),
+                        subtensor_name: bk.clone(),
+                        shape: [h, conv_ksz].into(),
+                        kernel_size: conv_ksz,
+                        side: 0,
+                    },
+                );
+                provider.insert_tensor(
+                    format!("{vp}.{sub}.post_conv.weights"),
+                    VirtualTensorSource::OllamaDFlashConvKernel {
+                        manifest: Arc::clone(dflash_manifest),
+                        blob_key: bk.clone(),
+                        subtensor_name: bk,
+                        shape: [h, conv_ksz].into(),
+                        kernel_size: conv_ksz,
+                        side: 1,
+                    },
+                );
+                register_linear_from(provider, dflash_manifest, ext, &format!("{vp}.{sub}.kernel_projection"), &kp)?;
+            }
+        }
+
+        let q_k = format!("{hp}.self_attn.q_proj.weight");
+        let k_k = format!("{hp}.self_attn.k_proj.weight");
+        let v_k = format!("{hp}.self_attn.v_proj.weight");
+        let o_k = format!("{hp}.self_attn.o_proj.weight");
+        track_blob(&q_k);
+        track_blob(&k_k);
+        track_blob(&v_k);
+        track_blob(&o_k);
+        register_stacked_linear_from(
+            provider,
+            dflash_manifest,
+            ext,
+            &format!("{vp}.mixer.body.qkvg_projection"),
+            &[(&q_k, q_rows), (&k_k, kv_rows), (&v_k, kv_rows)],
+        )?;
+        register_rmsnorm_from(
+            provider,
+            ext,
+            &format!("{vp}.mixer.body.query_norm"),
+            &format!("{hp}.self_attn.q_norm.weight"),
+            &[df.head_dim],
+        );
+        register_rmsnorm_from(
+            provider,
+            ext,
+            &format!("{vp}.mixer.body.key_norm"),
+            &format!("{hp}.self_attn.k_norm.weight"),
+            &[df.head_dim],
+        );
+        register_linear_from(provider, dflash_manifest, ext, &format!("{vp}.mixer.body.out_projection"), &o_k)?;
+
+        register_rmsnorm_from(
+            provider,
+            ext,
+            &format!("{vp}.mlp.pre_norm"),
+            &format!("{hp}.post_attention_layernorm.weight"),
+            &[h],
+        );
+        let up_k = format!("{hp}.mlp.up_proj.weight");
+        let gate_k = format!("{hp}.mlp.gate_proj.weight");
+        let down_k = format!("{hp}.mlp.down_proj.weight");
+        track_blob(&up_k);
+        track_blob(&gate_k);
+        track_blob(&down_k);
+        register_stacked_linear_from(
+            provider,
+            dflash_manifest,
+            ext,
+            &format!("{vp}.mlp.body.up_projection"),
+            &[(&up_k, i_dim), (&gate_k, i_dim)],
+        )?;
+        register_linear_from(provider, dflash_manifest, ext, &format!("{vp}.mlp.body.down_projection"), &down_k)?;
+
+        layer_configs.push(TransformerLayerConfig {
+            prologue_configs: [].into(),
+            mixer: MixerSublayerConfig {
+                common: SublayerConfigCommon {
+                    pre_norm_config: Some(norm_cfg.clone()),
+                    conv_config: conv_config.clone(),
+                    post_norm_config: None,
+                    connection_config: None,
+                    output_conv_config: None,
+                },
+                body_config: AnyTokenMixerConfig::AttentionConfig(AttentionConfig {
+                    ty: Default::default(),
+                    qkvg_projection_config: LinearConfig {},
+                    out_projection_config: LinearConfig {},
+                    query_norm_config: Some(HeadNormConfig::Normalization(norm_cfg.clone())),
+                    key_norm_config: Some(HeadNormConfig::Normalization(norm_cfg.clone())),
+                    num_heads: df.num_attention_heads,
+                    num_groups: df.num_key_value_heads,
+                    head_dim: df.head_dim,
+                    is_causal: true,
+                    scale: Some(1.0 / (df.head_dim as f32).sqrt()),
+                    sliding_window_size: df.sliding_window,
+                    logit_soft_cap: None,
+                    has_sinks: false,
+                    has_qkvg_biases: false,
+                    has_out_biases: false,
+                    has_gate: false,
+                    has_per_head_gate: false,
+                    normalize_values: false,
+                    is_kv_sharing: false,
+                    log_scaling_config: None,
+                    stacked_projection_config: None,
+                }),
+            },
+            mlp: MlpSublayerConfig {
+                common: SublayerConfigCommon {
+                    pre_norm_config: Some(norm_cfg.clone()),
+                    conv_config: conv_config.clone(),
+                    post_norm_config: None,
+                    connection_config: None,
+                    output_conv_config: None,
+                },
+                body_config: AnyMLPConfig::DenseMLPConfig(DenseMLPConfig::unclipped(
+                    LinearConfig {},
+                    AnyActivation::SiLU(SiLU::default()),
+                    false,
+                    false,
+                )),
+            },
+            epilogue_configs: [].into(),
+            hidden_dim: None,
+            kv_source_layer_index: None,
+            rope_config: Some(rope_config.clone()),
+        });
+    }
+
+    let mut candidate_selector_config = None;
+    let hp_sel = "draft.candidate_selector.hidden_projection.weight";
+    let pre_sel = "draft.candidate_selector.predecessor_codebook";
+    let suc_sel = "draft.candidate_selector.successor_codebook";
+    if inner.selector_rank > 0
+        && inner.selector_top_k > 0
+        && dflash_manifest.blob_path_for(hp_sel).is_some()
+        && dflash_manifest.blob_path_for(pre_sel).is_some()
+        && dflash_manifest.blob_path_for(suc_sel).is_some()
+    {
+        track_blob(hp_sel);
+        track_blob(pre_sel);
+        track_blob(suc_sel);
+        let sel_prefix = "speculator.candidate_selector";
+        register_linear_from(provider, dflash_manifest, ext, &format!("{sel_prefix}.hidden_projection"), hp_sel)?;
+        provider.insert_tensor(
+            format!("{sel_prefix}.predecessor_codebook"),
+            make_ollama_blob_source(
+                ext,
+                pre_sel,
+                pre_sel,
+                DataType::BF16,
+                [df.vocab_size, inner.selector_rank].into(),
+                false,
+            ),
+        );
+        provider.insert_tensor(
+            format!("{sel_prefix}.successor_codebook"),
+            make_ollama_blob_source(
+                ext,
+                suc_sel,
+                suc_sel,
+                DataType::BF16,
+                [df.vocab_size, inner.selector_rank].into(),
+                false,
+            ),
+        );
+        candidate_selector_config = Some(DFlashCandidateSelectorConfig {
+            rank: inner.selector_rank,
+            top_k: inner.selector_top_k,
+            vocab_size: df.vocab_size,
+            hidden_projection_config: LinearConfig {},
+        });
+    }
+
+    let draft_config = DFlashDraftConfig {
+        model_dim: h,
+        hidden_dim: i_dim,
+        block_size,
+        mask_token_id: inner.mask_token_id,
+        target_layer_ids: inner.target_layer_ids.clone(),
+        num_target_layers,
+        vocab_size: df.vocab_size,
+        context_projection_config: LinearConfig {},
+        context_norm_config: norm_cfg.clone(),
+        rope_config,
+        layer_configs: layer_configs.into_boxed_slice(),
+        output_norm_config: norm_cfg,
+    };
+    let use_selector = candidate_selector_config.is_some()
+        && std::env::var("UZU_DFLASH_SELECTOR").ok().as_deref() != Some("0");
+    let default_budget = if draft_config.layer_configs.iter().all(|l| match &l.mixer.body_config {
+        AnyTokenMixerConfig::AttentionConfig(a) => a.is_causal,
+        _ => false,
+    }) {
+        block_size.min(4)
+    } else {
+        block_size
+    };
+    let budget = std::env::var("UZU_DFLASH_BUDGET")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|b| b.clamp(2, block_size))
+        .unwrap_or(default_budget);
+    let spec_config = DFlashSpeculatorConfig {
+        ty: Default::default(),
+        draft_config,
+        adapter_config: None,
+        confidence_head_config: None,
+        candidate_selector_config,
+    };
+    let shape = DFlashTfmTreeShape {
+        tree_budget: budget,
+        max_tree_depth: budget,
+        dflash_depth_override: (budget < block_size).then_some(budget),
+        construction_method: if use_selector {
+            DFlashTfmTreeConstructionMethod::CandidateSelector
+        } else {
+            DFlashTfmTreeConstructionMethod::Argmax
+        },
+    };
+    Ok((spec_config, shape, total_bytes))
+}
+
+enum DrafterSource {
+    None,
+    VirtualDFlash2(DFlashSpeculatorConfig, DFlashTfmTreeShape),
+    DirectoryDFlash(crate::speculators::dflash_tfm::ResolvedDFlashTfmSpeculator),
+    #[allow(dead_code)]
+    StandaloneMtpValidated {
+        tensor_count: usize,
+        weight_bytes: usize,
+    },
+}
+
 pub(crate) async fn load_ollama_language_model<B: Backend>(
     engine: &Arc<Engine<B>>,
     manifest_path: &Path,
+    drafter_path: Option<&Path>,
+    enable_ane_lfm3: bool,
 ) -> Result<LanguageModel<B>, EngineLoadLanguageModelError<B>> {
     let manifest = Arc::new(OllamaManifest::open(manifest_path, None)?);
     let cfg_bytes = manifest.read_json_bytes("config.json")?;
@@ -1339,16 +1804,140 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         },
     };
 
+    let num_target_layers = config.decoder_config.transformer_config.layer_configs.len() as u32;
+    let drafter_source = match drafter_path {
+        None if manifest.blob_path_for("draft/config.json").is_some() => {
+            let (spec_cfg, shape, drafter_bytes) =
+                translate_ollama_dflash2(&mut provider, &manifest, false, num_target_layers)?;
+            engine
+                .governor()
+                .try_reserve("ollama:dflash2-bundled", ModelRole::SpeculativeDrafter, drafter_bytes)
+                .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+            DrafterSource::VirtualDFlash2(spec_cfg, shape)
+        },
+        None => DrafterSource::None,
+        Some(dpath) if dpath.is_dir() => {
+            if dpath.join("shapes.json").exists() {
+                if let Some(resolved) = DFlashTfmSpeculator::<B>::resolve(dpath, engine.context().as_ref()).await? {
+                    if let Ok(meta) = std::fs::metadata(dpath.join("model.safetensors")) {
+                        engine
+                            .governor()
+                            .try_reserve("dir:dflash", ModelRole::SpeculativeDrafter, meta.len() as usize)
+                            .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+                    }
+                    DrafterSource::DirectoryDFlash(resolved)
+                } else {
+                    DrafterSource::None
+                }
+            } else {
+                return Err(EngineLoadLanguageModelError::IO(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unsupported drafter directory (missing shapes.json): {}", dpath.display()),
+                )));
+            }
+        },
+        Some(dpath) => {
+            if let Ok(ext_manifest) = OllamaManifest::open(dpath, None).map(Arc::new) {
+                if ext_manifest.blob_path_for("draft/config.json").is_some() {
+                    let (spec_cfg, shape, drafter_bytes) =
+                        translate_ollama_dflash2(&mut provider, &ext_manifest, true, num_target_layers)?;
+                    engine
+                        .governor()
+                        .try_reserve(
+                            &format!("ollama:dflash2:{}", dpath.display()),
+                            ModelRole::SpeculativeDrafter,
+                            drafter_bytes,
+                        )
+                        .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+                    DrafterSource::VirtualDFlash2(spec_cfg, shape)
+                } else {
+                    let mut mtp_count = 0usize;
+                    let mut mtp_bytes = 0usize;
+                    for name in ext_manifest.layer_names() {
+                        if name.starts_with("mtp.") || name.contains("blk.40") {
+                            mtp_count += 1;
+                            if let Some(p) = ext_manifest.blob_path_for(name)
+                                && let Ok(meta) = std::fs::metadata(p)
+                            {
+                                mtp_bytes += meta.len() as usize;
+                            }
+                        }
+                    }
+                    if mtp_count == 0 {
+                        return Err(EngineLoadLanguageModelError::IO(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "drafter manifest {} contains neither draft/config.json nor mtp.*/blk.40 tensors",
+                                dpath.display()
+                            ),
+                        )));
+                    }
+                    engine
+                        .governor()
+                        .try_reserve(
+                            &format!("ollama:mtp:{}", dpath.display()),
+                            ModelRole::SpeculativeDrafter,
+                            mtp_bytes,
+                        )
+                        .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+                    DrafterSource::StandaloneMtpValidated {
+                        tensor_count: mtp_count,
+                        weight_bytes: mtp_bytes,
+                    }
+                }
+            } else {
+                let loader = ParameterLoader::new(dpath, engine.context().as_ref()).await?;
+                let file_bytes = std::fs::metadata(dpath).map(|m| m.len() as usize).unwrap_or(0);
+                let _ = loader;
+                engine
+                    .governor()
+                    .try_reserve(&format!("safetensors:mtp:{}", dpath.display()), ModelRole::SpeculativeDrafter, file_bytes)
+                    .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+                DrafterSource::StandaloneMtpValidated {
+                    tensor_count: 1,
+                    weight_bytes: file_bytes,
+                }
+            }
+        },
+    };
+
+    let (tree_budget, hidden_indices): (Option<u32>, Option<&[u32]>) = match &drafter_source {
+        DrafterSource::VirtualDFlash2(cfg, shape) => {
+            (Some(shape.tree_budget), Some(&cfg.draft_config.target_layer_ids))
+        },
+        DrafterSource::DirectoryDFlash(resolved) => {
+            (Some(resolved.tree_budget()), Some(resolved.hidden_feature_indices()))
+        },
+        DrafterSource::None | DrafterSource::StandaloneMtpValidated { .. } => (None, None),
+    };
+
     let data_type = DataType::BF16;
     let decoder = Decoder::new(
         data_type,
         &config.decoder_config,
-        None,
-        None,
+        tree_budget,
+        hidden_indices,
         &provider.tree().subtree("decoder"),
         engine.context().as_ref(),
     )
     .await?;
+
+    let speculator = match drafter_source {
+        DrafterSource::VirtualDFlash2(cfg, shape) => Some(
+            DFlashTfmSpeculator::load_from_tree(
+                cfg,
+                shape,
+                &provider.tree().subtree("speculator"),
+                decoder.embedding(),
+                engine.context().clone(),
+            )
+            .await?,
+        ),
+        DrafterSource::DirectoryDFlash(resolved) => {
+            Some(DFlashTfmSpeculator::load(resolved, decoder.embedding(), engine.context().clone()).await?)
+        },
+        DrafterSource::None | DrafterSource::StandaloneMtpValidated { .. } => None,
+    };
 
     provider.assert_all_tensors_read()?;
 
@@ -1358,15 +1947,317 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
             .map_err(EngineLoadLanguageModelError::Backend)?;
     let vocab_size = config.decoder_config.vocab_size as usize;
 
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    let ane_lfm3 = if enable_ane_lfm3 {
+        if model_type == "lfm3" {
+            build_ollama_ane_lfm3(&manifest, &cfg_bytes, engine.governor())
+        } else {
+            eprintln!("[ane] --enable-ane-lfm3 is strictly scoped to LFM3 batched prefill; keeping {model_type} on Metal");
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(not(all(feature = "ane", target_os = "macos")))]
+    if enable_ane_lfm3 {
+        eprintln!("[ane] --enable-ane-lfm3 requested without `ane` feature enabled on macOS; falling back to Metal");
+    }
+
     Ok(LanguageModel::from_parts(
         engine.clone(),
         decoder,
-        None,
+        speculator,
         sampling,
         context_ring_update,
         config.generation_config,
         tokenizer,
         None,
         vocab_size,
+        #[cfg(all(feature = "ane", target_os = "macos"))]
+        ane_lfm3,
     ))
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn read_ollama_f32_vector(
+    manifest: &OllamaManifest,
+    key: &str,
+) -> std::io::Result<Box<[f32]>> {
+    use std::os::unix::fs::FileExt;
+    let (path, data_offset, _meta, tensors) = manifest.read_tensor_header(key)?;
+    let t = tensors
+        .get(key)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing tensor {key}")))?;
+    let byte_len = (t.data_offsets.1 - t.data_offsets.0) as usize;
+    let mut bytes = vec![0u8; byte_len];
+    std::fs::File::open(&path)?.read_exact_at(&mut bytes, data_offset + t.data_offsets.0)?;
+    let out: Vec<f32> = match t.dtype.as_str() {
+        "F32" => bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        "BF16" => bytes
+            .chunks_exact(2)
+            .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect(),
+        "F16" => bytes
+            .chunks_exact(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect(),
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported vector dtype {other} for {key}"),
+            ));
+        },
+    };
+    Ok(out.into_boxed_slice())
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn read_ollama_linear_parts_raw(
+    manifest: &OllamaManifest,
+    key: &str,
+) -> std::io::Result<(usize, usize, Vec<half::f16>)> {
+    use std::os::unix::fs::FileExt;
+    let (path, data_offset, meta, tensors) = manifest.read_tensor_header(key)?;
+    let t = tensors
+        .get(key)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing tensor {key}")))?;
+    let file = std::fs::File::open(&path)?;
+    let quant_type = meta.get("quant_type").map(String::as_str).unwrap_or("");
+    if t.dtype == "U32" && quant_type == "mxfp8" {
+        let [rows, u32_cols] = t.shape.as_slice() else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("expected 2D U32 {key}")));
+        };
+        let rows = *rows;
+        let cols = *u32_cols * 4;
+        let code_bytes_len = (t.data_offsets.1 - t.data_offsets.0) as usize;
+        let mut codes = vec![0u8; code_bytes_len];
+        file.read_exact_at(&mut codes, data_offset + t.data_offsets.0)?;
+        let scale_key = format!("{key}.scale");
+        let st = tensors
+            .get(&scale_key)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing scale {scale_key}")))?;
+        let mut scales = vec![0u8; (st.data_offsets.1 - st.data_offsets.0) as usize];
+        file.read_exact_at(&mut scales, data_offset + st.data_offsets.0)?;
+        let surf = crate::backends::ane::lfm3_prefill::mxfp8_to_fp16_iosurface(&codes, &scales, rows, cols)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut vals = Vec::with_capacity(rows * cols);
+        surf.read_f16(|s| vals.extend_from_slice(&s[..rows * cols]));
+        Ok((rows, cols, vals))
+    } else {
+        let [rows, cols] = t.shape.as_slice() else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("expected 2D {key}")));
+        };
+        let rows = *rows;
+        let cols = *cols;
+        let mut bytes = vec![0u8; (t.data_offsets.1 - t.data_offsets.0) as usize];
+        file.read_exact_at(&mut bytes, data_offset + t.data_offsets.0)?;
+        let vals = match t.dtype.as_str() {
+            "BF16" => bytes
+                .chunks_exact(2)
+                .map(|c| half::f16::from_f32(half::bf16::from_le_bytes([c[0], c[1]]).to_f32()))
+                .collect(),
+            "F16" => bytes
+                .chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]))
+                .collect(),
+            "F32" => bytes
+                .chunks_exact(4)
+                .map(|c| half::f16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                .collect(),
+            other => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unsupported dtype {other} for {key}"),
+                ));
+            },
+        };
+        Ok((rows, cols, vals))
+    }
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn load_stacked_fp16_iosurface(
+    manifest: &OllamaManifest,
+    keys: &[&str],
+) -> std::io::Result<std::sync::Arc<crate::backends::ane::iosurface_bridge::AneIoSurface>> {
+    let mut total_rows = 0usize;
+    let mut expected_cols = None;
+    let mut all_vals = Vec::new();
+    for &key in keys {
+        let (rows, cols, vals) = read_ollama_linear_parts_raw(manifest, key)?;
+        if let Some(c) = expected_cols {
+            if c != cols {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("mismatched cols in stacked ANE weight {key}: {cols} != {c}"),
+                ));
+            }
+        } else {
+            expected_cols = Some(cols);
+        }
+        total_rows += rows;
+        all_vals.extend_from_slice(&vals);
+    }
+    let cols = expected_cols.unwrap_or(0);
+    let surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(total_rows, cols)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    surf.write_f16(|dst| {
+        dst[..all_vals.len()].copy_from_slice(&all_vals);
+    });
+    Ok(std::sync::Arc::new(surf))
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn build_ollama_ane_lfm3(
+    manifest: &OllamaManifest,
+    cfg_bytes: &[u8],
+    governor: &crate::engine::governor::MemoryGovernor,
+) -> Option<std::sync::Arc<crate::engine::language_model::AneLfm3RuntimeBinding>> {
+    use crate::backends::ane::lfm3_prefill::{AneLfm3Coprocessor, AneLfm3LayerWeights, AneLfm3MixerWeights};
+
+    if !crate::backends::ane::is_available() {
+        eprintln!("[ane] AppleNeuralEngine dynamically unavailable; LFM3 batched prefill falling back to Metal");
+        return None;
+    }
+    let hf: HfLfm3Config = match serde_json::from_slice(cfg_bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[ane] LFM3 config parse failed ({e}); falling back to Metal");
+            return None;
+        },
+    };
+    let full_rope = hf.rope_parameters.get("full_attention")?;
+    let swa_rope = hf.rope_parameters.get("sliding_attention")?;
+    let Ok((embed_path, embed_data_offset, _, embed_tensors)) = manifest.read_tensor_header("model.embed_tokens.weight") else {
+        eprintln!("[ane] LFM3 embed_tokens header missing; falling back to Metal");
+        return None;
+    };
+    let embed_meta = embed_tensors.get("model.embed_tokens.weight")?;
+    let embed_offset = embed_data_offset + embed_meta.data_offsets.0;
+    let Ok(output_norm) = read_ollama_f32_vector(manifest, "model.embedding_norm.weight") else {
+        eprintln!("[ane] LFM3 embedding_norm load failed; falling back to Metal");
+        return None;
+    };
+
+    let mut ane_weight_bytes = 0usize;
+    let mut layers = Vec::with_capacity(hf.num_hidden_layers as usize);
+    for (idx, layer_type) in hf.layer_types.iter().enumerate() {
+        let hp = format!("model.layers.{idx}");
+        let mixer_norm = read_ollama_f32_vector(manifest, &format!("{hp}.operator_norm.weight")).ok()?;
+        let mixer_post_norm = if hf.use_sandwich_norm {
+            Some(read_ollama_f32_vector(manifest, &format!("{hp}.post_operator_norm.weight")).ok()?)
+        } else {
+            None
+        };
+        let mlp_norm = read_ollama_f32_vector(manifest, &format!("{hp}.ffn_norm.weight")).ok()?;
+        let mlp_post_norm = if hf.use_sandwich_norm {
+            Some(read_ollama_f32_vector(manifest, &format!("{hp}.post_ffn_norm.weight")).ok()?)
+        } else {
+            None
+        };
+        let w_up = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.feed_forward.w3.weight")]).ok()?;
+        let w_gate = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.feed_forward.w1.weight")]).ok()?;
+        let w_down = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.feed_forward.w2.weight")]).ok()?;
+        ane_weight_bytes += w_up.byte_len() + w_gate.byte_len() + w_down.byte_len();
+
+        let mixer = match layer_type.as_str() {
+            "conv" => {
+                let in_proj_w = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.conv.in_proj.weight")]).ok()?;
+                let out_proj_w = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.conv.out_proj.weight")]).ok()?;
+                let conv_weights_raw = read_ollama_f32_vector(manifest, &format!("{hp}.conv.conv.weight")).ok()?;
+                // Transpose `[d, kernel_size]` -> `[kernel_size, d]` for contiguous SIMD tap sweeps.
+                let ksz = hf.conv_l_cache as usize;
+                let hd_sz = hf.hidden_size as usize;
+                let mut conv_weights = vec![0.0f32; conv_weights_raw.len()];
+                for ch in 0..hd_sz {
+                    for tap in 0..ksz {
+                        conv_weights[tap * hd_sz + ch] = conv_weights_raw[ch * ksz + tap];
+                    }
+                }
+                ane_weight_bytes += in_proj_w.byte_len() + out_proj_w.byte_len();
+                AneLfm3MixerWeights::ShortConv {
+                    in_proj_w,
+                    out_proj_w,
+                    conv_weights: conv_weights.into_boxed_slice(),
+                    kernel_size: hf.conv_l_cache,
+                }
+            },
+            "full_attention" | "sliding_attention" => {
+                let is_sliding = layer_type == "sliding_attention";
+                let qkvg_proj_w = load_stacked_fp16_iosurface(
+                    manifest,
+                    &[
+                        &format!("{hp}.self_attn.q_proj.weight"),
+                        &format!("{hp}.self_attn.k_proj.weight"),
+                        &format!("{hp}.self_attn.v_proj.weight"),
+                        &format!("{hp}.self_attn.gate_proj.weight"),
+                    ],
+                )
+                .ok()?;
+                let out_proj_w = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.self_attn.o_proj.weight")]).ok()?;
+                let q_norm = read_ollama_f32_vector(manifest, &format!("{hp}.self_attn.q_norm.weight")).ok()?;
+                let k_norm = read_ollama_f32_vector(manifest, &format!("{hp}.self_attn.k_norm.weight")).ok()?;
+                ane_weight_bytes += qkvg_proj_w.byte_len() + out_proj_w.byte_len();
+                let rope_params = if is_sliding { swa_rope } else { full_rope };
+                AneLfm3MixerWeights::Attention {
+                    qkvg_proj_w,
+                    out_proj_w,
+                    q_norm,
+                    k_norm,
+                    num_heads: hf.num_attention_heads,
+                    num_kv_heads: hf.num_key_value_heads,
+                    head_dim: hf.head_dim,
+                    rope_base: rope_params.rope_theta.unwrap_or(10_000.0),
+                    sliding_window: is_sliding.then_some(hf.sliding_window),
+                }
+            },
+            _ => return None,
+        };
+        layers.push(AneLfm3LayerWeights {
+            mixer_norm,
+            mixer_post_norm,
+            mlp_norm,
+            mlp_post_norm,
+            mixer,
+            w_up,
+            w_gate,
+            w_down,
+        });
+    }
+
+    if let Err(err) = governor.try_reserve(
+        "ane:lfm3_fp16_coprocessor",
+        crate::engine::governor::ModelRole::Sidecar,
+        ane_weight_bytes,
+    ) {
+        eprintln!("[ane] MemoryGovernor rejected ANE LFM3 weights ({err}); falling back to Metal");
+        return None;
+    }
+
+    let coproc = match AneLfm3Coprocessor::new(hf.hidden_size, hf.intermediate_size, hf.norm_eps, layers, output_norm) {
+        Ok(c) => std::sync::Arc::new(c),
+        Err(e) => {
+            eprintln!("[ane] LFM3 coprocessor init failed ({e}); falling back to Metal");
+            return None;
+        },
+    };
+    if let Err(e) = coproc.warmup_buckets() {
+        eprintln!("[ane] LFM3 Orion bucket warmup failed ({e}); falling back to Metal");
+        return None;
+    }
+    eprintln!(
+        "[ane] Initialized dynamic ANE LFM3 coprocessor ({} layers, {:.1} MiB FP16 IOSurface weights, {} Orion buckets compiled)",
+        hf.num_hidden_layers,
+        ane_weight_bytes as f64 / (1024.0 * 1024.0),
+        coproc.templates.compile_count()
+    );
+    Some(std::sync::Arc::new(crate::engine::language_model::AneLfm3RuntimeBinding {
+        coprocessor: coproc,
+        embed_path,
+        embed_offset,
+        model_dim: hf.hidden_size as usize,
+    }))
 }

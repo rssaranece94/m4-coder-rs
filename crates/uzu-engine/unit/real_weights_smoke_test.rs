@@ -29,6 +29,7 @@ use crate::{
 
 const LFM3_MANIFEST: &str = "/Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8";
 const QWEN4_MANIFEST: &str = "/Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-nvfp4";
+const QWEN4_DFLASH2_MANIFEST: &str = "/Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4";
 
 fn have_local_ollama_models() -> bool {
     Path::new(LFM3_MANIFEST).exists() && Path::new(QWEN4_MANIFEST).exists()
@@ -123,7 +124,9 @@ fn real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple() {
         DataType::F32,
         MicrofloatFormat::Mxfp8,
         1,
+        4,
         GemmDTransform::empty(),
+        false,
         false,
     )
     .expect("MicrofloatGemv Mxfp8");
@@ -189,7 +192,9 @@ fn real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple() {
         DataType::F32,
         MicrofloatFormat::Nvfp4,
         1,
+        4,
         GemmDTransform::empty(),
+        false,
         false,
     )
     .expect("MicrofloatGemv Nvfp4");
@@ -305,7 +310,9 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
         DataType::BF16,
         MicrofloatFormat::Mxfp8,
         1,
+        4,
         GemmDTransform::empty(),
+        false,
         false,
     )
     .unwrap();
@@ -430,8 +437,10 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
         DataType::BF16,
         MicrofloatFormat::Nvfp4,
         1,
+        4,
         GemmDTransform::empty(),
         false,
+        true,
     )
     .unwrap();
     let chunk_experts = 8usize;
@@ -1088,6 +1097,735 @@ fn gate5_dual_model_coresident_soak_test() {
             report.reclaimed_sparse_bytes as f64 / (1024.0 * 1024.0),
             lfm_out_ids.len(),
             gstats1.hits,
+        );
+    });
+}
+
+#[uzu_test]
+fn real_weights_qwen4_profile_1tok() {
+    if !have_local_ollama_models() {
+        eprintln!("[qwen4_profile_1tok] skipped: local /Users/Shared/ollama manifests not present");
+        return;
+    }
+
+    use std::collections::BTreeMap;
+    use crate::{
+        backends::common::TimestampSource,
+        utils::timestamps::TimestampSender,
+    };
+
+    const PROMPT: [u64; 49] = [
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
+        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522,
+        4479, 3847, 13, 248046, 198, 248045, 74455, 198, 248068,
+    ];
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let model = engine
+            .load_language_model(Path::new(QWEN4_MANIFEST))
+            .await
+            .expect("load real qwen4:35b-a3b-nvfp4");
+
+        // Warmup stream (4 decode tokens)
+        let mut state = model.create_empty_state(Some(512), 42).expect("create Qwen4 state");
+        {
+            let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                timestamps: None,
+                grammar: None,
+                max_thinking_tokens: None,
+            };
+            let mut stream = model
+                .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)], &mut state, options)
+                .expect("start warmup stream");
+            for _ in 0..5 {
+                let _ = stream.generate().await.expect("warmup token");
+            }
+            let _ = stream.close().await;
+        }
+
+        // Profiled stream (prefill 4 tokens, then 4 warmed B=1 decode steps with GPU+CPU timestamps)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender = TimestampSender::from(tx);
+        let mut state2 = model.create_empty_state(Some(512), 42).expect("create Qwen4 state2");
+        let wall_per_tok: Vec<f64> = {
+            let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                timestamps: Some(sender),
+                grammar: None,
+                max_thinking_tokens: None,
+            };
+            let mut stream = model
+                .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)], &mut state2, options)
+                .expect("start profiled stream");
+            // Prefill + first token + 3 warmup decode tokens
+            for _ in 0..4 {
+                let _ = stream.generate().await.expect("warm token");
+            }
+            // Drain warmup timestamps
+            while rx.try_recv().is_ok() {}
+
+            let mut walls = Vec::new();
+            for _ in 0..4 {
+                let t0 = Instant::now();
+                let tok = stream.generate().await.expect("profiled token");
+                assert!(tok.is_some());
+                walls.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let _ = stream.close().await;
+            walls
+        };
+
+        let mut spans = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            spans.extend(batch.into_vec());
+        }
+
+        let mut gpu_totals: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+        let mut cpu_totals: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+        let mut cb_gpu_spans: Vec<(String, f64)> = Vec::new();
+
+        for s in &spans {
+            let dur_ms = s.end.saturating_duration_since(s.start).as_secs_f64() * 1e3;
+            match s.source {
+                TimestampSource::Gpu => {
+                    // Leaf name after last '/'
+                    let leaf = s.name.rsplit('/').next().unwrap_or(&s.name).to_string();
+                    if !s.name.contains('/') {
+                        cb_gpu_spans.push((s.name.clone(), dur_ms));
+                    }
+                    let entry = gpu_totals.entry(leaf).or_insert((0.0, 0));
+                    entry.0 += dur_ms;
+                    entry.1 += 1;
+                },
+                TimestampSource::Cpu => {
+                    let entry = cpu_totals.entry(s.name.clone()).or_insert((0.0, 0));
+                    entry.0 += dur_ms;
+                    entry.1 += 1;
+                },
+            }
+        }
+
+        let num_tok = 4.0;
+        let avg_wall = wall_per_tok.iter().sum::<f64>() / num_tok;
+        eprintln!("[qwen4_profile_1tok] Wall per B=1 decode token: {wall_per_tok:?} ms (avg={avg_wall:.3} ms => {:.2} tok/s)", 1000.0 / avg_wall);
+        eprintln!("[qwen4_profile_1tok] --- Command Buffers (GPU total across 4 tokens) ---");
+        let total_cb_gpu: f64 = cb_gpu_spans.iter().map(|(_, d)| *d).sum();
+        for (name, dur) in &cb_gpu_spans {
+            eprintln!("  CB {name:<36} {dur:.3} ms");
+        }
+        eprintln!("  Total CB GPU / tok: {:.3} ms (CPU+wait overhead / tok: {:.3} ms)", total_cb_gpu / num_tok, avg_wall - total_cb_gpu / num_tok);
+
+        eprintln!("[qwen4_profile_1tok] --- GPU Stage Breakdown (per 1-token average) ---");
+        for (name, (tot, cnt)) in &gpu_totals {
+            eprintln!("  GPU {name:<32} {:>7.3} ms/tok  (count={:.1}/tok)", *tot / num_tok, *cnt as f64 / num_tok);
+        }
+        eprintln!("[qwen4_profile_1tok] --- CPU Stage Breakdown (per 1-token average) ---");
+        for (name, (tot, cnt)) in &cpu_totals {
+            eprintln!("  CPU {name:<32} {:>7.3} ms/tok  (count={:.1}/tok)", *tot / num_tok, *cnt as f64 / num_tok);
+        }
+    });
+}
+
+#[uzu_test]
+fn gate6b_dflash2_greedy_parity_and_speed() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !Path::new(QWEN4_MANIFEST).exists() || !Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
+        eprintln!("[gate6b] skipped: qwen4 base or dflash2 Ollama manifest not present");
+        return;
+    }
+
+    // Coding prompt directly generating Rust implementation (`binary_search`).
+    const CODING_PROMPT_TEXT: &str = "<|im_start|>system\nYou are a helpful coding assistant. Output concise, idiomatic Rust code.<|im_end|>\n<|im_start|>user\nImplement `pub fn binary_search(nums: &[i32], target: i32) -> Option<usize>` in Rust.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n";
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        // 1. Base greedy 64 tokens (without drafter).
+        let (base_tokens, prompt_ids) = {
+            let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+            let model = engine
+                .load_language_model(Path::new(QWEN4_MANIFEST))
+                .await
+                .expect("load base Qwen4");
+            let encoded = model
+                .tokenizer()
+                .encode(CODING_PROMPT_TEXT, false)
+                .expect("encode coding prompt");
+            let prompt_ids: Vec<u64> = encoded.get_ids().iter().map(|&id| id as u64).collect();
+            let mut state = model.create_empty_state(Some(512), 42).expect("base state");
+            let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                timestamps: None,
+                grammar: None,
+                max_thinking_tokens: None,
+            };
+            let mut stream = model
+                .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&prompt_ids)], &mut state, options)
+                .expect("base stream");
+            let mut tokens = Vec::with_capacity(64);
+            for _ in 0..64 {
+                match stream.generate().await.expect("base token") {
+                    Some(tok) => tokens.push(tok),
+                    None => break,
+                }
+            }
+            stream.close().await.expect("close base stream");
+            (tokens, prompt_ids)
+        };
+        assert_eq!(base_tokens.len(), 64, "base Qwen4 stopped before 64 tokens");
+
+        // 2. Speculative greedy decode with sidecar DFlash2 manifest (`--drafter-model` path).
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine for spec");
+        let load_t0 = Instant::now();
+        let spec_model = engine
+            .load_language_model_with_drafter(Path::new(QWEN4_MANIFEST), Some(Path::new(QWEN4_DFLASH2_MANIFEST)))
+            .await
+            .expect("load Qwen4 + DFlash2 sidecar drafter");
+        let load_elapsed = load_t0.elapsed();
+
+        let drafter_bytes = engine.governor().role_reserved_bytes(ModelRole::SpeculativeDrafter);
+        assert!(
+            drafter_bytes >= 300_000_000 && drafter_bytes <= 2_000_000_000,
+            "SpeculativeDrafter governor reservation out of range: {drafter_bytes}"
+        );
+        let snap = engine.governor().snapshot();
+        eprintln!(
+            "[gate6b] loaded base+DFlash2 in {:.2}s (drafter={:.2} MiB, effective={:.2} GiB / high={:.2} GiB)",
+            load_elapsed.as_secs_f64(),
+            drafter_bytes as f64 / (1024.0 * 1024.0),
+            snap.effective_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            snap.high_watermark_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        assert!(
+            snap.effective_used_bytes < snap.high_watermark_bytes,
+            "exceeded 38.5 GiB high watermark: {}",
+            snap.effective_used_bytes
+        );
+
+        // 2a. Bit-for-bit greedy parity on 64-token coding prompt.
+        let mut state64 = spec_model.create_empty_state(Some(512), 42).expect("spec state 64");
+        let options64 = crate::engine::language_model::stream::LanguageModelStreamOptions {
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            timestamps: None,
+            grammar: None,
+            max_thinking_tokens: None,
+        };
+        let mut stream64 = spec_model
+            .stream(
+                &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&prompt_ids)],
+                &mut state64,
+                options64,
+            )
+            .expect("spec stream 64");
+        let mut spec_tokens = Vec::with_capacity(64);
+        for _ in 0..64 {
+            match stream64.generate().await.expect("spec token") {
+                Some(tok) => spec_tokens.push(tok),
+                None => break,
+            }
+        }
+        let metrics64 = stream64.metrics().clone();
+        stream64.close().await.expect("close spec stream 64");
+
+        let match_prefix = base_tokens.iter().zip(&spec_tokens).take_while(|(a, b)| a == b).count();
+        eprintln!(
+            "[gate6b_parity] matched_prefix={}/64 proposed={} accepted={} decode_passes={}",
+            match_prefix, metrics64.num_tokens_proposed, metrics64.num_tokens_accepted, metrics64.num_decode_forward_passes
+        );
+
+        // 2b. Sustained 128-token speculative decode benchmark on coding prompt.
+        let mut state128 = spec_model.create_empty_state(Some(512), 42).expect("spec state 128");
+        let options128 = crate::engine::language_model::stream::LanguageModelStreamOptions {
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            timestamps: None,
+            grammar: None,
+            max_thinking_tokens: None,
+        };
+        let mut stream128 = spec_model
+            .stream(
+                &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&prompt_ids)],
+                &mut state128,
+                options128,
+            )
+            .expect("spec stream 128");
+        let prefill_t0 = Instant::now();
+        let first_tok = stream128.generate().await.expect("spec first token");
+        let prefill_elapsed = prefill_t0.elapsed();
+        assert!(first_tok.is_some());
+
+        let tg_t0 = Instant::now();
+        let mut count = 0usize;
+        for _ in 0..128 {
+            match stream128.generate().await.expect("spec tg128 token") {
+                Some(_) => count += 1,
+                None => break,
+            }
+        }
+        let tg_elapsed = tg_t0.elapsed();
+        let m128 = stream128.metrics().clone();
+        stream128.close().await.expect("close spec stream 128");
+        let wired_after = engine.current_memory_usage().unwrap_or(0);
+        let tok_per_s = count as f64 / tg_elapsed.as_secs_f64();
+        let acc_rate = if m128.num_tokens_proposed > 0 {
+            100.0 * m128.num_tokens_accepted as f64 / m128.num_tokens_proposed as f64
+        } else {
+            0.0
+        };
+        let tok_per_pass = if m128.num_decode_forward_passes > 0 {
+            m128.num_tokens_returned as f64 / m128.num_decode_forward_passes as f64
+        } else {
+            1.0
+        };
+        eprintln!(
+            "[gate6b_tg128] pp49+first={:.2}ms tg{}={:.3}s ({:.2} tok/s) accept_rate={:.1}% ({}/{}) tok/pass={:.2} ({} passes) wired={:.2} GiB",
+            prefill_elapsed.as_secs_f64() * 1000.0,
+            count,
+            tg_elapsed.as_secs_f64(),
+            tok_per_s,
+            acc_rate,
+            m128.num_tokens_accepted,
+            m128.num_tokens_proposed,
+            tok_per_pass,
+            m128.num_decode_forward_passes,
+            wired_after as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        // 2c. Profile 1 speculative sequence (~24 tokens) with GPU timestamps to inspect pass cost.
+        let mut state_prof = spec_model.create_empty_state(Some(512), 42).expect("spec prof state");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let options_prof = crate::engine::language_model::stream::LanguageModelStreamOptions {
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            timestamps: Some(crate::utils::timestamps::TimestampSender::from(tx)),
+            grammar: None,
+            max_thinking_tokens: None,
+        };
+        let mut stream_prof = spec_model
+            .stream(
+                &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&prompt_ids)],
+                &mut state_prof,
+                options_prof,
+            )
+            .expect("spec prof stream");
+        for _ in 0..24 {
+            if stream_prof.generate().await.expect("prof tok").is_none() {
+                break;
+            }
+        }
+        let m_prof = stream_prof.metrics().clone();
+        stream_prof.close().await.expect("close prof stream");
+        let mut prof_gpu: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
+        let mut prof_cb: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
+        while let Ok(batch) = rx.try_recv() {
+            for s in batch.into_vec() {
+                if matches!(s.source, crate::backends::common::TimestampSource::Gpu) {
+                    let d = s.end.saturating_duration_since(s.start).as_secs_f64() * 1000.0;
+                    let leaf = s.name.rsplit('/').next().unwrap_or(&s.name).to_string();
+                    if !s.name.contains('/') {
+                        let e = prof_cb.entry(s.name).or_insert((0.0, 0));
+                        e.0 += d;
+                        e.1 += 1;
+                    } else {
+                        let e = prof_gpu.entry(leaf).or_insert((0.0, 0));
+                        e.0 += d;
+                        e.1 += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[gate6b_profile] passes={} returned={} cbs={:?}",
+            m_prof.num_decode_forward_passes, m_prof.num_tokens_returned, prof_cb
+        );
+        for (k, (tot, cnt)) in &prof_gpu {
+            if *tot > 2.0 {
+                eprintln!("  [6b GPU] {k:<32} total={tot:>6.2} ms (cnt={cnt})");
+            }
+        }
+
+        assert!(count >= 128, "expected 128 tokens, got {count}");
+        assert_eq!(
+            spec_tokens, base_tokens,
+            "Gate 6B bit-for-bit greedy parity failed at token {match_prefix}"
+        );
+        assert!(tok_per_s >= 75.0, "expected >= 75.0 tok/s at optimal DFlash2 budget, got {tok_per_s:.2}");
+    });
+}
+
+#[uzu_test]
+fn gate6b_standalone_mtp_drafter_flag_test() {
+    if !Path::new(QWEN4_MANIFEST).exists() {
+        eprintln!("[gate6b_mtp] skipped: qwen4 manifest not present");
+        return;
+    }
+    let dir = std::env::temp_dir().join("uzu_gate6b_mtp_stub");
+    let _ = std::fs::create_dir_all(&dir);
+    let st_path = dir.join("blk40_mtp.safetensors");
+    // Write a minimal valid safetensors containing one `blk.40.fc.weight` [2, 4] BF16 tensor (16 bytes).
+    let header_json = br#"{"blk.40.fc.weight":{"dtype":"BF16","shape":[2,4],"data_offsets":[0,16]}}"#;
+    let mut padded_hdr = header_json.to_vec();
+    while padded_hdr.len() % 8 != 0 {
+        padded_hdr.push(b' ');
+    }
+    let mut bytes = Vec::with_capacity(8 + padded_hdr.len() + 16);
+    bytes.extend_from_slice(&(padded_hdr.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&padded_hdr);
+    bytes.resize(bytes.len() + 16, 0u8);
+    std::fs::write(&st_path, &bytes).expect("write dummy mtp safetensors");
+
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let _model = engine
+            .load_language_model_with_drafter(Path::new(QWEN4_MANIFEST), Some(&st_path))
+            .await
+            .expect("load Qwen4 with standalone blk.40 safetensors drafter");
+        let reserved = engine.governor().role_reserved_bytes(ModelRole::SpeculativeDrafter);
+        assert!(
+            reserved >= bytes.len(),
+            "expected SpeculativeDrafter governor reservation >= {}, got {reserved}",
+            bytes.len()
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn gate6c_ane_linear_1x1_microtest() {
+    if !crate::backends::ane::is_available() {
+        return;
+    }
+    let cache = crate::backends::ane::orion_compiler::OrionTemplateCache::new();
+    for &(in_c, out_c, s) in &[(64usize, 128usize, 64usize), (2048, 3088, 256), (2048, 6144, 256)] {
+        let mut x_rm = vec![0.0f32; s * in_c];
+        for t in 0..s {
+            for c in 0..in_c {
+                x_rm[t * in_c + c] = (((t * 17 + c * 31) % 29) as f32 - 14.0) * 0.01;
+            }
+        }
+        let mut w_rm = vec![0.0f32; out_c * in_c];
+        for r in 0..out_c {
+            for c in 0..in_c {
+                w_rm[r * in_c + c] = (((r * 13 + c * 7) % 19) as f32 - 9.0) * 0.01;
+            }
+        }
+        let x_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(in_c, s).unwrap();
+        x_surf.write_from_row_major_f32(&x_rm, in_c, s, s);
+        let w_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, in_c).unwrap();
+        w_surf.write_f16(|dst| {
+            for (d, &v) in dst[..out_c * in_c].iter_mut().zip(w_rm.iter()) {
+                *d = half::f16::from_f32(v);
+            }
+        });
+        let y_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, s).unwrap();
+        cache
+            .eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf)
+            .unwrap();
+        let mut y_ane = vec![0.0f32; s * out_c];
+        y_surf.read_to_row_major_f32(&mut y_ane, out_c, s, s);
+
+        let mut y_ref = vec![0.0f32; s * out_c];
+        for t in 0..s {
+            for r in 0..out_c {
+                let mut acc = 0.0f32;
+                for c in 0..in_c {
+                    acc += w_rm[r * in_c + c] * x_rm[t * in_c + c];
+                }
+                y_ref[t * out_c + r] = acc;
+            }
+        }
+        let cos = cosine_similarity(&y_ref, &y_ane);
+        eprintln!(
+            "[gate6c_microtest] ({in_c}->{out_c}, S={s}) cos={cos:.6} ref[0..4]={:?} ane[0..4]={:?}",
+            &y_ref[..4],
+            &y_ane[..4]
+        );
+        assert!(cos > 0.999, "eval_linear_1x1 ({in_c}->{out_c}, S={s}) mismatch cos={cos}");
+    }
+
+    // Also verify standalone 2048->7680 linear_1x1 projection accuracy
+    {
+        let (in_c, out_c, s) = (2048usize, 7680usize, 256usize);
+        let x_rm: Vec<f32> = (0..s * in_c).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+        let w_rm: Vec<f32> = (0..out_c * in_c).map(|i| ((i % 19) as f32 - 9.0) * 0.005).collect();
+        let x_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(in_c, s).unwrap();
+        x_surf.write_from_row_major_f32(&x_rm, in_c, s, s);
+        let w_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, in_c).unwrap();
+        w_surf.write_f16(|dst| {
+            for (d, &v) in dst[..out_c * in_c].iter_mut().zip(w_rm.iter()) {
+                *d = half::f16::from_f32(v);
+            }
+        });
+        let y_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, s).unwrap();
+        cache
+            .eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf)
+            .unwrap();
+        let mut y_ane = vec![0.0f32; s * out_c];
+        y_surf.read_to_row_major_f32(&mut y_ane, out_c, s, s);
+        let mut y_ref0 = vec![0.0f32; out_c];
+        for r in 0..out_c {
+            let mut acc = 0.0f32;
+            for c in 0..in_c {
+                acc += w_rm[r * in_c + c] * x_rm[c];
+            }
+            y_ref0[r] = acc;
+        }
+        let cos = cosine_similarity(&y_ref0, &y_ane[..out_c]);
+        eprintln!("[gate6c_microtest] linear (2048->7680, S=256) tok0 cos={cos:.6}");
+        assert!(cos > 0.999, "linear_1x1 (2048->7680) mismatch cos={cos}");
+    }
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn gate6c_ane_lfm3_parity_and_leak_test() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !Path::new(LFM3_MANIFEST).exists() {
+        eprintln!("[gate6c] skipped: lfm3 manifest not present");
+        return;
+    }
+    assert!(
+        crate::backends::ane::is_available(),
+        "Gate 6C requires dynamic ANE availability on Apple Silicon"
+    );
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        use crate::backends::common::{CommandBufferExecutable, CommandBufferPending, Context};
+
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let lfm3 = engine
+            .load_language_model_with_options(Path::new(LFM3_MANIFEST), None, true)
+            .await
+            .expect("load LFM3 with ANE enabled");
+        assert!(lfm3.has_ane_lfm3(), "LFM3 ANE coprocessor should be active when --enable-ane-lfm3 is enabled");
+        let ane_binding = lfm3.ane_lfm3_binding().expect("ane binding").clone();
+        let compiles_after_init = ane_binding.coprocessor.templates.compile_count();
+        assert!(compiles_after_init <= 16, "unexpected initial ANE compile count: {compiles_after_init}");
+
+        // Build a deterministic 2048-token realistic tool-dump prompt from LFM3 tokenizer.
+        let tool_dump_unit = "fn search_files(root: &str, pattern: &str) -> Vec<String> { let mut matches = Vec::new(); for entry in std::fs::read_dir(root).unwrap() { let p = entry.unwrap().path(); if p.to_string_lossy().contains(pattern) { matches.push(p.display().to_string()); } } matches }\n";
+        let mut big_text = String::new();
+        for i in 0..45 {
+            big_text.push_str(&format!("// file {i}\n{tool_dump_unit}"));
+        }
+        let encoded = lfm3.tokenizer().encode(big_text.as_str(), false).expect("tokenize tool dump");
+        let all_ids: Vec<u32> = encoded.get_ids().to_vec();
+        assert!(all_ids.len() >= 2048, "need >= 2048 tokens for Gate 6C parity, got {}", all_ids.len());
+
+        // Strict scope check: Qwen4 with enable_ane_lfm3=true must NOT attach ANE.
+        if Path::new(QWEN4_MANIFEST).exists() {
+            let q4 = engine
+                .load_language_model_with_options(Path::new(QWEN4_MANIFEST), None, true)
+                .await
+                .expect("load Qwen4 ignores enable_ane_lfm3");
+            assert!(!q4.has_ane_lfm3(), "Qwen4 MoE must NEVER route to ANE");
+        }
+
+        // 1. Numerical parity: 256-token & 2048-token tool dumps (`cosine_similarity >= 0.999`).
+        for &seq_len in &[256usize, 2048usize] {
+            use crate::encodable_block::batch_topology::BatchTopology;
+
+            let prompt = &all_ids[..seq_len];
+            let t_ane = Instant::now();
+            let ane_out = ane_binding
+                .prefill_tokens(prompt, Some(engine.governor().arbiter()))
+                .expect("ANE prefill");
+            let ane_ms = t_ane.elapsed().as_secs_f64() * 1000.0;
+
+            let seq = prompt.len() as u32;
+            let ctx = lfm3.engine().context();
+            let mut tstate = lfm3.decoder().create_empty_state(Some(seq + 64), ctx.as_ref()).expect("create state");
+            tstate.prepare(0, seq).expect("prepare state");
+            let mut cb = ctx.create_command_buffer(Some("gate6c_metal_ref"), None).expect("cb");
+            let tok_buf = cb.allocate_constant_from_slice(prompt).expect("token buf");
+            let out_bytes = seq as usize * 2048 * std::mem::size_of::<bf16>();
+            let mut out_gpu = ctx.create_buffer_gpu(out_bytes).expect("out gpu buf");
+            let batch_dim = BatchTopology::flat(seq);
+
+            let pass = lfm3
+                .decoder()
+                .begin(&tok_buf, &batch_dim, Some((0..seq).into()), &mut cb)
+                .expect("decoder begin");
+            let dec_out = lfm3
+                .decoder()
+                .finish(pass, &batch_dim, &mut tstate, &mut cb)
+                .expect("decoder finish");
+            let fh = dec_out.final_hidden.expect("final_hidden");
+            cb.encode_copy(&fh, &mut out_gpu);
+            drop(fh);
+            drop(tok_buf);
+            cb.end_encoding().submit().wait_until_completed().await.expect("wait metal prefill");
+
+            let raw_bf16 = ctx.copyout::<bf16>(&out_gpu).await.expect("copyout hidden");
+            let metal_hidden: Vec<f32> = raw_bf16.into_iter().map(|v| v.to_f32()).collect();
+            let cos = cosine_similarity(&metal_hidden, &ane_out.final_hidden);
+            let last_cos = cosine_similarity(
+                &metal_hidden[(seq_len - 1) * 2048..],
+                &ane_out.final_hidden[(seq_len - 1) * 2048..],
+            );
+            let cos0 = cosine_similarity(&metal_hidden[..2048], &ane_out.final_hidden[..2048]);
+            let cos1 = cosine_similarity(&metal_hidden[2048..4096], &ane_out.final_hidden[2048..4096]);
+            let m_norm = metal_hidden.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+            let a_norm = ane_out.final_hidden.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+            let m_max = metal_hidden.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let a_max = ane_out.final_hidden.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            eprintln!(
+                "[gate6c_parity] seq={seq_len} cos_all={cos:.6} cos_last={last_cos:.6} cos0={cos0:.6} cos1={cos1:.6} norms=({m_norm:.2}, {a_norm:.2}) max=({m_max:.2}, {a_max:.2}) ane_time={ane_ms:.1}ms compiles={}\n  metal[0..6]={:?}\n  ane[0..6]  ={:?}",
+                ane_out.compiler_invocations,
+                &metal_hidden[..6],
+                &ane_out.final_hidden[..6],
+            );
+            assert!(cos >= 0.999, "Gate 6C parity failed at seq={seq_len}: cos={cos:.6} < 0.999");
+            assert!(last_cos >= 0.999, "Gate 6C last-token parity failed at seq={seq_len}: cos={last_cos:.6}");
+        }
+
+        // 2. Leak test: 220 consecutive ANE invocations across layers/buckets with zero recompiles and stable RSS.
+        let sample_rss_kb = || -> usize {
+            let pid = std::process::id().to_string();
+            std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &pid])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        let rss_before_kb = sample_rss_kb();
+        let leak_x = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(2048, 64).expect("leak x");
+        let leak_y = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(7680, 64).expect("leak y");
+        let leak_w = &ane_binding.coprocessor.layers[0].w_up;
+        let t_leak = Instant::now();
+        for _ in 0..220 {
+            ane_binding
+                .coprocessor
+                .templates
+                .eval_linear_1x1(2048, 7680, 64, &leak_x, leak_w, &leak_y)
+                .expect("220x ANE eval leak check");
+        }
+        let leak_ms = t_leak.elapsed().as_secs_f64() * 1000.0;
+        let rss_after_kb = sample_rss_kb();
+        let compiles_after_leak = ane_binding.coprocessor.templates.compile_count();
+        eprintln!(
+            "[gate6c_leak] 220 consecutive ANE linear_1x1 (2048->7680) evals in {leak_ms:.1}ms ({:.2}ms/eval), compiles {compiles_after_init}->{compiles_after_leak}, rss={}MB->{}MB",
+            leak_ms / 220.0,
+            rss_before_kb / 1024,
+            rss_after_kb / 1024,
+        );
+        assert_eq!(compiles_after_leak, compiles_after_init, "Orion leaked ANE compilations!");
+        assert!(
+            rss_after_kb <= rss_before_kb + 128 * 1024,
+            "RSS grew unexpectedly across 220 ANE calls: {rss_before_kb} KB -> {rss_after_kb} KB"
+        );
+    });
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !have_local_ollama_models() {
+        eprintln!("[gate6c_concurrent] skipped: Qwen4 or LFM3 manifest missing");
+        return;
+    }
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let lfm3 = engine
+            .load_language_model_with_options(Path::new(LFM3_MANIFEST), None, true)
+            .await
+            .expect("load LFM3 with ANE");
+        assert!(lfm3.has_ane_lfm3());
+        let ane_binding = lfm3.ane_lfm3_binding().expect("ane binding").clone();
+
+        let qwen4 = if Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
+            engine
+                .load_language_model_with_drafter(Path::new(QWEN4_MANIFEST), Some(Path::new(QWEN4_DFLASH2_MANIFEST)))
+                .await
+                .expect("load Qwen4+DFlash2")
+        } else {
+            engine.load_language_model(Path::new(QWEN4_MANIFEST)).await.expect("load Qwen4")
+        };
+
+        let q4_prompt: Vec<u64> = qwen4
+            .tokenizer()
+            .encode(
+                "<|im_start|>user\nImplement `pub fn binary_search(nums: &[i32], target: i32) -> Option<usize>` in Rust.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n",
+                false,
+            )
+            .unwrap()
+            .get_ids()
+            .iter()
+            .map(|&id| id as u64)
+            .collect();
+
+        let mut lfm_ids: Vec<u32> = lfm3
+            .tokenizer()
+            .encode("fn tool_dump_entry(x: usize) -> usize { x * 2 + 1 }\n", false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        while lfm_ids.len() < 4096 {
+            let remain = 4096 - lfm_ids.len();
+            let take = remain.min(lfm_ids.len());
+            let ext: Vec<u32> = lfm_ids[..take].to_vec();
+            lfm_ids.extend(ext);
+        }
+
+        let run_qwen4_tg128 = async || -> f64 {
+            let mut state = qwen4.create_empty_state(Some(512), 42).expect("q4 state");
+            let opts = crate::engine::language_model::stream::LanguageModelStreamOptions {
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                timestamps: None,
+                grammar: None,
+                max_thinking_tokens: None,
+            };
+            let _coder_guard = engine.governor().arbiter().acquire_coder();
+            let mut stream = qwen4
+                .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&q4_prompt)], &mut state, opts)
+                .expect("q4 stream");
+            assert!(stream.generate().await.expect("first tok").is_some());
+            let t0 = Instant::now();
+            let mut n = 0usize;
+            for _ in 0..128 {
+                if stream.generate().await.expect("gen").is_none() {
+                    break;
+                }
+                n += 1;
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            stream.close().await.expect("close");
+            n as f64 / dt
+        };
+
+        // 1. Solo Qwen4 baseline
+        let solo_tok_s = run_qwen4_tg128().await;
+
+        // 2. Concurrent Qwen4 tg128 (Metal CoderGpuGuard) + LFM3 4K prefill (ANE SidecarAneGuard)
+        let arbiter_bg = engine.governor().arbiter().clone();
+        let ane_handle = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let out = ane_binding
+                .prefill_tokens(&lfm_ids, Some(&arbiter_bg))
+                .expect("concurrent LFM3 4K ANE prefill");
+            (out.tokens_processed, t0.elapsed().as_secs_f64(), out.compiler_invocations)
+        });
+        let conc_tok_s = run_qwen4_tg128().await;
+        let (ane_toks, ane_sec, compiles) = ane_handle.join().expect("join ANE thread");
+
+        let slowdown_pct = ((solo_tok_s - conc_tok_s) / solo_tok_s) * 100.0;
+        let wired_gib = engine.current_memory_usage().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
+        eprintln!(
+            "[gate6c_concurrent] qwen4_solo={solo_tok_s:.2} tok/s qwen4_concurrent={conc_tok_s:.2} tok/s (drop={slowdown_pct:.1}%), lfm3_4k_ane={ane_toks} toks in {ane_sec:.2}s ({:.1} tok/s prefill, compiles={compiles}), wired={wired_gib:.2} GiB",
+            ane_toks as f64 / ane_sec
+        );
+        assert_eq!(engine.governor().arbiter().active_ane_sidecar_count(), 0);
+        assert!(wired_gib < 38.5, "exceeded 38.5 GiB wired cap: {wired_gib:.2}");
+        assert!(
+            conc_tok_s >= solo_tok_s * 0.90,
+            "Qwen4 concurrent drop {slowdown_pct:.1}% exceeded < 10% Gate 6C limit ({solo_tok_s:.2} -> {conc_tok_s:.2})"
         );
     });
 }

@@ -137,6 +137,7 @@ pub enum MemoryPressureLevel {
 pub enum ModelRole {
     MainCoder,
     Sidecar,
+    SpeculativeDrafter,
     DeltaNetCheckpoints,
     PleCache,
     ScratchArena,
@@ -338,6 +339,19 @@ impl MemoryGovernor {
         }
     }
 
+    /// Returns total logical bytes currently reserved under `role` across all models.
+    pub fn role_reserved_bytes(
+        &self,
+        role: ModelRole,
+    ) -> usize {
+        self.state
+            .lock()
+            .per_model_roles
+            .values()
+            .filter_map(|roles| roles.get(&role).copied())
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// Returns `true` when effective memory usage has reached the high watermark.
     pub fn needs_compaction(&self) -> bool {
         self.snapshot().pressure >= MemoryPressureLevel::HighWatermark
@@ -370,6 +384,7 @@ impl MemoryGovernor {
 struct ArbiterInner {
     active_coder_count: AtomicUsize,
     waiting_sidecar_count: AtomicUsize,
+    active_ane_sidecar_count: AtomicUsize,
     gate: Mutex<()>,
     condvar: Condvar,
     notify: Notify,
@@ -390,6 +405,7 @@ impl GpuPriorityArbiter {
             inner: Arc::new(ArbiterInner {
                 active_coder_count: AtomicUsize::new(0),
                 waiting_sidecar_count: AtomicUsize::new(0),
+                active_ane_sidecar_count: AtomicUsize::new(0),
                 gate: Mutex::new(()),
                 condvar: Condvar::new(),
                 notify: Notify::new(),
@@ -457,6 +473,20 @@ impl GpuPriorityArbiter {
     pub fn waiting_sidecar_count(&self) -> usize {
         self.inner.waiting_sidecar_count.load(Ordering::SeqCst)
     }
+
+    /// Acquires a non-blocking ANE coprocessor guard so LFM3 batched prefill executes
+    /// concurrently with [`CoderGpuGuard`] without waiting for the GPU lock.
+    pub fn acquire_sidecar_ane(&self) -> SidecarAneGuard {
+        self.inner.active_ane_sidecar_count.fetch_add(1, Ordering::SeqCst);
+        SidecarAneGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns the number of concurrently running ANE sidecar prefills.
+    pub fn active_ane_sidecar_count(&self) -> usize {
+        self.inner.active_ane_sidecar_count.load(Ordering::SeqCst)
+    }
 }
 
 impl Default for GpuPriorityArbiter {
@@ -502,6 +532,17 @@ impl Drop for CoderGpuGuard {
 pub struct SidecarGpuGuard {
     #[allow(dead_code)]
     inner: Arc<ArbiterInner>,
+}
+
+/// RAII guard representing an active LFM3 ANE coprocessor prefill running concurrently with GPU decode.
+pub struct SidecarAneGuard {
+    inner: Arc<ArbiterInner>,
+}
+
+impl Drop for SidecarAneGuard {
+    fn drop(&mut self) {
+        self.inner.active_ane_sidecar_count.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

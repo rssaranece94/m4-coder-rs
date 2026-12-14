@@ -210,6 +210,87 @@ impl<B: Backend> GatedResidualConnection<B> {
         })
     }
 
+    fn try_encode_pre_fused(
+        &self,
+        stream: &B::ScratchBuffer,
+        row_count: u32,
+        pre_norm: Option<&Normalization<B>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<Option<(B::ScratchBuffer, B::ScratchBuffer)>, ResidualEncodeError<B>> {
+        if self.reader.rht_signs.is_some()
+            || self.reader.stream_count > 8
+            || !(self.reader.stream_count * self.reader.model_dim).is_multiple_of(64)
+            || !self.reader.low_rank_dim.is_multiple_of(32)
+            || self.reader.low_rank_dim > 1024
+            || self.reader.up_projection.mxfp8_single_part().is_none()
+            || self.reader.down_projection.mxfp8_single_part().is_none()
+            || self.injection.mxfp8_single_part().is_none()
+        {
+            return Ok(None);
+        }
+
+        let model_dim = self.reader.model_dim;
+        let stream_count = self.reader.stream_count;
+        let low_rank_dim = self.reader.low_rank_dim;
+        let in_vec_size = stream_count * model_dim;
+
+        let normalized = self
+            .reader
+            .norm
+            .encode(stream, 0, row_count * stream_count, None::<&mut B::ScratchBuffer>, command_buffer)
+            .map_err(ResidualEncodeError::Backend)?;
+        let mut low_rank = command_buffer
+            .allocate_scratch_for_shape(&[row_count, low_rank_dim], DataType::BF16)
+            .map_err(ResidualEncodeError::Backend)?;
+        let mut injection_logits = command_buffer
+            .allocate_scratch_for_shape(&[row_count, stream_count], DataType::BF16)
+            .map_err(ResidualEncodeError::Backend)?;
+
+        let fused_down = self.reader.down_projection.try_encode_gated_residual_down_inject_mxfp8(
+            &normalized,
+            &self.injection,
+            &mut low_rank,
+            &mut injection_logits,
+            in_vec_size,
+            low_rank_dim,
+            stream_count,
+            row_count,
+            command_buffer,
+        )?;
+        if !fused_down {
+            return Err(ResidualEncodeError::LinearEncode(
+                crate::encodable_block::linear::LinearEncodeError::UnsupportedInput(
+                    "fused gated residual down+inject unexpectedly declined validated MXFP8 inputs",
+                ),
+            ));
+        }
+
+        let mut mixed = command_buffer
+            .allocate_scratch(normalized.size() / stream_count as usize)
+            .map_err(ResidualEncodeError::Backend)?;
+        let fused_up = self.reader.down_projection.try_encode_gated_residual_up_mix_mxfp8(
+            &normalized,
+            &low_rank,
+            &*self.reader.up_projection,
+            &mut mixed,
+            model_dim,
+            stream_count,
+            low_rank_dim,
+            row_count,
+            command_buffer,
+        )?;
+        if !fused_up {
+            return Err(ResidualEncodeError::LinearEncode(
+                crate::encodable_block::linear::LinearEncodeError::UnsupportedInput(
+                    "fused gated residual up+mix unexpectedly declined validated MXFP8 inputs",
+                ),
+            ));
+        }
+
+        let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
+        Ok(Some((input, injection_logits)))
+    }
+
     pub(super) fn encode<E: From<ResidualEncodeError<B>>>(
         &self,
         stream: B::ScratchBuffer,
@@ -221,34 +302,47 @@ impl<B: Backend> GatedResidualConnection<B> {
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
-        let (normalized, low_rank) = self.reader.encode_down(&stream, 0, row_count, command_buffer)?;
-        let injection_logits = self
-            .injection
-            .encode_input(
-                MatmulA::full_precision(&normalized),
-                row_count,
-                OutputRows::<&B::ScratchBuffer>::Prefix(self.reader.stream_count),
-                command_buffer,
-            )
-            .map_err(ResidualEncodeError::LinearEncode)?;
-        let mixed = self.reader.encode_mix(normalized, low_rank, row_count, command_buffer)?;
+        let (input, injection_logits) = {
+            let command_buffer = &mut *command_buffer.debug_group("gated residual pre");
+            if (1..=8).contains(&row_count)
+                && let Some(fused) = self.try_encode_pre_fused(&stream, row_count, pre_norm, command_buffer)?
+            {
+                fused
+            } else {
+                let (normalized, low_rank) = self.reader.encode_down(&stream, 0, row_count, command_buffer)?;
+                let injection_logits = self
+                    .injection
+                    .encode_input(
+                        MatmulA::full_precision(&normalized),
+                        row_count,
+                        OutputRows::<&B::ScratchBuffer>::Prefix(self.reader.stream_count),
+                        command_buffer,
+                    )
+                    .map_err(ResidualEncodeError::LinearEncode)?;
+                let mixed = self.reader.encode_mix(normalized, low_rank, row_count, command_buffer)?;
 
-        let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
+                let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
+                (input, injection_logits)
+            }
+        };
         let update = sublayer_body(SublayerInput::Single(input), command_buffer)?;
 
         let mut output = command_buffer.allocate_scratch(stream.size()).map_err(ResidualEncodeError::Backend)?;
         let model_dim = self.reader.model_dim;
         let stream_count = self.reader.stream_count;
-        self.update.encode(
-            &stream,
-            &injection_logits,
-            &update,
-            &mut output,
-            model_dim,
-            stream_count,
-            row_count * stream_count * model_dim,
-            command_buffer,
-        );
+        {
+            let command_buffer = &mut *command_buffer.debug_group("gated residual update");
+            self.update.encode(
+                &stream,
+                &injection_logits,
+                &update,
+                &mut output,
+                model_dim,
+                stream_count,
+                row_count * stream_count * model_dim,
+                command_buffer,
+            );
+        }
         Ok(output)
     }
 }

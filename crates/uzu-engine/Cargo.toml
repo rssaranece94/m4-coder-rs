@@ -57,6 +57,8 @@ webgpu = [
 
 cpu = [] # TODO: move libm here
 
+ane = ["dep:objc2"]
+
 [build-dependencies]
 anyhow.workspace = true
 walkdir.workspace = true

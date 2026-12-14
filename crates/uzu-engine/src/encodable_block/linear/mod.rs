@@ -32,6 +32,14 @@ pub enum LinearEncodeError<B: Backend> {
     UnsupportedInput(&'static str),
 }
 
+#[derive(Clone, Copy)]
+pub struct Mxfp8LinearPart<'a, B: Backend> {
+    pub codes: &'a B::GlobalGpuBuffer,
+    pub scales: &'a B::GlobalGpuBuffer,
+    pub input_dim: u32,
+    pub output_dim: u32,
+}
+
 pub trait Linear<B: Backend>: Send + Sync {
     fn encode(
         &self,
@@ -56,6 +64,18 @@ pub trait Linear<B: Backend>: Send + Sync {
         _context: &B::Context,
     ) -> ActivationFormat {
         ActivationFormat::Bf16
+    }
+
+    fn mxfp8_single_part(&self) -> Option<Mxfp8LinearPart<'_, B>> {
+        None
+    }
+
+    fn mxfp8_two_parts(&self) -> Option<[Mxfp8LinearPart<'_, B>; 2]> {
+        None
+    }
+
+    fn bf16_dense_weights(&self) -> Option<(&B::GlobalGpuBuffer, u32, u32)> {
+        None
     }
 }
 

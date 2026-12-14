@@ -72,7 +72,12 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
         config: ChatConfig,
     ) -> Result<Self, ShojiBackendError> {
         let model_path = PathBuf::from(model_path);
-        let model = engine.load_language_model(&model_path).await.map_err(|err| err.to_string())?;
+        let drafter_path = crate::engine::bridge::backend::drafter_for_model(&model_path);
+        let enable_ane_lfm3 = crate::engine::bridge::backend::ane_lfm3_for_model(&model_path);
+        let model = engine
+            .load_language_model_with_options(&model_path, drafter_path.as_deref(), enable_ane_lfm3)
+            .await
+            .map_err(|err| err.to_string())?;
 
         let generation_config = model.generation_config();
         let stop_token_ids = generation_config.stop_token_ids.iter().map(|id| *id as i32).collect();

@@ -325,6 +325,138 @@ impl MatmulKernel for MatmulMetalKernel {
 
         self.gemm.encode_plan(arguments, plan, command_buffer)
     }
+
+    fn try_encode_gated_residual_down_inject_mxfp8(
+        &mut self,
+        normalized: &<Metal as Backend>::ScratchBuffer,
+        down_codes: &<Metal as Backend>::GlobalGpuBuffer,
+        down_scales: &<Metal as Backend>::GlobalGpuBuffer,
+        inj_codes: &<Metal as Backend>::GlobalGpuBuffer,
+        inj_scales: &<Metal as Backend>::GlobalGpuBuffer,
+        out_low_rank: &mut <Metal as Backend>::ScratchBuffer,
+        out_injection: &mut <Metal as Backend>::ScratchBuffer,
+        in_vec_size: u32,
+        low_rank_dim: u32,
+        stream_count: u32,
+        batch_size: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<bool, Self::Error> {
+        self.microfloat.try_encode_gated_residual_down_inject_mxfp8(
+            normalized,
+            down_codes,
+            down_scales,
+            inj_codes,
+            inj_scales,
+            out_low_rank,
+            out_injection,
+            in_vec_size,
+            low_rank_dim,
+            stream_count,
+            batch_size,
+            command_buffer,
+        )
+    }
+
+    fn try_encode_gated_residual_up_mix_mxfp8(
+        &mut self,
+        normalized: &<Metal as Backend>::ScratchBuffer,
+        act_low_rank: &<Metal as Backend>::ScratchBuffer,
+        up_codes: &<Metal as Backend>::GlobalGpuBuffer,
+        up_scales: &<Metal as Backend>::GlobalGpuBuffer,
+        output: &mut <Metal as Backend>::ScratchBuffer,
+        model_dim: u32,
+        stream_count: u32,
+        low_rank_dim: u32,
+        batch_size: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<bool, Self::Error> {
+        self.microfloat.try_encode_gated_residual_up_mix_mxfp8(
+            normalized,
+            act_low_rank,
+            up_codes,
+            up_scales,
+            output,
+            model_dim,
+            stream_count,
+            low_rank_dim,
+            batch_size,
+            command_buffer,
+        )
+    }
+
+    fn try_encode_stack_2mxfp8_2bf16(
+        &mut self,
+        input: &<Metal as Backend>::ScratchBuffer,
+        codes0: &<Metal as Backend>::GlobalGpuBuffer,
+        scales0: &<Metal as Backend>::GlobalGpuBuffer,
+        codes1: &<Metal as Backend>::GlobalGpuBuffer,
+        scales1: &<Metal as Backend>::GlobalGpuBuffer,
+        weights2: &<Metal as Backend>::GlobalGpuBuffer,
+        weights3: &<Metal as Backend>::GlobalGpuBuffer,
+        output: &mut <Metal as Backend>::ScratchBuffer,
+        in_vec_size: u32,
+        end0: u32,
+        end1: u32,
+        end2: u32,
+        end3: u32,
+        batch_size: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<bool, Self::Error> {
+        self.microfloat.try_encode_stack_2mxfp8_2bf16(
+            input,
+            codes0,
+            scales0,
+            codes1,
+            scales1,
+            weights2,
+            weights3,
+            output,
+            in_vec_size,
+            end0,
+            end1,
+            end2,
+            end3,
+            batch_size,
+            command_buffer,
+        )
+    }
+
+    fn try_encode_stack_5bf16(
+        &mut self,
+        input: &<Metal as Backend>::ScratchBuffer,
+        w0: &<Metal as Backend>::GlobalGpuBuffer,
+        w1: &<Metal as Backend>::GlobalGpuBuffer,
+        w2: &<Metal as Backend>::GlobalGpuBuffer,
+        w3: &<Metal as Backend>::GlobalGpuBuffer,
+        w4: &<Metal as Backend>::GlobalGpuBuffer,
+        output: &mut <Metal as Backend>::ScratchBuffer,
+        in_vec_size: u32,
+        end0: u32,
+        end1: u32,
+        end2: u32,
+        end3: u32,
+        end4: u32,
+        batch_size: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<bool, Self::Error> {
+        self.microfloat.try_encode_stack_5bf16(
+            input,
+            w0,
+            w1,
+            w2,
+            w3,
+            w4,
+            output,
+            in_vec_size,
+            end0,
+            end1,
+            end2,
+            end3,
+            end4,
+            batch_size,
+            command_buffer,
+        )
+    }
 }
 
 #[cfg(test)]

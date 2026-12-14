@@ -15,7 +15,7 @@ use crate::{
     backends::common::{
         Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
         gpu_types::trie::TrieNode as GpuTrieNode,
-        kernel::{LinearizeChainKernel, LinearizeTreeKernel},
+        kernel::{LinearizeChainKernel, LinearizeTreeKernel, radix_top_k_small::RadixTopKSmall},
     },
     config::{
         AnyDraftAdapterConfig,
@@ -27,11 +27,12 @@ use crate::{
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
         dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput},
         embedding::Embedding,
+        linear::{Linear, LinearBlockError, LinearEncodeError},
         sampling::{PRng, Sampling, SamplingMethod},
         weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
-    utils::file,
+    utils::{file, size_for_shape::size_for_shape},
 };
 
 #[derive(Debug, Error)]
@@ -42,6 +43,8 @@ pub enum DFlashTreeError<B: Backend> {
     DFlash(#[from] DFlashEncodeError<B>),
     #[error("Weaver error: {0}")]
     Weaver(#[from] WeaverEncodeError<B>),
+    #[error("Linear error: {0}")]
+    Linear(#[from] LinearEncodeError<B>),
     #[error("invalid tree shape: {0}")]
     InvalidTreeShape(String),
 }
@@ -58,6 +61,8 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     InvalidShapeOverride(#[source] serde_json::Error),
     #[error("ParameterLoader error: {0}")]
     ParameterLoader(#[from] ParameterLoaderError<B>),
+    #[error("Linear error: {0}")]
+    Linear(#[from] LinearBlockError<B>),
     #[error("DFlash error: {0}")]
     DFlash(#[from] DFlashNewError<B>),
     #[error("Weaver error: {0}")]
@@ -70,6 +75,7 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
 #[serde(tag = "type")]
 pub enum DFlashTfmTreeConstructionMethod {
     Argmax,
+    CandidateSelector,
     Weaver {
         rounds: u32,
         expand_per_round: u32,
@@ -133,11 +139,23 @@ enum ProposalSource<B: Backend> {
     },
 }
 
+struct DFlashCandidateSelector<B: Backend> {
+    hidden_projection: Box<dyn Linear<B>>,
+    predecessor_codebook: B::GlobalGpuBuffer,
+    successor_codebook: B::GlobalGpuBuffer,
+    top_k_kernel: <B::Kernels as Kernels>::RadixTopKSmall,
+    rank: u32,
+    top_k: u32,
+    vocab_size: u32,
+    model_dim: u32,
+}
+
 pub struct DFlashTfmSpeculator<B: Backend> {
     context: Arc<B::Context>,
     dflash: DFlash<B>,
     weaver: Option<Weaver<B>>,
     confidence_head: Option<ConfidenceHead<B>>,
+    candidate_selector: Option<DFlashCandidateSelector<B>>,
     sampling: Sampling<B>,
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
     linearize_tree: [<B::Kernels as Kernels>::LinearizeTreeKernel; 2],
@@ -202,12 +220,23 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             shape,
         } = resolved;
 
+        let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*context).await?;
+        let speculator_tree = weight_loader.tree();
+        let speculator = Self::load_from_tree(config, shape, &speculator_tree, target_embedding, context.clone()).await?;
+        weight_loader.assert_all_tensors_read()?;
+        Ok(speculator)
+    }
+
+    pub async fn load_from_tree(
+        config: DFlashSpeculatorConfig,
+        shape: DFlashTfmTreeShape,
+        speculator_tree: &crate::safetensors::ParameterTree<'_, B>,
+        target_embedding: &Embedding<B>,
+        context: Arc<B::Context>,
+    ) -> Result<Self, DFlashSpeculatorLoadError<B>> {
         let data_type = DataType::BF16;
 
         let draft_vocab_size = config.draft_config.vocab_size;
-
-        let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*context).await?;
-        let speculator_tree = weight_loader.tree();
 
         let dflash = DFlash::new(
             data_type,
@@ -245,7 +274,37 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             None => None,
         };
 
-        weight_loader.assert_all_tensors_read()?;
+        let candidate_selector = match &config.candidate_selector_config {
+            Some(sel) => {
+                let sel_tree = speculator_tree.subtree("candidate_selector");
+                let hidden_projection = <dyn Linear<B>>::new(
+                    config.draft_config.model_dim,
+                    sel.rank,
+                    data_type,
+                    false,
+                    &sel_tree.subtree("hidden_projection"),
+                    &*context,
+                )
+                .await?;
+                let predecessor_codebook =
+                    sel_tree.read_buffer("predecessor_codebook", &[sel.vocab_size, sel.rank], data_type).await?;
+                let successor_codebook =
+                    sel_tree.read_buffer("successor_codebook", &[sel.vocab_size, sel.rank], data_type).await?;
+                let top_k_kernel =
+                    <B::Kernels as Kernels>::RadixTopKSmall::new(&*context).map_err(DFlashSpeculatorLoadError::Backend)?;
+                Some(DFlashCandidateSelector {
+                    hidden_projection,
+                    predecessor_codebook,
+                    successor_codebook,
+                    top_k_kernel,
+                    rank: sel.rank,
+                    top_k: sel.top_k,
+                    vocab_size: sel.vocab_size,
+                    model_dim: config.draft_config.model_dim,
+                })
+            },
+            None => None,
+        };
 
         let sampling = Sampling::new(draft_vocab_size, data_type);
 
@@ -262,7 +321,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 expand_width,
                 ..
             } => (1 + rounds.saturating_sub(1) * expand_per_round) * (1 + expand_width),
-            DFlashTfmTreeConstructionMethod::Argmax => 0,
+            DFlashTfmTreeConstructionMethod::Argmax | DFlashTfmTreeConstructionMethod::CandidateSelector => 0,
         };
         let slots_per_thread = tree_and_frontier_slots.div_ceil(256).max(1);
         let linearize_tree = [
@@ -277,6 +336,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             dflash,
             weaver,
             confidence_head,
+            candidate_selector,
             sampling,
             linearize_chain,
             linearize_tree,
@@ -347,7 +407,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         }
 
         match &shape.construction_method {
-            DFlashTfmTreeConstructionMethod::Argmax => {
+            DFlashTfmTreeConstructionMethod::Argmax | DFlashTfmTreeConstructionMethod::CandidateSelector => {
                 if shape.tree_budget > dflash_depth {
                     return Err(DFlashTreeError::InvalidTreeShape(format!(
                         "argmax chain of {} nodes needs {} draft rows, dflash depth is {}",
@@ -433,6 +493,106 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         } = draft;
 
         let source = match &shape.construction_method {
+            DFlashTfmTreeConstructionMethod::CandidateSelector => {
+                let chain_length = shape.tree_budget - 1;
+                if let Some(sel) = &self.candidate_selector
+                    && matches!(sampling_method, SamplingMethod::Greedy)
+                {
+                    let row_bytes = size_for_shape(&[sel.model_dim], DataType::BF16);
+                    let hidden_bytes = chain_length as usize * row_bytes;
+                    let mut lookahead_hidden =
+                        command_buffer.allocate_scratch(hidden_bytes).map_err(DFlashTreeError::Backend)?;
+                    command_buffer.encode_copy(
+                        dflash_output.draft_hidden.subrange(row_bytes..row_bytes + hidden_bytes),
+                        &mut lookahead_hidden,
+                    );
+                    let h_proj = sel.hidden_projection.encode(lookahead_hidden, chain_length, command_buffer)?;
+                    let mut cand_ids = command_buffer
+                        .allocate_scratch_for_shape(&[chain_length, sel.top_k], DataType::U32)
+                        .map_err(DFlashTreeError::Backend)?;
+                    let mut cand_scores = command_buffer
+                        .allocate_scratch_for_shape(&[chain_length, sel.top_k], DataType::F32)
+                        .map_err(DFlashTreeError::Backend)?;
+                    sel.top_k_kernel
+                        .encode(
+                            &dflash_output.logits,
+                            &mut cand_ids,
+                            &mut cand_scores,
+                            chain_length,
+                            sel.vocab_size,
+                            sel.top_k,
+                            true,
+                            command_buffer,
+                        )
+                        .map_err(DFlashTreeError::Backend)?;
+                    let mut sampled = self
+                        .context
+                        .create_buffer_gpu(chain_length as usize * size_of::<u32>())
+                        .map_err(DFlashTreeError::Backend)?;
+                    let ran = sel
+                        .top_k_kernel
+                        .encode_dflash_candidate_select(
+                            &cand_ids,
+                            &cand_scores,
+                            &h_proj,
+                            &sel.predecessor_codebook,
+                            &sel.successor_codebook,
+                            target_output_token,
+                            &mut sampled,
+                            chain_length,
+                            sel.top_k,
+                            sel.rank,
+                            command_buffer,
+                        )
+                        .map_err(DFlashTreeError::Backend)?;
+                    if ran {
+                        ProposalSource::Argmax {
+                            sampled,
+                            chain_length,
+                        }
+                    } else {
+                        let batch_topology = BatchTopology::flat(chain_length);
+                        let sampled = self
+                            .sampling
+                            .encode(
+                                &dflash_output.logits,
+                                None::<&B::ConstantBuffer>,
+                                None::<&B::ConstantBuffer>,
+                                None::<&B::GlobalGpuBuffer>,
+                                None::<&B::ConstantBuffer>,
+                                &batch_topology,
+                                (0..chain_length).into(),
+                                &SamplingMethod::Greedy,
+                                command_buffer,
+                            )
+                            .map_err(DFlashTreeError::Backend)?;
+                        ProposalSource::Argmax {
+                            sampled,
+                            chain_length,
+                        }
+                    }
+                } else {
+                    let batch_topology = BatchTopology::flat(chain_length);
+                    let sampled = self
+                        .sampling
+                        .encode(
+                            &dflash_output.logits,
+                            None::<&B::ConstantBuffer>,
+                            None::<&B::ConstantBuffer>,
+                            None::<&B::GlobalGpuBuffer>,
+                            None::<&B::ConstantBuffer>,
+                            &batch_topology,
+                            (0..chain_length).into(),
+                            &SamplingMethod::Greedy,
+                            command_buffer,
+                        )
+                        .map_err(DFlashTreeError::Backend)?;
+                    ProposalSource::Argmax {
+                        sampled,
+                        chain_length,
+                    }
+                }
+            },
             DFlashTfmTreeConstructionMethod::Argmax => {
                 let chain_length = shape.tree_budget - 1;
                 let batch_topology = BatchTopology::flat(chain_length);

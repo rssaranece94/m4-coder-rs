@@ -16,7 +16,7 @@ use crate::{
     data_type::DataType,
     encodable_block::linear::{
         InputAccess, InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, LinearEncodeError,
-        LinearInput, LinearInputPreparation, LinearMatmul, OutputBasis,
+        LinearInput, LinearInputPreparation, LinearMatmul, Mxfp8LinearPart, OutputBasis,
         input_preparation::{InputPreparation, ScalarPreparation, TrellisPreparation},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -449,6 +449,200 @@ impl<B: Backend> OutputStack<B> {
             transform.encode_fp_in_place(output, Some(signs), None, batch_dim, self.output_dim, command_buffer);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_encode_gated_residual_down_inject_mxfp8(
+        &self,
+        normalized: &B::ScratchBuffer,
+        injection: &Self,
+        out_low_rank: &mut B::ScratchBuffer,
+        out_injection: &mut B::ScratchBuffer,
+        in_vec_size: u32,
+        low_rank_dim: u32,
+        stream_count: u32,
+        batch_size: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, LinearEncodeError<B>> {
+        let Some(down_part) = self.mxfp8_single_part() else {
+            return Ok(false);
+        };
+        let Some(inj_part) = injection.mxfp8_single_part() else {
+            return Ok(false);
+        };
+        if down_part.input_dim != in_vec_size
+            || down_part.output_dim != low_rank_dim
+            || inj_part.input_dim != in_vec_size
+            || inj_part.output_dim != stream_count
+        {
+            return Ok(false);
+        }
+        self.parts[0].matrix.try_encode_gated_residual_down_inject_mxfp8(
+            normalized,
+            down_part.codes,
+            down_part.scales,
+            inj_part.codes,
+            inj_part.scales,
+            out_low_rank,
+            out_injection,
+            in_vec_size,
+            low_rank_dim,
+            stream_count,
+            batch_size,
+            command_buffer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_encode_gated_residual_up_mix_mxfp8(
+        &self,
+        normalized: &B::ScratchBuffer,
+        act_low_rank: &B::ScratchBuffer,
+        up: &dyn Linear<B>,
+        output: &mut B::ScratchBuffer,
+        model_dim: u32,
+        stream_count: u32,
+        low_rank_dim: u32,
+        batch_size: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, LinearEncodeError<B>> {
+        if self.parts.is_empty() {
+            return Ok(false);
+        }
+        let Some(up_part) = up.mxfp8_single_part() else {
+            return Ok(false);
+        };
+        if up_part.input_dim != low_rank_dim || up_part.output_dim != stream_count * model_dim {
+            return Ok(false);
+        }
+        self.parts[0].matrix.try_encode_gated_residual_up_mix_mxfp8(
+            normalized,
+            act_low_rank,
+            up_part.codes,
+            up_part.scales,
+            output,
+            model_dim,
+            stream_count,
+            low_rank_dim,
+            batch_size,
+            command_buffer,
+        )
+    }
+
+    fn try_encode_multi_part_prefix(
+        &self,
+        input: &B::ScratchBuffer,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<Option<B::ScratchBuffer>, LinearEncodeError<B>> {
+        if self.data_type != DataType::BF16 || self.row_positions.is_some() || self.output_rotation.is_some() {
+            return Ok(None);
+        }
+        for p in &*self.parts {
+            if !p.preparation.is_identity() || p.rotation.is_some() {
+                return Ok(None);
+            }
+        }
+        match &*self.parts {
+            [p0, p1, p2, p3] => {
+                if p0.rows.start != 0
+                    || p0.rows.end != p1.rows.start
+                    || p1.rows.end != p2.rows.start
+                    || p2.rows.end != p3.rows.start
+                    || p3.rows.end != self.output_dim
+                {
+                    return Ok(None);
+                }
+                let (Some(m0), Some(m1), Some((w2, in2, _)), Some((w3, in3, _))) = (
+                    p0.matrix.mxfp8_part(),
+                    p1.matrix.mxfp8_part(),
+                    p2.matrix.bf16_weights(),
+                    p3.matrix.bf16_weights(),
+                ) else {
+                    return Ok(None);
+                };
+                let k = m0.input_dim;
+                if m1.input_dim != k || in2 != k || in3 != k || !k.is_multiple_of(32) {
+                    return Ok(None);
+                }
+                let mut output = command_buffer
+                    .allocate_scratch_for_shape(&[batch_dim, self.output_dim], self.data_type)
+                    .map_err(LinearEncodeError::Backend)?;
+                if p0.matrix.try_encode_stack_2mxfp8_2bf16(
+                    input,
+                    m0.codes,
+                    m0.scales,
+                    m1.codes,
+                    m1.scales,
+                    w2,
+                    w3,
+                    &mut output,
+                    k,
+                    p0.rows.end,
+                    p1.rows.end,
+                    p2.rows.end,
+                    p3.rows.end,
+                    batch_dim,
+                    command_buffer,
+                )? {
+                    return Ok(Some(output));
+                }
+                Ok(None)
+            },
+            [p0, p1, p2, p3, p4] => {
+                if p0.rows.start != 0
+                    || p0.rows.end != p1.rows.start
+                    || p1.rows.end != p2.rows.start
+                    || p2.rows.end != p3.rows.start
+                    || p3.rows.end != p4.rows.start
+                    || p4.rows.end != self.output_dim
+                {
+                    return Ok(None);
+                }
+                let (
+                    Some((w0, in0, _)),
+                    Some((w1, in1, _)),
+                    Some((w2, in2, _)),
+                    Some((w3, in3, _)),
+                    Some((w4, in4, _)),
+                ) = (
+                    p0.matrix.bf16_weights(),
+                    p1.matrix.bf16_weights(),
+                    p2.matrix.bf16_weights(),
+                    p3.matrix.bf16_weights(),
+                    p4.matrix.bf16_weights(),
+                ) else {
+                    return Ok(None);
+                };
+                if in1 != in0 || in2 != in0 || in3 != in0 || in4 != in0 || !in0.is_multiple_of(16) {
+                    return Ok(None);
+                }
+                let mut output = command_buffer
+                    .allocate_scratch_for_shape(&[batch_dim, self.output_dim], self.data_type)
+                    .map_err(LinearEncodeError::Backend)?;
+                if p0.matrix.try_encode_stack_5bf16(
+                    input,
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                    w4,
+                    &mut output,
+                    in0,
+                    p0.rows.end,
+                    p1.rows.end,
+                    p2.rows.end,
+                    p3.rows.end,
+                    p4.rows.end,
+                    batch_dim,
+                    command_buffer,
+                )? {
+                    return Ok(Some(output));
+                }
+                Ok(None)
+            },
+            _ => Ok(None),
+        }
+    }
 }
 
 impl<B: Backend> Linear<B> for OutputStack<B> {
@@ -481,6 +675,15 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
             self.rotate_output(&mut output, batch_dim, command_buffer);
             Ok(output)
         } else {
+            if (1..=8).contains(&batch_dim)
+                && let MatmulA::FullPrecision {
+                    values,
+                    offset: 0,
+                } = &input
+                && let Some(output) = self.try_encode_multi_part_prefix(values, batch_dim, command_buffer)?
+            {
+                return Ok(output);
+            }
             OutputStack::encode_input(
                 self,
                 input.as_ref(),
@@ -503,6 +706,49 @@ impl<B: Backend> Linear<B> for OutputStack<B> {
             }),
             _ => ActivationFormat::Bf16,
         }
+    }
+
+    fn mxfp8_single_part(&self) -> Option<Mxfp8LinearPart<'_, B>> {
+        if self.row_positions.is_some() || self.output_rotation.is_some() {
+            return None;
+        }
+        let [part] = &*self.parts else {
+            return None;
+        };
+        if !part.preparation.is_identity() || part.rotation.is_some() {
+            return None;
+        }
+        part.matrix.mxfp8_part()
+    }
+
+    fn mxfp8_two_parts(&self) -> Option<[Mxfp8LinearPart<'_, B>; 2]> {
+        if self.row_positions.is_some() || self.output_rotation.is_some() {
+            return None;
+        }
+        let [part0, part1] = &*self.parts else {
+            return None;
+        };
+        if !part0.preparation.is_identity()
+            || !part1.preparation.is_identity()
+            || part0.rotation.is_some()
+            || part1.rotation.is_some()
+        {
+            return None;
+        }
+        Some([part0.matrix.mxfp8_part()?, part1.matrix.mxfp8_part()?])
+    }
+
+    fn bf16_dense_weights(&self) -> Option<(&B::GlobalGpuBuffer, u32, u32)> {
+        if self.row_positions.is_some() || self.output_rotation.is_some() {
+            return None;
+        }
+        let [part] = &*self.parts else {
+            return None;
+        };
+        if !part.preparation.is_identity() || part.rotation.is_some() {
+            return None;
+        }
+        part.matrix.bf16_weights()
     }
 }
 

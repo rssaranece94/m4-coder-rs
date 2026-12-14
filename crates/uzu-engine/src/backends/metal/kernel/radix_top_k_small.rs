@@ -8,7 +8,7 @@ use crate::{
         },
         metal::{
             Metal, command_buffer::MetalCommandBufferEncoding, context::MetalContext, error::MetalError,
-            kernel::RadixTopKSmallMetalKernel,
+            kernel::{DFlashCandidateSelectMetalKernel, RadixTopKSmallMetalKernel},
         },
     },
     data_type::DataType,
@@ -17,6 +17,7 @@ use crate::{
 pub struct MetalRadixTopKSmall {
     kernels: [[OnceLock<RadixTopKSmallMetalKernel>; 2]; 2],
     slice_kernel: RadixTopKSmallMetalKernel,
+    candidate_select: OnceLock<DFlashCandidateSelectMetalKernel>,
 }
 
 impl RadixTopKSmall for MetalRadixTopKSmall {
@@ -29,6 +30,7 @@ impl RadixTopKSmall for MetalRadixTopKSmall {
         Ok(Self {
             kernels,
             slice_kernel: RadixTopKSmallMetalKernel::new(context, DataType::BF16, false, false, true, false)?,
+            candidate_select: OnceLock::new(),
         })
     }
 
@@ -96,5 +98,45 @@ impl RadixTopKSmall for MetalRadixTopKSmall {
             command_buffer,
         );
         Ok(())
+    }
+
+    fn encode_dflash_candidate_select(
+        &self,
+        candidate_ids: impl BufferRef<Backend = Metal>,
+        unary_logits: impl BufferRef<Backend = Metal>,
+        h_proj: impl BufferRef<Backend = Metal>,
+        pre_codebook: impl BufferRef<Backend = Metal>,
+        suc_codebook: impl BufferRef<Backend = Metal>,
+        anchor_token: impl BufferRef<Backend = Metal>,
+        out_sampled: impl BufferMut<Backend = Metal>,
+        chain_length: u32,
+        top_k: u32,
+        rank: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<bool, MetalError> {
+        if chain_length == 0 || top_k == 0 || top_k > 32 || rank == 0 || rank > 512 {
+            return Ok(false);
+        }
+        let kernel = match self.candidate_select.get() {
+            Some(k) => k,
+            None => {
+                let compiled = DFlashCandidateSelectMetalKernel::new(command_buffer.context())?;
+                self.candidate_select.get_or_init(|| compiled)
+            },
+        };
+        kernel.encode(
+            candidate_ids,
+            unary_logits,
+            h_proj,
+            pre_codebook,
+            suc_codebook,
+            anchor_token,
+            out_sampled,
+            chain_length,
+            top_k,
+            rank,
+            command_buffer,
+        );
+        Ok(true)
     }
 }

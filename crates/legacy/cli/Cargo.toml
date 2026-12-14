@@ -17,6 +17,7 @@ default = ["metal", "cpu"]
 metal = ["uzu/metal"]
 webgpu = ["uzu/webgpu"]
 cpu = ["uzu/cpu"]
+ane = ["uzu/ane"]
 
 [dependencies]
 anyhow.workspace = true

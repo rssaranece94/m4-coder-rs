@@ -131,3 +131,74 @@ KERNEL(MtpVerifyGreedyAccept)(
     }
   }
 }
+
+// DFlash 2 CandidateSelector greedy walk:
+// Scores adjacent candidate transitions `unary_logits[s, c] + dot(pre[prev]*h_proj[s], suc[cand])`
+// sequentially from the verified `anchor_token[0]`, writing `out_sampled[0..chain_length]`.
+KERNEL(DFlashCandidateSelect)(
+    const device uint* candidate_ids,
+    const device float* unary_logits,
+    const device bfloat* h_proj,
+    const device bfloat* pre_codebook,
+    const device bfloat* suc_codebook,
+    const device uint* anchor_token,
+    device uint* out_sampled,
+    const constant uint& chain_length,
+    const constant uint& top_k,
+    const constant uint& rank,
+    threadgroup float* tg_h_pre THREADGROUP(512),
+    threadgroup float* tg_scores THREADGROUP(32),
+    threadgroup uint* tg_prev THREADGROUP(1),
+    const ThreadContext thread_context,
+    uint tg GROUPS(1),
+    uint tid THREADS(MTP_VERIFY_THREADS)
+) {
+  if (tid == 0u) {
+    tg_prev[0] = anchor_token[0];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint lane = thread_context.simd_lane_id;
+  const uint sg = thread_context.simdgroup_index;
+
+  for (uint s = 0u; s < chain_length; ++s) {
+    const uint prev_id = tg_prev[0];
+    const device bfloat* pre_row = pre_codebook + size_t(prev_id) * rank;
+    const device bfloat* h_row = h_proj + size_t(s) * rank;
+    for (uint d = tid; d < rank; d += MTP_VERIFY_THREADS) {
+      tg_h_pre[d] = float(bfloat(float(pre_row[d]) * float(h_row[d])));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint c_base = 0u; c_base < top_k; c_base += MTP_VERIFY_SIMDS) {
+      const uint c = c_base + sg;
+      if (c < top_k) {
+        const uint cid = candidate_ids[size_t(s) * top_k + c];
+        const device bfloat* suc_row = suc_codebook + size_t(cid) * rank;
+        float dot_acc = 0.0f;
+        for (uint d = lane; d < rank; d += METAL_SIMD_SIZE) {
+          dot_acc = fma(tg_h_pre[d], float(suc_row[d]), dot_acc);
+        }
+        const float bilinear = simd_sum(dot_acc);
+        if (lane == 0u) {
+          tg_scores[c] = unary_logits[size_t(s) * top_k + c] + float(bfloat(bilinear));
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+      Logit best = Logit::LOWEST;
+      if (lane < top_k) {
+        best = Logit{.value = tg_scores[lane], .index = lane};
+      }
+      const Logit reduced = SimdReduceMaxLogit::simd_reduce(best);
+      if (lane == 0u) {
+        const uint best_tok = candidate_ids[size_t(s) * top_k + reduced.index];
+        out_sampled[s] = best_tok;
+        tg_prev[0] = best_tok;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}

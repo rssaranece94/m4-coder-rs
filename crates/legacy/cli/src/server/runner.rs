@@ -26,6 +26,8 @@ use crate::{
 pub async fn run_server(
     model: String,
     sidecar_model: Option<String>,
+    drafter_model: Option<String>,
+    enable_ane_lfm3: bool,
     host: String,
     port: u16,
     prefix_cache: bool,
@@ -67,7 +69,25 @@ pub async fn run_server(
     }
     spinner.finish_with_message(format!("Loaded: {}", resolved.identifier));
 
+    let resolved_drafter = if let Some(ref drafter_ref) = drafter_model {
+        let drafter_path = PathBuf::from(drafter_ref);
+        if drafter_path.exists() {
+            Some(drafter_path)
+        } else {
+            let resolved_d = engine
+                .resolve_model(drafter_ref.clone())
+                .await?
+                .with_context(|| format!("Drafter model not found: {drafter_ref}"))?;
+            resolved_d.filesystem_path().map(PathBuf::from)
+        }
+    } else {
+        None
+    };
+
     let model_name = resolved.identifier.clone();
+    if let (Some(model_fs), Some(drafter_path)) = (resolved.filesystem_path(), resolved_drafter.as_ref()) {
+        uzu::engine::bridge::UzuLlmBackend::set_drafter_model(model_fs, drafter_path.clone());
+    }
     let resolved_sidecar = if let Some(ref sidecar_ref) = sidecar_model {
         let sidecar = engine
             .resolve_model(sidecar_ref.clone())
@@ -86,6 +106,14 @@ pub async fn run_server(
     } else {
         None
     };
+
+    if enable_ane_lfm3 {
+        if let Some(sidecar_fs) = resolved_sidecar.as_ref().and_then(|s| s.filesystem_path()) {
+            uzu::engine::bridge::UzuLlmBackend::set_enable_ane_lfm3(PathBuf::from(sidecar_fs), true);
+        } else if let Some(model_fs) = resolved.filesystem_path() {
+            uzu::engine::bridge::UzuLlmBackend::set_enable_ane_lfm3(PathBuf::from(model_fs), true);
+        }
+    }
 
     let sidecar_model_name = resolved_sidecar.as_ref().map(|m| m.identifier.clone());
     let mut advertised_models = vec![
@@ -181,14 +209,20 @@ pub async fn run_server(
             .as_ref()
             .map(|name| format!("🤖 Sidecar model: {name} (alias: {SIDECAR_MODEL_ALIAS})\n"))
             .unwrap_or_default();
+        let drafter_line = resolved_drafter
+            .as_ref()
+            .map(|p| format!("⚡ Speculative drafter: {}\n", p.display()))
+            .unwrap_or_default();
         let details = format!(
             concat!(
                 "{sidecar_line}",
+                "{drafter_line}",
                 "🗄️  Prefix cache: {prefix_cache_enabled}\n",
                 "📝 Endpoints:\n",
                 "   POST /v1/chat/completions (or /chat/completions)\n",
             ),
             sidecar_line = sidecar_line,
+            drafter_line = drafter_line,
             prefix_cache_enabled = prefix_cache_enabled,
         );
         (rocket, "OpenAI-compatible server", details)

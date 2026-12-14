@@ -34,6 +34,42 @@ pub struct LanguageModel<B: Backend> {
     tokenizer: Arc<Tokenizer>,
     vision_model: Option<VisionModel<B>>,
     vocab_size: usize,
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    ane_lfm3: Option<Arc<AneLfm3RuntimeBinding>>,
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+pub struct AneLfm3RuntimeBinding {
+    pub coprocessor: Arc<crate::backends::ane::AneLfm3Coprocessor>,
+    pub embed_path: std::path::PathBuf,
+    pub embed_offset: u64,
+    pub model_dim: usize,
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+impl AneLfm3RuntimeBinding {
+    /// Looks up raw BF16 token embeddings directly from disk via seek-reads (`0` extra RAM)
+    /// and runs batched LFM3 prefill (`B >= 32`) on ANE concurrently with GPU coder decode.
+    pub fn prefill_tokens(
+        &self,
+        token_ids: &[u32],
+        arbiter: Option<&crate::engine::governor::GpuPriorityArbiter>,
+    ) -> Result<crate::backends::ane::AneLfm3PrefillOutput, crate::backends::ane::AneError> {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::File::open(&self.embed_path)?;
+        let row_bytes = self.model_dim * 2;
+        let mut raw_row = vec![0u8; row_bytes];
+        let mut embeddings = vec![0.0f32; token_ids.len() * self.model_dim];
+        for (t, &tok) in token_ids.iter().enumerate() {
+            let file_off = self.embed_offset + (tok as u64) * (row_bytes as u64);
+            file.read_exact_at(&mut raw_row, file_off)?;
+            let out_row = &mut embeddings[t * self.model_dim..(t + 1) * self.model_dim];
+            for (dst, chunk) in out_row.iter_mut().zip(raw_row.chunks_exact(2)) {
+                *dst = half::bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+            }
+        }
+        self.coprocessor.prefill_embeddings(&embeddings, token_ids.len() as u32, arbiter)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -63,8 +99,29 @@ impl<B: Backend> Engine<B> {
         self: &Arc<Self>,
         model_path: &Path,
     ) -> Result<LanguageModel<B>, EngineLoadLanguageModelError<B>> {
+        self.load_language_model_with_drafter(model_path, None).await
+    }
+
+    pub async fn load_language_model_with_drafter(
+        self: &Arc<Self>,
+        model_path: &Path,
+        drafter_path: Option<&Path>,
+    ) -> Result<LanguageModel<B>, EngineLoadLanguageModelError<B>> {
+        self.load_language_model_with_options(model_path, drafter_path, false).await
+    }
+
+    pub async fn load_language_model_with_options(
+        self: &Arc<Self>,
+        model_path: &Path,
+        drafter_path: Option<&Path>,
+        enable_ane_lfm3: bool,
+    ) -> Result<LanguageModel<B>, EngineLoadLanguageModelError<B>> {
         if model_path.is_file() {
-            return crate::ollama_model::load_ollama_language_model(self, model_path).await;
+            return crate::ollama_model::load_ollama_language_model(self, model_path, drafter_path, enable_ane_lfm3)
+                .await;
+        }
+        if enable_ane_lfm3 {
+            eprintln!("[ane] --enable-ane-lfm3 is currently supported for Ollama LFM3 manifests; falling back to Metal");
         }
         let config: LanguageModelConfig = serde_json::from_slice(&file::read(model_path.join("config.json")).await?)?;
         if config.vision_config.is_some() && config.decoder_config.ple_model_config.is_some() {
@@ -73,13 +130,41 @@ impl<B: Backend> Engine<B> {
 
         let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*self.context).await?;
 
-        // TODO
-        let speculator_path = model_path.join("speculator");
-        let speculator_path = file::exists(&speculator_path).await.then_some(speculator_path);
-        let resolved_speculator = match speculator_path.as_deref() {
-            Some(speculator_path) => DFlashTfmSpeculator::<B>::resolve(speculator_path, &*self.context).await?,
-            None => None,
+        let resolved_speculator = match drafter_path {
+            Some(path) if path.join("shapes.json").exists() => {
+                DFlashTfmSpeculator::<B>::resolve(path, &*self.context).await?
+            },
+            Some(path) => {
+                return Err(EngineLoadLanguageModelError::IO(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "directory model with external drafter {} requires shapes.json DFlash speculator format",
+                        path.display()
+                    ),
+                )));
+            },
+            None => {
+                let speculator_path = model_path.join("speculator");
+                if file::exists(&speculator_path).await {
+                    DFlashTfmSpeculator::<B>::resolve(&speculator_path, &*self.context).await?
+                } else {
+                    None
+                }
+            },
         };
+
+        if let Some(ref resolved) = resolved_speculator
+            && let Some(meta_dir) = drafter_path
+            && let Ok(meta) = std::fs::metadata(meta_dir.join("model.safetensors"))
+        {
+            self.governor
+                .try_reserve(
+                    &format!("drafter:{}", resolved.hidden_feature_indices().len()),
+                    crate::engine::governor::ModelRole::SpeculativeDrafter,
+                    meta.len() as usize,
+                )
+                .map_err(|e| EngineLoadLanguageModelError::IO(io::Error::other(e.to_string())))?;
+        }
 
         let tokenizer = Arc::new(Tokenizer::from_bytes(file::read(model_path.join("tokenizer.json")).await?)?);
 
@@ -142,6 +227,8 @@ impl<B: Backend> Engine<B> {
             tokenizer,
             vision_model,
             vocab_size,
+            #[cfg(all(feature = "ane", target_os = "macos"))]
+            ane_lfm3: None,
         })
     }
 }
@@ -158,6 +245,7 @@ impl<B: Backend> LanguageModel<B> {
         tokenizer: Arc<Tokenizer>,
         vision_model: Option<VisionModel<B>>,
         vocab_size: usize,
+        #[cfg(all(feature = "ane", target_os = "macos"))] ane_lfm3: Option<Arc<AneLfm3RuntimeBinding>>,
     ) -> Self {
         Self {
             engine,
@@ -169,7 +257,33 @@ impl<B: Backend> LanguageModel<B> {
             tokenizer,
             vision_model,
             vocab_size,
+            #[cfg(all(feature = "ane", target_os = "macos"))]
+            ane_lfm3,
         }
+    }
+
+    pub fn has_ane_lfm3(&self) -> bool {
+        #[cfg(all(feature = "ane", target_os = "macos"))]
+        {
+            self.ane_lfm3.is_some()
+        }
+        #[cfg(not(all(feature = "ane", target_os = "macos")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    pub fn ane_lfm3_binding(&self) -> Option<&Arc<AneLfm3RuntimeBinding>> {
+        self.ane_lfm3.as_ref()
+    }
+
+    pub fn decoder(&self) -> &Decoder<B> {
+        &self.decoder
+    }
+
+    pub fn engine(&self) -> &Arc<Engine<B>> {
+        &self.engine
     }
 
     pub fn max_context_length(&self) -> Option<u32> {

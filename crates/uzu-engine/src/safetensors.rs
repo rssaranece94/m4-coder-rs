@@ -170,6 +170,26 @@ pub(crate) enum VirtualTensorSource {
         shape: Box<[u32]>,
         experts: u32,
     },
+    /// Reads a tensor from an auxiliary `OllamaManifest` (e.g. a standalone DFlash2/MTP drafter manifest).
+    OllamaExternalBlob {
+        manifest: Arc<OllamaManifest>,
+        blob_key: String,
+        subtensor_name: String,
+        dtype: DataType,
+        shape: Box<[u32]>,
+        bf16_to_f32: bool,
+    },
+    /// Reads `[2, kernel_size, model_dim]` BF16 `base_kernel` from an Ollama DFlash2 blob,
+    /// extracts `side` (`0 = pre_conv`, `1 = post_conv`), transposes to `[model_dim, kernel_size]`,
+    /// and reverses tap order (`dst[c, tap] = src[side, kernel_size - 1 - tap, c]`).
+    OllamaDFlashConvKernel {
+        manifest: Arc<OllamaManifest>,
+        blob_key: String,
+        subtensor_name: String,
+        shape: Box<[u32]>,
+        kernel_size: u32,
+        side: u32,
+    },
     ShardedPle {
         table: Arc<OllamaShardedPleTable>,
         dtype: DataType,
@@ -206,6 +226,58 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
             metadata: HashMap::new(),
             tensors: HashMap::new(),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_ollama_blob_into(
+        manifest: &OllamaManifest,
+        blob_key: &str,
+        subtensor_name: &str,
+        bf16_to_f32: bool,
+        key: &str,
+        actual_shape: &[u32],
+        actual_dtype: DataType,
+        expected_size: usize,
+        dst: &mut [u8],
+    ) -> Result<(), ParameterLoaderError<B>> {
+        let (path, data_off, _meta, hdr) = manifest.read_tensor_header(blob_key)?;
+        let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+        let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
+        let file = std::fs::File::open(path)?;
+        if bf16_to_f32 {
+            if raw_len * 2 != expected_size {
+                return Err(ParameterLoaderError::InvalidTensorRepresentation {
+                    key: key.to_owned(),
+                    shape: actual_shape.into(),
+                    data_type: actual_dtype,
+                    expected_size,
+                    global_offset: data_off,
+                    begin: meta.data_offsets.0,
+                    end: meta.data_offsets.1,
+                });
+            }
+            let mut tmp = vec![0u8; raw_len];
+            StdFileExt::read_exact_at(&file, &mut tmp, data_off + meta.data_offsets.0)?;
+            for (idx, chunk) in tmp.chunks_exact(2).enumerate() {
+                let bf_bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let f32_bits = (u32::from(bf_bits) << 16).to_le_bytes();
+                dst[idx * 4..idx * 4 + 4].copy_from_slice(&f32_bits);
+            }
+        } else {
+            if raw_len != expected_size {
+                return Err(ParameterLoaderError::InvalidTensorRepresentation {
+                    key: key.to_owned(),
+                    shape: actual_shape.into(),
+                    data_type: actual_dtype,
+                    expected_size,
+                    global_offset: data_off,
+                    begin: meta.data_offsets.0,
+                    end: meta.data_offsets.1,
+                });
+            }
+            StdFileExt::read_exact_at(&file, dst, data_off + meta.data_offsets.0)?;
+        }
+        Ok(())
     }
 
     pub fn insert_metadata(
@@ -276,6 +348,11 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
                 dtype,
                 ..
             }
+            | VirtualTensorSource::OllamaExternalBlob {
+                shape,
+                dtype,
+                ..
+            }
             | VirtualTensorSource::ShardedPle {
                 shape,
                 dtype,
@@ -286,6 +363,10 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
                 dtype,
                 ..
             } => (shape.as_ref(), *dtype),
+            VirtualTensorSource::OllamaDFlashConvKernel {
+                shape,
+                ..
+            } => (shape.as_ref(), DataType::BF16),
         };
         if (actual_shape, actual_dtype) != (expected_shape, expected_dtype) {
             return Err(ParameterLoaderError::InvalidTensor {
@@ -315,42 +396,67 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
                 bf16_to_f32,
                 ..
             } => {
-                let (path, data_off, _meta, hdr) = self.manifest.read_tensor_header(blob_key)?;
+                Self::read_ollama_blob_into(
+                    &self.manifest,
+                    blob_key,
+                    subtensor_name,
+                    *bf16_to_f32,
+                    key,
+                    actual_shape,
+                    actual_dtype,
+                    expected_size,
+                    dst,
+                )?;
+            },
+            VirtualTensorSource::OllamaExternalBlob {
+                manifest,
+                blob_key,
+                subtensor_name,
+                bf16_to_f32,
+                ..
+            } => {
+                Self::read_ollama_blob_into(
+                    manifest,
+                    blob_key,
+                    subtensor_name,
+                    *bf16_to_f32,
+                    key,
+                    actual_shape,
+                    actual_dtype,
+                    expected_size,
+                    dst,
+                )?;
+            },
+            VirtualTensorSource::OllamaDFlashConvKernel {
+                manifest,
+                blob_key,
+                subtensor_name,
+                shape,
+                kernel_size,
+                side,
+            } => {
+                let (path, data_off, _meta, hdr) = manifest.read_tensor_header(blob_key)?;
                 let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+                let model_dim = shape[0] as usize;
+                let ksz = *kernel_size as usize;
+                assert_eq!(shape.as_ref(), &[model_dim as u32, *kernel_size]);
+                let side_bytes = ksz * model_dim * 2;
                 let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
+                assert_eq!(raw_len, 2 * side_bytes);
                 let file = std::fs::File::open(path)?;
-                if *bf16_to_f32 {
-                    if raw_len * 2 != expected_size {
-                        return Err(ParameterLoaderError::InvalidTensorRepresentation {
-                            key: key.to_owned(),
-                            shape: actual_shape.into(),
-                            data_type: actual_dtype,
-                            expected_size,
-                            global_offset: data_off,
-                            begin: meta.data_offsets.0,
-                            end: meta.data_offsets.1,
-                        });
+                let mut tmp = vec![0u8; side_bytes];
+                StdFileExt::read_exact_at(
+                    &file,
+                    &mut tmp,
+                    data_off + meta.data_offsets.0 + (*side as usize * side_bytes) as u64,
+                )?;
+                for tap in 0..ksz {
+                    let rev_tap = ksz - 1 - tap;
+                    let src_row = &tmp[rev_tap * model_dim * 2..(rev_tap + 1) * model_dim * 2];
+                    for ch in 0..model_dim {
+                        let dst_off = (ch * ksz + tap) * 2;
+                        dst[dst_off..dst_off + 2].copy_from_slice(&src_row[ch * 2..ch * 2 + 2]);
                     }
-                    let mut tmp = vec![0u8; raw_len];
-                    StdFileExt::read_exact_at(&file, &mut tmp, data_off + meta.data_offsets.0)?;
-                    for (idx, chunk) in tmp.chunks_exact(2).enumerate() {
-                        let bf_bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                        let f32_bits = (u32::from(bf_bits) << 16).to_le_bytes();
-                        dst[idx * 4..idx * 4 + 4].copy_from_slice(&f32_bits);
-                    }
-                } else {
-                    if raw_len != expected_size {
-                        return Err(ParameterLoaderError::InvalidTensorRepresentation {
-                            key: key.to_owned(),
-                            shape: actual_shape.into(),
-                            data_type: actual_dtype,
-                            expected_size,
-                            global_offset: data_off,
-                            begin: meta.data_offsets.0,
-                            end: meta.data_offsets.1,
-                        });
-                    }
-                    StdFileExt::read_exact_at(&file, dst, data_off + meta.data_offsets.0)?;
                 }
             },
             VirtualTensorSource::OllamaDeinterleavedChunks {
@@ -599,26 +705,34 @@ impl<B: Backend> ParameterTree<'_, B> {
             },
             ParameterSourceRef::Virtual(provider) => {
                 let entry = provider.tensors.get(&key).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
-                let VirtualTensorSource::OllamaBlob {
-                    blob_key,
-                    subtensor_name,
-                    shape: actual_shape,
-                    dtype: actual_dtype,
-                    ..
-                } = &entry.source
-                else {
-                    return Err(ParameterLoaderError::KeyNotFound(key));
+                let (manifest, blob_key, subtensor_name, actual_shape, actual_dtype) = match &entry.source {
+                    VirtualTensorSource::OllamaBlob {
+                        blob_key,
+                        subtensor_name,
+                        shape,
+                        dtype,
+                        ..
+                    } => (&provider.manifest, blob_key, subtensor_name, shape, *dtype),
+                    VirtualTensorSource::OllamaExternalBlob {
+                        manifest,
+                        blob_key,
+                        subtensor_name,
+                        shape,
+                        dtype,
+                        ..
+                    } => (manifest, blob_key, subtensor_name, shape, *dtype),
+                    _ => return Err(ParameterLoaderError::KeyNotFound(key)),
                 };
-                if (actual_shape.as_ref(), *actual_dtype) != (shape, dtype) {
+                if (actual_shape.as_ref(), actual_dtype) != (shape, dtype) {
                     return Err(ParameterLoaderError::InvalidTensor {
                         key,
                         shape: actual_shape.clone(),
-                        data_type: *actual_dtype,
+                        data_type: actual_dtype,
                         expected_shape: shape.into(),
                         expected_data_type: dtype,
                     });
                 }
-                let (path, data_off, _meta, hdr) = provider.manifest.read_tensor_header(blob_key)?;
+                let (path, data_off, _meta, hdr) = manifest.read_tensor_header(blob_key)?;
                 let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
                 entry.read.store(true, Ordering::Relaxed);
                 Ok(TensorRegion {

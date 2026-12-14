@@ -1,6 +1,7 @@
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, OnceLock},
 };
@@ -33,6 +34,42 @@ use crate::engine::bridge::{
 type EngineCellMap = Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>;
 
 static SHARED_ENGINES: OnceLock<EngineCellMap> = OnceLock::new();
+static DRAFTER_OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+static ANE_LFM3_OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+
+pub(crate) fn drafter_for_model(model_path: &Path) -> Option<PathBuf> {
+    let map = DRAFTER_OVERRIDES.get()?.lock();
+    map.get(model_path).cloned().or_else(|| {
+        model_path.canonicalize().ok().and_then(|canon| map.get(&canon).cloned())
+    })
+}
+
+pub(crate) fn ane_lfm3_for_model(model_path: &Path) -> bool {
+    let Some(map) = ANE_LFM3_OVERRIDES.get() else {
+        return false;
+    };
+    let guard = map.lock();
+    guard
+        .get(model_path)
+        .copied()
+        .or_else(|| model_path.canonicalize().ok().and_then(|canon| guard.get(&canon).copied()))
+        .unwrap_or(false)
+}
+
+impl UzuLlmBackend {
+    /// Registers `--enable-ane-lfm3` for `model_path` so LFM3 batched prefill (`B >= 32`) routes through ANE.
+    pub fn set_enable_ane_lfm3(
+        model_path: PathBuf,
+        enabled: bool,
+    ) {
+        let map = ANE_LFM3_OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock();
+        if let Ok(canon) = model_path.canonicalize() {
+            guard.insert(canon, enabled);
+        }
+        guard.insert(model_path, enabled);
+    }
+}
 
 /// Returns the process-wide shared [`Engine<B>`] instance, initializing it lazily once per backend.
 ///
@@ -127,6 +164,19 @@ impl UzuLlmBackend {
     /// Returns the active [`MemoryGovernor`] shared across co-resident backend instances.
     pub async fn shared_governor() -> Result<Arc<uzu_engine::engine::governor::MemoryGovernor>, BackendError> {
         select_backend(SharedGovernorSelection, BackendError::from("Unable to open any backend")).await
+    }
+
+    /// Associates a standalone speculative drafter path/manifest with `model_path`.
+    pub fn set_drafter_model(
+        model_path: impl AsRef<Path>,
+        drafter_path: impl Into<PathBuf>,
+    ) {
+        let model_path = model_path.as_ref();
+        let canonical = model_path.canonicalize().unwrap_or_else(|_| model_path.to_path_buf());
+        let drafter_path = drafter_path.into();
+        let mut map = DRAFTER_OVERRIDES.get_or_init(|| Mutex::new(HashMap::new())).lock();
+        map.insert(model_path.to_path_buf(), drafter_path.clone());
+        map.insert(canonical, drafter_path);
     }
 }
 

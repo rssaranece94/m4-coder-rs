@@ -76,4 +76,24 @@ pub trait MoeKernel: Sized + Send + Sync {
     ) -> Result<(), <Self::Backend as Backend>::Error> {
         unimplemented!("encode_add_gated_shared is not implemented for this backend")
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_encode_fused_shared_mxfp8(
+        &self,
+        _input: &<Self::Backend as Backend>::ScratchBuffer,
+        _up_codes: &<Self::Backend as Backend>::GlobalGpuBuffer,
+        _up_scales: &<Self::Backend as Backend>::GlobalGpuBuffer,
+        _gate_codes: &<Self::Backend as Backend>::GlobalGpuBuffer,
+        _gate_scales: &<Self::Backend as Backend>::GlobalGpuBuffer,
+        _down_codes: &<Self::Backend as Backend>::GlobalGpuBuffer,
+        _down_scales: &<Self::Backend as Backend>::GlobalGpuBuffer,
+        _shared_gate_weights: Option<&<Self::Backend as Backend>::GlobalGpuBuffer>,
+        _routed_output: &mut <Self::Backend as Backend>::ScratchBuffer,
+        _model_dim: u32,
+        _hidden_dim: u32,
+        _batch_size: u32,
+        _command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, <Self::Backend as Backend>::Error> {
+        Ok(false)
+    }
 }

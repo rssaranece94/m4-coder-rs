@@ -41,6 +41,12 @@ enum Commands {
         /// Optional co-resident sidecar model (e.g. LFM3-1.7B for tool filtering & compaction).
         #[arg(long, value_name = "MODEL")]
         sidecar_model: Option<String>,
+        /// Optional standalone speculative drafter (DFlash2 manifest/dir or blk.40 MTP safetensors).
+        #[arg(long, value_name = "PATH_OR_MANIFEST")]
+        drafter_model: Option<String>,
+        /// Enable the optional dynamic Apple Neural Engine coprocessor for LFM3 batched prefill (`B >= 32`).
+        #[arg(long = "enable-ane-lfm3", action = clap::ArgAction::SetTrue)]
+        enable_ane_lfm3: bool,
         #[arg(long, default_value_t = 8000)]
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
@@ -85,6 +91,8 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Commands::Server {
             model,
             sidecar_model,
+            drafter_model,
+            enable_ane_lfm3,
             port,
             host,
             prefix_cache,
@@ -95,6 +103,8 @@ async fn run(cli: Cli) -> Result<()> {
             server::run_server(
                 model,
                 sidecar_model,
+                drafter_model,
+                enable_ane_lfm3,
                 host,
                 port,
                 prefix_cache || !no_prefix_cache,

@@ -5,18 +5,19 @@ use thiserror::Error;
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding,
+        gpu_types::microfloat::MicrofloatFormat,
         kernel::{
             Kernels,
             matmul::{
                 ActivationFormat, MatmulA, MatmulArguments, MatmulB, MatmulDOps, MatmulGather, MatmulKernel,
-                MatmulOutput, MatmulShape,
+                MatmulOutput, MatmulShape, MicrofloatB,
             },
         },
     },
     config::weight_matrix::{AnyWeightMatrixSpec, Layout},
     data_type::DataType,
     encodable_block::{
-        linear::{Linear, LinearEncodeError, LinearInput},
+        linear::{Linear, LinearEncodeError, LinearInput, Mxfp8LinearPart},
         weight_matrix::{WeightMatrix, WeightMatrixError},
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -219,6 +220,195 @@ impl<B: Backend> LinearMatmul<B> {
         }
     }
 
+    pub(super) fn mxfp8_part(&self) -> Option<Mxfp8LinearPart<'_, B>> {
+        if self.biases.is_some()
+            || self.output_hadamard_factors.is_some()
+            || self.output_data_type != DataType::BF16
+        {
+            return None;
+        }
+        match self.matmul_b() {
+            MatmulB::Microfloat(MicrofloatB {
+                codes,
+                scales,
+                global_scale: None,
+                format: MicrofloatFormat::Mxfp8,
+                group_size: 32,
+                weights_layout,
+            }) if weights_layout == Default::default() => Some(Mxfp8LinearPart {
+                codes,
+                scales,
+                input_dim: self.input_dim,
+                output_dim: self.output_dim,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn bf16_weights(&self) -> Option<(&B::GlobalGpuBuffer, u32, u32)> {
+        if self.biases.is_some()
+            || self.output_hadamard_factors.is_some()
+            || self.output_data_type != DataType::BF16
+        {
+            return None;
+        }
+        match self.matmul_b() {
+            MatmulB::FullPrecision {
+                b,
+                weights_layout,
+            } if weights_layout == Default::default() => Some((b, self.input_dim, self.output_dim)),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_encode_gated_residual_down_inject_mxfp8(
+        &self,
+        normalized: &B::ScratchBuffer,
+        down_codes: &B::GlobalGpuBuffer,
+        down_scales: &B::GlobalGpuBuffer,
+        inj_codes: &B::GlobalGpuBuffer,
+        inj_scales: &B::GlobalGpuBuffer,
+        out_low_rank: &mut B::ScratchBuffer,
+        out_injection: &mut B::ScratchBuffer,
+        in_vec_size: u32,
+        low_rank_dim: u32,
+        stream_count: u32,
+        batch_size: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, LinearEncodeError<B>> {
+        self.kernel
+            .lock()
+            .try_encode_gated_residual_down_inject_mxfp8(
+                normalized,
+                down_codes,
+                down_scales,
+                inj_codes,
+                inj_scales,
+                out_low_rank,
+                out_injection,
+                in_vec_size,
+                low_rank_dim,
+                stream_count,
+                batch_size,
+                command_buffer,
+            )
+            .map_err(LinearEncodeError::Matmul)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_encode_gated_residual_up_mix_mxfp8(
+        &self,
+        normalized: &B::ScratchBuffer,
+        act_low_rank: &B::ScratchBuffer,
+        up_codes: &B::GlobalGpuBuffer,
+        up_scales: &B::GlobalGpuBuffer,
+        output: &mut B::ScratchBuffer,
+        model_dim: u32,
+        stream_count: u32,
+        low_rank_dim: u32,
+        batch_size: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, LinearEncodeError<B>> {
+        self.kernel
+            .lock()
+            .try_encode_gated_residual_up_mix_mxfp8(
+                normalized,
+                act_low_rank,
+                up_codes,
+                up_scales,
+                output,
+                model_dim,
+                stream_count,
+                low_rank_dim,
+                batch_size,
+                command_buffer,
+            )
+            .map_err(LinearEncodeError::Matmul)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_encode_stack_2mxfp8_2bf16(
+        &self,
+        input: &B::ScratchBuffer,
+        codes0: &B::GlobalGpuBuffer,
+        scales0: &B::GlobalGpuBuffer,
+        codes1: &B::GlobalGpuBuffer,
+        scales1: &B::GlobalGpuBuffer,
+        weights2: &B::GlobalGpuBuffer,
+        weights3: &B::GlobalGpuBuffer,
+        output: &mut B::ScratchBuffer,
+        in_vec_size: u32,
+        end0: u32,
+        end1: u32,
+        end2: u32,
+        end3: u32,
+        batch_size: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, LinearEncodeError<B>> {
+        self.kernel
+            .lock()
+            .try_encode_stack_2mxfp8_2bf16(
+                input,
+                codes0,
+                scales0,
+                codes1,
+                scales1,
+                weights2,
+                weights3,
+                output,
+                in_vec_size,
+                end0,
+                end1,
+                end2,
+                end3,
+                batch_size,
+                command_buffer,
+            )
+            .map_err(LinearEncodeError::Matmul)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_encode_stack_5bf16(
+        &self,
+        input: &B::ScratchBuffer,
+        w0: &B::GlobalGpuBuffer,
+        w1: &B::GlobalGpuBuffer,
+        w2: &B::GlobalGpuBuffer,
+        w3: &B::GlobalGpuBuffer,
+        w4: &B::GlobalGpuBuffer,
+        output: &mut B::ScratchBuffer,
+        in_vec_size: u32,
+        end0: u32,
+        end1: u32,
+        end2: u32,
+        end3: u32,
+        end4: u32,
+        batch_size: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, LinearEncodeError<B>> {
+        self.kernel
+            .lock()
+            .try_encode_stack_5bf16(
+                input,
+                w0,
+                w1,
+                w2,
+                w3,
+                w4,
+                output,
+                in_vec_size,
+                end0,
+                end1,
+                end2,
+                end3,
+                end4,
+                batch_size,
+                command_buffer,
+            )
+            .map_err(LinearEncodeError::Matmul)
+    }
+
     fn ensure_data_type_supported(data_type: DataType) -> Result<(), LinearMatmulError<B>> {
         if matches!(data_type, DataType::BF16 | DataType::F32) {
             Ok(())
@@ -263,5 +453,13 @@ impl<B: Backend> Linear<B> for LinearMatmul<B> {
             self.prepared_activation_format,
             context,
         )
+    }
+
+    fn mxfp8_single_part(&self) -> Option<Mxfp8LinearPart<'_, B>> {
+        self.mxfp8_part()
+    }
+
+    fn bf16_dense_weights(&self) -> Option<(&B::GlobalGpuBuffer, u32, u32)> {
+        self.bf16_weights()
     }
 }

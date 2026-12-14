@@ -11,7 +11,7 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::{
-        linear::{InputRhtParameters, Linear, LinearBlockError},
+        linear::{InputRhtParameters, Linear, LinearBlockError, Mxfp8LinearPart},
         mlp::{Mlp, MlpEncodeError, gate_act_mul::MlpGateActMulEncodable},
     },
     safetensors::ParameterTree,
@@ -21,6 +21,9 @@ pub struct DenseMlp<B: Backend> {
     up: Box<dyn Linear<B>>,
     gate: MlpGateActMulEncodable<B>,
     down: Box<dyn Linear<B>>,
+    model_dim: u32,
+    hidden_dim: u32,
+    data_type: DataType,
 }
 
 #[derive(Debug, Error)]
@@ -88,9 +91,37 @@ impl<B: Backend> DenseMlp<B> {
                 up,
                 gate,
                 down,
+                model_dim: model_dimension,
+                hidden_dim: hidden_dimension,
+                data_type,
             },
             input_hadamard_factors,
         ))
+    }
+
+    pub(super) fn mxfp8_b1_parts(
+        &self,
+    ) -> Option<(u32, u32, Mxfp8LinearPart<'_, B>, Mxfp8LinearPart<'_, B>, Mxfp8LinearPart<'_, B>)> {
+        if self.data_type != DataType::BF16
+            || !self.gate.is_plain_silu()
+            || !self.model_dim.is_multiple_of(32)
+            || !self.hidden_dim.is_multiple_of(32)
+            || self.hidden_dim > 2048
+        {
+            return None;
+        }
+        let [up_part, gate_part] = self.up.mxfp8_two_parts()?;
+        let down_part = self.down.mxfp8_single_part()?;
+        if up_part.input_dim != self.model_dim
+            || up_part.output_dim != self.hidden_dim
+            || gate_part.input_dim != self.model_dim
+            || gate_part.output_dim != self.hidden_dim
+            || down_part.input_dim != self.hidden_dim
+            || down_part.output_dim != self.model_dim
+        {
+            return None;
+        }
+        Some((self.model_dim, self.hidden_dim, up_part, gate_part, down_part))
     }
 }
 

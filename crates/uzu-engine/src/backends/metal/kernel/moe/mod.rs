@@ -2,6 +2,8 @@ pub mod icb;
 mod mega;
 mod staged;
 
+use parking_lot::Mutex;
+
 use crate::{
     backends::{
         common::{
@@ -17,7 +19,10 @@ use crate::{
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
-            kernel::moe::{mega::MoeMega, staged::MoeStaged},
+            kernel::{
+                MoeSharedDownAddMxfp8MetalKernel, MoeSharedUpGateActMxfp8MetalKernel,
+                moe::{mega::MoeMega, staged::MoeStaged},
+            },
         },
     },
     data_type::DataType,
@@ -25,10 +30,25 @@ use crate::{
 
 const MEGA_MAX_BATCH: u32 = 32;
 
+fn fused_shared_batch_bucket(batch_dim: u32) -> Option<(usize, u32)> {
+    match batch_dim {
+        1 => Some((0, 1)),
+        2..=4 => Some((1, 4)),
+        5..=8 => Some((2, 8)),
+        _ => None,
+    }
+}
+
+struct FusedSharedMxfp8Pair {
+    up_gate_act: MoeSharedUpGateActMxfp8MetalKernel,
+    down_add: MoeSharedDownAddMxfp8MetalKernel,
+}
+
 pub struct MetalMoeKernel {
     shape: MoeShape,
     mega: Option<MoeMega>,
     staged: MoeStaged,
+    fused_shared_mxfp8: [[Mutex<Option<FusedSharedMxfp8Pair>>; 3]; 2],
 }
 
 type GlobalGpuBuffer = <Metal as Backend>::GlobalGpuBuffer;
@@ -120,6 +140,10 @@ impl MoeKernel for MetalMoeKernel {
             shape,
             mega,
             staged,
+            fused_shared_mxfp8: [
+                [Mutex::new(None), Mutex::new(None), Mutex::new(None)],
+                [Mutex::new(None), Mutex::new(None), Mutex::new(None)],
+            ],
         })
     }
 
@@ -158,6 +182,72 @@ impl MoeKernel for MetalMoeKernel {
     ) -> Result<(), MetalError> {
         self.staged.encode_add_gated_shared(routed_output, shared_output, gate_logits, batch_dim, command_buffer);
         Ok(())
+    }
+
+    fn try_encode_fused_shared_mxfp8(
+        &self,
+        input: &ScratchBuffer,
+        up_codes: &GlobalGpuBuffer,
+        up_scales: &GlobalGpuBuffer,
+        gate_codes: &GlobalGpuBuffer,
+        gate_scales: &GlobalGpuBuffer,
+        down_codes: &GlobalGpuBuffer,
+        down_scales: &GlobalGpuBuffer,
+        shared_gate_weights: Option<&GlobalGpuBuffer>,
+        routed_output: &mut ScratchBuffer,
+        model_dim: u32,
+        hidden_dim: u32,
+        batch_dim: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<bool, MetalError> {
+        let Some((bucket_idx, max_batch)) = fused_shared_batch_bucket(batch_dim) else {
+            return Ok(false);
+        };
+        if !model_dim.is_multiple_of(32) || !hidden_dim.is_multiple_of(32) || (max_batch == 1 && hidden_dim > 2048) {
+            return Ok(false);
+        }
+        let has_shared_gate = shared_gate_weights.is_some();
+        let mut hidden = command_buffer.allocate_scratch_for_shape(&[batch_dim, hidden_dim], DataType::BF16)?;
+        let mut gate_scale = if has_shared_gate {
+            Some(command_buffer.allocate_scratch_for_shape(&[batch_dim], DataType::F32)?)
+        } else {
+            None
+        };
+        let mut guard = self.fused_shared_mxfp8[usize::from(has_shared_gate)][bucket_idx].lock();
+        if guard.is_none() {
+            let ctx = command_buffer.context();
+            *guard = Some(FusedSharedMxfp8Pair {
+                up_gate_act: MoeSharedUpGateActMxfp8MetalKernel::new(ctx, max_batch, has_shared_gate)?,
+                down_add: MoeSharedDownAddMxfp8MetalKernel::new(ctx, max_batch, has_shared_gate)?,
+            });
+        }
+        let pair = guard.as_ref().expect("initialized fused shared MXFP8 kernels");
+        pair.up_gate_act.encode(
+            input,
+            up_codes,
+            up_scales,
+            gate_codes,
+            gate_scales,
+            shared_gate_weights,
+            &mut hidden,
+            gate_scale.as_mut(),
+            model_dim,
+            hidden_dim,
+            batch_dim,
+            command_buffer,
+        );
+        pair.down_add.encode(
+            &hidden,
+            down_codes,
+            down_scales,
+            gate_scale.as_ref(),
+            routed_output,
+            model_dim,
+            hidden_dim,
+            batch_dim,
+            command_buffer,
+        );
+        Ok(true)
     }
 }
 

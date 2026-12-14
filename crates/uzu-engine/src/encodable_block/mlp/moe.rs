@@ -673,54 +673,92 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
             .allocate_scratch_for_shape(&[batch_dim, self.model_dim], DataType::BF16)
             .map_err(MlpEncodeError::Backend)?;
 
-        self.kernel
-            .encode(
-                &input,
-                MoeWeights {
-                    router_weights: &self.router_weights,
-                    router_bias: self.router_bias.as_ref(),
-                    expert_bias: self.expert_bias.as_ref(),
-                    gate_weights: self.gate_weights.as_ref(),
-                    routed_up_weights: &self.routed.up.weights,
-                    routed_up_scales: &self.routed.up.scales,
-                    routed_up_zero_points: self.routed.up.zero_points.as_ref(),
-                    routed_up_global_scales: self.routed.up.global_scales.as_ref(),
-                    routed_down_weights: &self.routed.down.weights,
-                    routed_down_scales: &self.routed.down.scales,
-                    routed_down_zero_points: self.routed.down.zero_points.as_ref(),
-                    routed_down_global_scales: self.routed.down.global_scales.as_ref(),
-                    shared_up_weights: self.shared.as_ref().map(|s| &s.up.weights),
-                    shared_up_scales: self.shared.as_ref().map(|s| &s.up.scales),
-                    shared_up_zero_points: self.shared.as_ref().and_then(|s| s.up.zero_points.as_ref()),
-                    shared_up_global_scales: self.shared.as_ref().and_then(|s| s.up.global_scales.as_ref()),
-                    shared_down_weights: self.shared.as_ref().map(|s| &s.down.weights),
-                    shared_down_scales: self.shared.as_ref().map(|s| &s.down.scales),
-                    shared_down_zero_points: self.shared.as_ref().and_then(|s| s.down.zero_points.as_ref()),
-                    shared_down_global_scales: self.shared.as_ref().and_then(|s| s.down.global_scales.as_ref()),
-                    up_output_signs: self.up_output_signs.as_ref(),
-                    down_input_signs: self.down_input_signs.as_ref(),
-                    down_output_signs: self.down_output_signs.as_ref(),
-                    input_signs: self.input_signs.as_ref(),
-                    codebooks: self.codebooks.as_ref(),
-                },
-                &mut output,
-                batch_dim,
-                command_buffer,
-            )
-            .map_err(MlpEncodeError::Backend)?;
+        {
+            let command_buffer = &mut *command_buffer.debug_group("moe mega");
+            self.kernel
+                .encode(
+                    &input,
+                    MoeWeights {
+                        router_weights: &self.router_weights,
+                        router_bias: self.router_bias.as_ref(),
+                        expert_bias: self.expert_bias.as_ref(),
+                        gate_weights: self.gate_weights.as_ref(),
+                        routed_up_weights: &self.routed.up.weights,
+                        routed_up_scales: &self.routed.up.scales,
+                        routed_up_zero_points: self.routed.up.zero_points.as_ref(),
+                        routed_up_global_scales: self.routed.up.global_scales.as_ref(),
+                        routed_down_weights: &self.routed.down.weights,
+                        routed_down_scales: &self.routed.down.scales,
+                        routed_down_zero_points: self.routed.down.zero_points.as_ref(),
+                        routed_down_global_scales: self.routed.down.global_scales.as_ref(),
+                        shared_up_weights: self.shared.as_ref().map(|s| &s.up.weights),
+                        shared_up_scales: self.shared.as_ref().map(|s| &s.up.scales),
+                        shared_up_zero_points: self.shared.as_ref().and_then(|s| s.up.zero_points.as_ref()),
+                        shared_up_global_scales: self.shared.as_ref().and_then(|s| s.up.global_scales.as_ref()),
+                        shared_down_weights: self.shared.as_ref().map(|s| &s.down.weights),
+                        shared_down_scales: self.shared.as_ref().map(|s| &s.down.scales),
+                        shared_down_zero_points: self.shared.as_ref().and_then(|s| s.down.zero_points.as_ref()),
+                        shared_down_global_scales: self.shared.as_ref().and_then(|s| s.down.global_scales.as_ref()),
+                        up_output_signs: self.up_output_signs.as_ref(),
+                        down_input_signs: self.down_input_signs.as_ref(),
+                        down_output_signs: self.down_output_signs.as_ref(),
+                        input_signs: self.input_signs.as_ref(),
+                        codebooks: self.codebooks.as_ref(),
+                    },
+                    &mut output,
+                    batch_dim,
+                    command_buffer,
+                )
+                .map_err(MlpEncodeError::Backend)?;
+        }
 
         if let Some(shared_dense) = &self.shared_dense {
-            let mut input_for_mlp = command_buffer.allocate_scratch(input.size()).map_err(MlpEncodeError::Backend)?;
-            command_buffer.encode_copy(&input, &mut input_for_mlp);
-            let shared_out = shared_dense.mlp.encode(input_for_mlp, batch_dim, command_buffer)?;
-            let gate_logits = if let Some(gate) = &shared_dense.gate {
-                Some(gate.encode(input, batch_dim, command_buffer)?)
-            } else {
-                None
-            };
-            self.kernel
-                .encode_add_gated_shared(&mut output, &shared_out, gate_logits.as_ref(), batch_dim, command_buffer)
-                .map_err(MlpEncodeError::Backend)?;
+            let command_buffer = &mut *command_buffer.debug_group("moe shared gate add");
+            let mut fused_done = false;
+            if (1..=8).contains(&batch_dim)
+                && let Some((model_dim, hidden_dim, up_part, gate_part, down_part)) = shared_dense.mlp.mxfp8_b1_parts()
+            {
+                let gate_weights = match &shared_dense.gate {
+                    Some(gate) => match gate.bf16_dense_weights() {
+                        Some((w, g_in, 1)) if g_in == model_dim => Some(Some(w)),
+                        _ => None,
+                    },
+                    None => Some(None),
+                };
+                if let Some(gate_weights) = gate_weights {
+                    fused_done = self
+                        .kernel
+                        .try_encode_fused_shared_mxfp8(
+                            &input,
+                            up_part.codes,
+                            up_part.scales,
+                            gate_part.codes,
+                            gate_part.scales,
+                            down_part.codes,
+                            down_part.scales,
+                            gate_weights,
+                            &mut output,
+                            model_dim,
+                            hidden_dim,
+                            batch_dim,
+                            command_buffer,
+                        )
+                        .map_err(MlpEncodeError::Backend)?;
+                }
+            }
+            if !fused_done {
+                let mut input_for_mlp = command_buffer.allocate_scratch(input.size()).map_err(MlpEncodeError::Backend)?;
+                command_buffer.encode_copy(&input, &mut input_for_mlp);
+                let shared_out = shared_dense.mlp.encode(input_for_mlp, batch_dim, command_buffer)?;
+                let gate_logits = if let Some(gate) = &shared_dense.gate {
+                    Some(gate.encode(input, batch_dim, command_buffer)?)
+                } else {
+                    None
+                };
+                self.kernel
+                    .encode_add_gated_shared(&mut output, &shared_out, gate_logits.as_ref(), batch_dim, command_buffer)
+                    .map_err(MlpEncodeError::Backend)?;
+            }
         }
 
         Ok(output)
