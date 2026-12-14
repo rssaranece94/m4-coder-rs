@@ -175,6 +175,18 @@ Phases 0–4 (Gates 0–4) are complete, committed, and verified on Metal 4.1 + 
 
 ---
 
+### Pre-Phase-5 Verified Real-Weight Baseline (`/Users/Shared/ollama`, 2026-12-12)
+- **`crates/uzu-engine/src/safetensors_ollama.rs` & `unit/real_weights_smoke_test.rs`:**
+  - Verified multi-blob `runner: mlx` Ollama manifest parsing for `/Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8` (`294` blobs, `conv_L_cache=7`, `sliding_window=256`, `use_sandwich_norm=true`, note `self_attn.gate_proj.weight` is `[16, 2048]` per-head gating) and `qwen4/35b-a3b-nvfp4` (`1,478` blobs, `num_experts=256`, `num_experts_per_tok=8`, `split_ngram_parts=128`, `hf_quant_config.json` `MIXED_PRECISION`, `BF16` `mtp.*`).
+  - Real `lfm3` `layer0.ffn.w1` MXFP8 Metal vs CPU: `cos=1.000000`. Real `qwen4` `layer0` expert0 `down_proj` NVFP4 (`gs=0.0003168`) Metal vs CPU: `cos=1.000000`.
+  - All 128 real Qwen4 PLE shards (`10.73 GiB`) opened via `Mmap(MADV_RANDOM)` + `256 MiB` `HotRowLruCache` with `gpu_delta = 0 B` and 100% cache hit on repeated probes.
+  - `MicrofloatGemv` (32-lane coalesced + 4-row activation reuse + `BF16` `half4` inner dot): steady-state real LFM3 MXFP8 **`214.3–235.6 GB/s`** (`gpu=6.610ms` for `1,485 MiB`, exceeding `208.4 GB/s` BlitCopy baseline and `>= 200 GB/s` target); real Qwen4 `8192x2048` NVFP4 **`123.8 GB/s`** (`~220 G-weights/s`); `microfloat_matmul` **`57/57`** passed; `MemoryGovernor` `@1M` Qwen4 + `64K` LFM3 = **`34.61 GiB`** (`< 38.50 GiB`, `needs_compaction=false`).
+  - Warmed `MetalMoeKernel` dispatch routing (`moe::icb` `2/2`): `MoeMega` (`B <= 32`) leads at `B=1` (`337µs` vs `346µs`), `B=4` MTP verify (`398µs` vs `650µs`), and `B=16` (`504µs` vs `777µs`); `MoeStaged + MoeSortChunksLpt` leads at `B=64` (`769µs` vs `989µs` and `4.21ms` 4-queue ICB). Keep `MEGA_MAX_BATCH = 32` and `MoeIcb4QueueDispatcher` opt-in only.
+  - Local Ollama `lfm3:1.7b-mxfp8` deterministic reference (`http://127.0.0.1:11434/api/generate`, `temperature=0, seed=42, num_predict=64`): prompt `"Write a Rust function \`fn fibonacci(n: u64) -> u64\` using iteration, with a brief doc comment."` -> `35` prompt tokens, `64` generated tokens (`68.4 tok/s`), `context=[124894,124899,5922,207,22497,267,47300,1446,3570,20459,116773,7946,34,331,2251,17,9495,331,2251,72,1492,40238,20,415,267,8771,2982,6581,22,124900,207,124899,63514,207,124901,2083,1094,310,5272,267,47300,1446,3570,20459,116773,7946,34,331,2251,17,9495,331,2251,72,1492,40238,20,415,267,8771,2982,6581,22,440,1446,1252,1288,278,92189,91230,1579,39,30628,91230,8055,34,410,16,24,10463,24,20,410,16,25,10463,25,20,4222,22,1938,522,1094,310,39174,117559,22,36392,296]`.
+  - **Remaining loader integration before full end-to-end text generation:** Wire HF/MLX `OllamaManifest` -> `Engine` (`lfm3` per-head `gate_proj` `[16, 2048]`, `qwen4` `hyper_connection` + `tokenizer.json` synthesis/mapping) alongside Phase 5 server bring-up.
+
+---
+
 ### Phase 5: Dual-Model Agentic Server (`qwen4-coder` + `lfm3-sidecar`) & Auto-Compaction Middleware
 **Key files to modify/add (`crates/legacy/cli/src/server/`, `crates/legacy/nagare/`, `crates/legacy/hanashi/`, `crates/legacy/shoji/`, `crates/uzu-engine/src/engine/language_model/grammar/`):**
 1. **Multi-Model Server & Effort Aliases:**

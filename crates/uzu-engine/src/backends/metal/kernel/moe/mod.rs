@@ -176,4 +176,24 @@ impl MetalMoeKernel {
             self.staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn encode_staged_for_bench(
+        &self,
+        input: &ScratchBuffer,
+        weights: MoeWeights<'_, Metal>,
+        output: &mut ScratchBuffer,
+        batch_dim: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let routing_shape @ [_, num_active_experts] = self.shape.routing_shape(batch_dim);
+        let mut expert_ids = command_buffer.allocate_scratch_for_shape(&routing_shape, DataType::U32)?;
+        let intermediates = MoeIntermediates {
+            expert_ids: &mut expert_ids,
+            expert_scores: command_buffer.allocate_scratch_for_shape(&routing_shape, DataType::F32)?,
+            hidden_output: command_buffer
+                .allocate_scratch_for_shape(&[batch_dim, num_active_experts, self.shape.hidden_dim], DataType::BF16)?,
+        };
+        self.staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
+    }
 }

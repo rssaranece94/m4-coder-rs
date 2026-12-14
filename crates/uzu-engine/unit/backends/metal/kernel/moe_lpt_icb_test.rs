@@ -200,16 +200,55 @@ fn moe_icb_4_queue_matches_cpu_fp32_and_benchmarks_staged_vs_mega() {
         codebooks: None,
     };
 
-    for (label, batch) in [("mega_b16", 16u32), ("staged_lpt_b64", 64u32)] {
+    // Warmed-up benchmark comparing MetalMoeKernel Staged-LPT vs Mega across B=1, 4, 16, 64.
+    for batch in [1u32, 4u32, 16u32, 64u32] {
         let mut out_buf = create_buffer_with_data::<Metal, u8>(&context, &vec![0u8; batch as usize * m as usize * 2]);
-        let t0 = Instant::now();
-        let mut cb = context.create_command_buffer(Some(label), None).expect("cb");
-        let mut scratch_in = cb.allocate_scratch_for_shape(&[batch, m], DataType::BF16).expect("in");
-        cb.encode_copy(in_staged.subrange(0..batch as usize * m as usize * 2), &mut scratch_in);
-        let mut scratch_out = cb.allocate_scratch_for_shape(&[batch, m], DataType::BF16).expect("out");
-        qwen4_moe.encode(&scratch_in, weights, &mut scratch_out, batch, &mut cb).expect("encode moe");
-        cb.encode_copy(&scratch_out, &mut out_buf);
-        submit_command_buffer(cb);
-        eprintln!("[moe_lpt_icb_bench] {label} elapsed={:?}", t0.elapsed());
+        // Warmup both routes.
+        for use_staged in [false, true] {
+            if use_staged == false && batch > 32 {
+                continue;
+            }
+            let mut wcb = context.create_command_buffer(Some("moe_warm"), None).expect("cb");
+            let mut scratch_in = wcb.allocate_scratch_for_shape(&[batch, m], DataType::BF16).expect("in");
+            wcb.encode_copy(in_staged.subrange(0..batch as usize * m as usize * 2), &mut scratch_in);
+            let mut scratch_out = wcb.allocate_scratch_for_shape(&[batch, m], DataType::BF16).expect("out");
+            if use_staged {
+                qwen4_moe
+                    .encode_staged_for_bench(&scratch_in, weights, &mut scratch_out, batch, &mut wcb)
+                    .expect("encode staged");
+            } else {
+                qwen4_moe.encode(&scratch_in, weights, &mut scratch_out, batch, &mut wcb).expect("encode default");
+            }
+            wcb.encode_copy(&scratch_out, &mut out_buf);
+            submit_command_buffer(wcb);
+        }
+
+        let staged_t0 = Instant::now();
+        for _ in 0..8 {
+            let mut cb = context.create_command_buffer(Some("staged_lpt"), None).expect("cb");
+            let mut scratch_in = cb.allocate_scratch_for_shape(&[batch, m], DataType::BF16).expect("in");
+            cb.encode_copy(in_staged.subrange(0..batch as usize * m as usize * 2), &mut scratch_in);
+            let mut scratch_out = cb.allocate_scratch_for_shape(&[batch, m], DataType::BF16).expect("out");
+            qwen4_moe.encode_staged_for_bench(&scratch_in, weights, &mut scratch_out, batch, &mut cb).expect("encode");
+            cb.encode_copy(&scratch_out, &mut out_buf);
+            submit_command_buffer(cb);
+        }
+        let staged_avg = staged_t0.elapsed() / 8;
+
+        let default_t0 = Instant::now();
+        for _ in 0..8 {
+            let mut cb = context.create_command_buffer(Some("default"), None).expect("cb");
+            let mut scratch_in = cb.allocate_scratch_for_shape(&[batch, m], DataType::BF16).expect("in");
+            cb.encode_copy(in_staged.subrange(0..batch as usize * m as usize * 2), &mut scratch_in);
+            let mut scratch_out = cb.allocate_scratch_for_shape(&[batch, m], DataType::BF16).expect("out");
+            qwen4_moe.encode(&scratch_in, weights, &mut scratch_out, batch, &mut cb).expect("encode");
+            cb.encode_copy(&scratch_out, &mut out_buf);
+            submit_command_buffer(cb);
+        }
+        let default_avg = default_t0.elapsed() / 8;
+        eprintln!(
+            "[moe_lpt_icb_bench] B={:2}: default(<=32 mega, >32 staged)={:?} | staged_lpt={:?}",
+            batch, default_avg, staged_avg
+        );
     }
 }

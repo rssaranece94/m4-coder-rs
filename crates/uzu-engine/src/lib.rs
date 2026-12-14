@@ -5,6 +5,7 @@ mod config;
 mod data_type;
 mod encodable_block;
 mod safetensors;
+pub mod safetensors_ollama;
 mod speculators;
 mod trie;
 mod utils;

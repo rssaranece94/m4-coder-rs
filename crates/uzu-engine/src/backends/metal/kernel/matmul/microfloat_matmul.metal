@@ -18,7 +18,8 @@ using namespace uzu::gemm;
 using namespace uzu::microfloat;
 
 #define MICROFLOAT_GEMV_SIMDGROUPS 8
-#define MICROFLOAT_GEMV_REDUCTION_LANES 8
+#define MICROFLOAT_GEMV_REDUCTION_LANES 32
+#define MICROFLOAT_GEMV_ROWS_PER_SG 4
 #define MICROFLOAT_GEMV_OUTPUT_ROWS 32
 
 #define MICROFLOAT_GEMM_BM 32
@@ -45,6 +46,16 @@ METAL_FUNC void load_a_x16_aligned(const device AT* ptr, thread float4 (&out)[4]
     out[2] = vec_ptr[2];
     out[3] = vec_ptr[3];
   }
+}
+
+METAL_FUNC void load_a_x16_half(const device bfloat* ptr, thread half4 (&out)[4]) {
+  const device uint4* vec_ptr = reinterpret_cast<const device uint4*>(ptr);
+  const uint4 r0 = vec_ptr[0];
+  const uint4 r1 = vec_ptr[1];
+  out[0] = half4(float4(as_type<bfloat4>(r0.xy)));
+  out[1] = half4(float4(as_type<bfloat4>(r0.zw)));
+  out[2] = half4(float4(as_type<bfloat4>(r1.xy)));
+  out[3] = half4(float4(as_type<bfloat4>(r1.zw)));
 }
 
 template <typename AT>
@@ -170,6 +181,160 @@ METAL_FUNC float decode_microfloat_scalar(
   }
 }
 
+template <MicrofloatFormat FORMAT, typename AT, typename DT>
+METAL_FUNC void accumulate_microfloat_rows_tile1(
+    uint vec_idx,
+    const device uint8_t* codes,
+    const device uint8_t* scales,
+    const thread uint (&weight_rows)[MICROFLOAT_GEMV_ROWS_PER_SG],
+    uint row_bytes,
+    uint scale_stride,
+    const device AT* a_base,
+    bool bypass_l1_l2,
+    thread float (&acc)[MICROFLOAT_GEMV_ROWS_PER_SG]
+) {
+  constexpr bool USE_HALF_DOT = is_same_v<AT, bfloat> && is_same_v<DT, bfloat>;
+  (void)bypass_l1_l2;
+  if constexpr (FORMAT == MicrofloatFormat::Nvfp4) {
+    const uint k_elem0 = vec_idx * 32u;
+    if constexpr (USE_HALF_DOT) {
+      half4 a0[4];
+      half4 a1[4];
+      load_a_x16_half(a_base + k_elem0, a0);
+      load_a_x16_half(a_base + k_elem0 + 16u, a1);
+
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+        const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+        const device ushort* scales_row =
+            reinterpret_cast<const device ushort*>(scales + size_t(weight_rows[r]) * scale_stride);
+        const uint4 w = codes_row[vec_idx];
+        const ushort s_pair = scales_row[vec_idx];
+        const half4 s_h = e4m3x4_to_half4(uint(s_pair));
+
+        half4 hw0[4];
+        unpack_fp4_x8(w.x, hw0[0], hw0[1]);
+        unpack_fp4_x8(w.y, hw0[2], hw0[3]);
+        half4 hw1[4];
+        unpack_fp4_x8(w.z, hw1[0], hw1[1]);
+        unpack_fp4_x8(w.w, hw1[2], hw1[3]);
+
+        half4 d0 = 0.0h;
+        half4 d1 = 0.0h;
+        METAL_PRAGMA_UNROLL
+        for (uint j = 0; j < 4u; ++j) {
+          d0 = fma(a0[j], hw0[j], d0);
+          d1 = fma(a1[j], hw1[j], d1);
+        }
+        acc[r] += float(s_h.x) * (float(d0.x + d0.y) + float(d0.z + d0.w))
+                + float(s_h.y) * (float(d1.x + d1.y) + float(d1.z + d1.w));
+      }
+    } else {
+      float4 a0[4];
+      float4 a1[4];
+      load_a_x16_aligned(a_base + k_elem0, a0);
+      load_a_x16_aligned(a_base + k_elem0 + 16u, a1);
+
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+        const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+        const device ushort* scales_row =
+            reinterpret_cast<const device ushort*>(scales + size_t(weight_rows[r]) * scale_stride);
+        const uint4 w = codes_row[vec_idx];
+        const ushort s_pair = scales_row[vec_idx];
+        const half4 s_h = e4m3x4_to_half4(uint(s_pair));
+        const float s0 = float(s_h.x);
+        const float s1 = float(s_h.y);
+
+        half4 hw0[4];
+        unpack_fp4_x8(w.x, hw0[0], hw0[1]);
+        unpack_fp4_x8(w.y, hw0[2], hw0[3]);
+        half4 hw1[4];
+        unpack_fp4_x8(w.z, hw1[0], hw1[1]);
+        unpack_fp4_x8(w.w, hw1[2], hw1[3]);
+
+        float d0 = 0.0f;
+        float d1 = 0.0f;
+        METAL_PRAGMA_UNROLL
+        for (uint j = 0; j < 4u; ++j) {
+          d0 += dot(a0[j], float4(hw0[j]));
+          d1 += dot(a1[j], float4(hw1[j]));
+        }
+        acc[r] += s0 * d0 + s1 * d1;
+      }
+    }
+  } else if constexpr (FORMAT == MicrofloatFormat::Mxfp4) {
+    const uint k_elem0 = vec_idx * 32u;
+    float4 a0[4];
+    float4 a1[4];
+    load_a_x16_aligned(a_base + k_elem0, a0);
+    load_a_x16_aligned(a_base + k_elem0 + 16u, a1);
+
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+      const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+      const device uint8_t* scales_row = scales + size_t(weight_rows[r]) * scale_stride;
+      const uint4 w = codes_row[vec_idx];
+      const float s = e8m0_to_float(scales_row[vec_idx]);
+
+      half4 hw0[4];
+      unpack_fp4_x8(w.x, hw0[0], hw0[1]);
+      unpack_fp4_x8(w.y, hw0[2], hw0[3]);
+      half4 hw1[4];
+      unpack_fp4_x8(w.z, hw1[0], hw1[1]);
+      unpack_fp4_x8(w.w, hw1[2], hw1[3]);
+
+      float d = 0.0f;
+      METAL_PRAGMA_UNROLL
+      for (uint j = 0; j < 4u; ++j) {
+        d += dot(a0[j], float4(hw0[j])) + dot(a1[j], float4(hw1[j]));
+      }
+      acc[r] += s * d;
+    }
+  } else {
+    const uint k_elem0 = vec_idx * 16u;
+    if constexpr (USE_HALF_DOT) {
+      half4 a0[4];
+      load_a_x16_half(a_base + k_elem0, a0);
+
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+        const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+        const device uint8_t* scales_row = scales + size_t(weight_rows[r]) * scale_stride;
+        const uint4 w = codes_row[vec_idx];
+        const float s = e8m0_to_float(scales_row[vec_idx >> 1]);
+        half4 hw[4];
+        unpack_fp8_x16(w, hw);
+        half4 dh = 0.0h;
+        METAL_PRAGMA_UNROLL
+        for (uint j = 0; j < 4u; ++j) {
+          dh = fma(a0[j], hw[j], dh);
+        }
+        acc[r] += s * (float(dh.x + dh.y) + float(dh.z + dh.w));
+      }
+    } else {
+      float4 a0[4];
+      load_a_x16_aligned(a_base + k_elem0, a0);
+
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+        const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+        const device uint8_t* scales_row = scales + size_t(weight_rows[r]) * scale_stride;
+        const uint4 w = codes_row[vec_idx];
+        const float s = e8m0_to_float(scales_row[vec_idx >> 1]);
+        half4 hw[4];
+        unpack_fp8_x16(w, hw);
+        float d = 0.0f;
+        METAL_PRAGMA_UNROLL
+        for (uint j = 0; j < 4u; ++j) {
+          d += dot(a0[j], float4(hw[j]));
+        }
+        acc[r] += s * d;
+      }
+    }
+  }
+}
+
 } // namespace
 
 template <typename AT, typename BT, typename DT, MicrofloatFormat FORMAT, uint INPUT_ROW_TILE>
@@ -204,178 +369,178 @@ KERNEL(MicrofloatGemv)(
     const uint simd_lane THREADS(32),
     const uint simd_group THREADS(MICROFLOAT_GEMV_SIMDGROUPS)
 ) {
-  const uint row_in_tg = simd_group * 4u + (simd_lane >> 3);
-  const uint k_lane = simd_lane & 7u;
-  const uint global_row = output_tile_idx * MICROFLOAT_GEMV_OUTPUT_ROWS + row_in_tg;
   const uint input_row_base = input_tile_idx * INPUT_ROW_TILE;
-  const bool row_in_range = global_row < out_vec_size;
-
-  uint weight_row = row_in_range ? global_row : 0u;
-  bool active_gather = true;
-  if (gathered) {
-    const uint safe_col = row_in_range ? global_row : (out_vec_size - 1u);
-    const uint gather_idx = gather_indices[size_t(input_row_base) * out_vec_size + safe_col];
-    const uint g_row = gather_idx - gather_first_row;
-    active_gather = g_row < gather_row_count;
-    weight_row = (row_in_range && active_gather) ? g_row : 0u;
-  }
 
   constexpr uint GROUP_SIZE = (FORMAT == MicrofloatFormat::Nvfp4) ? 16u : 32u;
   constexpr uint VEC_ELEMS = (FORMAT == MicrofloatFormat::Mxfp8) ? 16u : 32u;
   const uint row_bytes = (FORMAT == MicrofloatFormat::Mxfp8) ? in_vec_size : (in_vec_size + 1u) / 2u;
   const uint scale_stride = (in_vec_size + GROUP_SIZE - 1u) / GROUP_SIZE;
 
-  const device uint8_t* codes_row = codes + size_t(weight_row) * row_bytes;
-  const device uint8_t* scales_row = scales + size_t(weight_row) * scale_stride;
+  uint global_rows[MICROFLOAT_GEMV_ROWS_PER_SG];
+  uint weight_rows[MICROFLOAT_GEMV_ROWS_PER_SG];
+  bool row_in_range[MICROFLOAT_GEMV_ROWS_PER_SG];
+  bool active_gather[MICROFLOAT_GEMV_ROWS_PER_SG];
 
-  float acc0[INPUT_ROW_TILE] = {0.0f};
-  float acc1[INPUT_ROW_TILE] = {0.0f};
-  float acc2[INPUT_ROW_TILE] = {0.0f};
-  float acc3[INPUT_ROW_TILE] = {0.0f};
+  METAL_PRAGMA_UNROLL
+  for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+    const uint row_in_tg = simd_group * MICROFLOAT_GEMV_ROWS_PER_SG + r;
+    const uint global_row = output_tile_idx * MICROFLOAT_GEMV_OUTPUT_ROWS + row_in_tg;
+    const bool in_range = global_row < out_vec_size;
+    uint weight_row = in_range ? global_row : 0u;
+    bool gather_ok = true;
+    if (gathered) {
+      const uint safe_col = in_range ? global_row : (out_vec_size - 1u);
+      const uint gather_idx = gather_indices[size_t(input_row_base) * out_vec_size + safe_col];
+      const uint g_row = gather_idx - gather_first_row;
+      gather_ok = g_row < gather_row_count;
+      weight_row = (in_range && gather_ok) ? g_row : 0u;
+    }
+    global_rows[r] = global_row;
+    weight_rows[r] = weight_row;
+    row_in_range[r] = in_range;
+    active_gather[r] = gather_ok;
+  }
+
+  float acc[MICROFLOAT_GEMV_ROWS_PER_SG][INPUT_ROW_TILE];
+  METAL_PRAGMA_UNROLL
+  for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+    METAL_PRAGMA_UNROLL
+    for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
+      acc[r][i] = 0.0f;
+    }
+  }
 
   const bool aligned_fast = (in_vec_size % VEC_ELEMS == 0u) && ((ulong(codes) & 15ul) == 0ul) &&
                             ((ulong(a) & 15ul) == 0ul) &&
                             (FORMAT != MicrofloatFormat::Nvfp4 || ((ulong(scales) & 1ul) == 0ul));
 
   if (aligned_fast) {
-    const device uint4* codes_row_vec = reinterpret_cast<const device uint4*>(codes_row);
     const uint k_vecs = in_vec_size / VEC_ELEMS;
-    // 4-block accumulator unrolling along K (4 * 8 reduction lanes = 32 uint4 chunks per iteration).
-    constexpr uint UNROLL_STEP = 4u * MICROFLOAT_GEMV_REDUCTION_LANES;
     const bool bypass_l1_l2 = !gathered;
-    uint vec_base = 0u;
-    for (; vec_base + UNROLL_STEP <= k_vecs; vec_base += UNROLL_STEP) {
-      accumulate_microfloat_vec<FORMAT, AT, INPUT_ROW_TILE>(
-          vec_base + k_lane,
-          codes_row_vec,
-          scales_row,
-          a,
-          in_vec_size,
-          input_row_base,
-          batch_size,
-          gathered,
-          bypass_l1_l2,
-          acc0
-      );
-      accumulate_microfloat_vec<FORMAT, AT, INPUT_ROW_TILE>(
-          vec_base + 8u + k_lane,
-          codes_row_vec,
-          scales_row,
-          a,
-          in_vec_size,
-          input_row_base,
-          batch_size,
-          gathered,
-          bypass_l1_l2,
-          acc1
-      );
-      accumulate_microfloat_vec<FORMAT, AT, INPUT_ROW_TILE>(
-          vec_base + 16u + k_lane,
-          codes_row_vec,
-          scales_row,
-          a,
-          in_vec_size,
-          input_row_base,
-          batch_size,
-          gathered,
-          bypass_l1_l2,
-          acc2
-      );
-      accumulate_microfloat_vec<FORMAT, AT, INPUT_ROW_TILE>(
-          vec_base + 24u + k_lane,
-          codes_row_vec,
-          scales_row,
-          a,
-          in_vec_size,
-          input_row_base,
-          batch_size,
-          gathered,
-          bypass_l1_l2,
-          acc3
-      );
-    }
-    for (uint vec_idx = vec_base + k_lane; vec_idx < k_vecs; vec_idx += MICROFLOAT_GEMV_REDUCTION_LANES) {
-      accumulate_microfloat_vec<FORMAT, AT, INPUT_ROW_TILE>(
-          vec_idx,
-          codes_row_vec,
-          scales_row,
-          a,
-          in_vec_size,
-          input_row_base,
-          batch_size,
-          gathered,
-          bypass_l1_l2,
-          acc0
-      );
+    if constexpr (INPUT_ROW_TILE == 1u) {
+      float acc_t1[MICROFLOAT_GEMV_ROWS_PER_SG] = {0.0f};
+      const device AT* a_row0 = a + size_t(input_row_base) * in_vec_size;
+      for (uint vec_idx = simd_lane; vec_idx < k_vecs; vec_idx += MICROFLOAT_GEMV_REDUCTION_LANES) {
+        accumulate_microfloat_rows_tile1<FORMAT, AT, DT>(
+            vec_idx,
+            codes,
+            scales,
+            weight_rows,
+            row_bytes,
+            scale_stride,
+            a_row0,
+            bypass_l1_l2,
+            acc_t1
+        );
+      }
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+        acc[r][0] = acc_t1[r];
+      }
+    } else {
+      for (uint vec_idx = simd_lane; vec_idx < k_vecs; vec_idx += MICROFLOAT_GEMV_REDUCTION_LANES) {
+        METAL_PRAGMA_UNROLL
+        for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+          const device uint4* codes_row_vec =
+              reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+          const device uint8_t* scales_row = scales + size_t(weight_rows[r]) * scale_stride;
+          accumulate_microfloat_vec<FORMAT, AT, INPUT_ROW_TILE>(
+              vec_idx,
+              codes_row_vec,
+              scales_row,
+              a,
+              in_vec_size,
+              input_row_base,
+              batch_size,
+              gathered,
+              bypass_l1_l2,
+              acc[r]
+          );
+        }
+      }
     }
   } else {
-    for (uint k_idx = k_lane; k_idx < in_vec_size; k_idx += MICROFLOAT_GEMV_REDUCTION_LANES) {
-      const float w_val = decode_microfloat_scalar<FORMAT>(codes_row, scales_row, k_idx);
+    for (uint k_idx = simd_lane; k_idx < in_vec_size; k_idx += MICROFLOAT_GEMV_REDUCTION_LANES) {
       METAL_PRAGMA_UNROLL
-      for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
-        const uint input_row = input_row_base + i;
-        if (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size) {
-          acc0[i] = fma(float(a[size_t(input_row) * in_vec_size + k_idx]), w_val, acc0[i]);
+      for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+        const device uint8_t* codes_row = codes + size_t(weight_rows[r]) * row_bytes;
+        const device uint8_t* scales_row = scales + size_t(weight_rows[r]) * scale_stride;
+        const float w_val = decode_microfloat_scalar<FORMAT>(codes_row, scales_row, k_idx);
+        METAL_PRAGMA_UNROLL
+        for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
+          const uint input_row = input_row_base + i;
+          if (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size) {
+            acc[r][i] = fma(float(a[size_t(input_row) * in_vec_size + k_idx]), w_val, acc[r][i]);
+          }
         }
       }
     }
   }
 
-  float final_acc[INPUT_ROW_TILE];
+  float final_acc[MICROFLOAT_GEMV_ROWS_PER_SG][INPUT_ROW_TILE];
   const float gs = (FORMAT == MicrofloatFormat::Nvfp4) ? global_scale[0] : 1.0f;
   METAL_PRAGMA_UNROLL
-  for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
-    float sum = (acc0[i] + acc1[i]) + (acc2[i] + acc3[i]);
-    sum += simd_shuffle_xor(sum, 1);
-    sum += simd_shuffle_xor(sum, 2);
-    sum += simd_shuffle_xor(sum, 4);
-    if constexpr (FORMAT == MicrofloatFormat::Nvfp4) {
-      sum *= gs;
+  for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+    METAL_PRAGMA_UNROLL
+    for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
+      float sum = simd_sum(acc[r][i]);
+      if constexpr (FORMAT == MicrofloatFormat::Nvfp4) {
+        sum *= gs;
+      }
+      final_acc[r][i] = sum;
     }
-    final_acc[i] = sum;
   }
 
   const bool use_rht = output_transform.contains(GemmDTransform::RHT);
-  const bool active_output = row_in_range && (!gathered || active_gather);
-
   if (!use_rht) {
-    if (k_lane == 0u && active_output) {
+    if (simd_lane == 0u) {
       METAL_PRAGMA_UNROLL
-      for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
-        const uint input_row = input_row_base + i;
-        if (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size) {
-          float val = final_acc[i];
-          if (output_transform.contains(GemmDTransform::SCALE)) {
-            val *= ab_scale;
+      for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+        if (row_in_range[r] && (!gathered || active_gather[r])) {
+          const uint global_row = global_rows[r];
+          METAL_PRAGMA_UNROLL
+          for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
+            const uint input_row = input_row_base + i;
+            if (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size) {
+              float val = final_acc[r][i];
+              if (output_transform.contains(GemmDTransform::SCALE)) {
+                val *= ab_scale;
+              }
+              if (output_transform.contains(GemmDTransform::BIAS)) {
+                val += float(output_bias[global_row]);
+              }
+              if (output_transform.contains(GemmDTransform::SOFT_CAP)) {
+                val = uzu::apply_soft_cap(val, soft_cap);
+              }
+              d[size_t(input_row) * output_row_stride + global_row] = static_cast<DT>(val);
+            }
           }
-          if (output_transform.contains(GemmDTransform::BIAS)) {
-            val += float(output_bias[global_row]);
-          }
-          if (output_transform.contains(GemmDTransform::SOFT_CAP)) {
-            val = uzu::apply_soft_cap(val, soft_cap);
-          }
-          d[size_t(input_row) * output_row_stride + global_row] = static_cast<DT>(val);
         }
       }
     }
     return;
   }
 
-  if (k_lane == 0u) {
+  if (simd_lane == 0u) {
     METAL_PRAGMA_UNROLL
-    for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
-      const uint input_row = input_row_base + i;
-      float val = 0.0f;
-      if (active_output && (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size)) {
-        val = final_acc[i];
-        if (output_transform.contains(GemmDTransform::SCALE)) {
-          val *= ab_scale;
+    for (uint r = 0; r < MICROFLOAT_GEMV_ROWS_PER_SG; ++r) {
+      const uint row_in_tg = simd_group * MICROFLOAT_GEMV_ROWS_PER_SG + r;
+      const bool active_output = row_in_range[r] && (!gathered || active_gather[r]);
+      METAL_PRAGMA_UNROLL
+      for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
+        const uint input_row = input_row_base + i;
+        float val = 0.0f;
+        if (active_output && (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size)) {
+          val = final_acc[r][i];
+          if (output_transform.contains(GemmDTransform::SCALE)) {
+            val *= ab_scale;
+          }
+          if (output_transform.contains(GemmDTransform::SOFT_CAP)) {
+            val = uzu::apply_soft_cap(val, soft_cap);
+          }
         }
-        if (output_transform.contains(GemmDTransform::SOFT_CAP)) {
-          val = uzu::apply_soft_cap(val, soft_cap);
-        }
+        shared_results[i * MICROFLOAT_GEMV_OUTPUT_ROWS + row_in_tg] = val;
       }
-      shared_results[i * MICROFLOAT_GEMV_OUTPUT_ROWS + row_in_tg] = val;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
