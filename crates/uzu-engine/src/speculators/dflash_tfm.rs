@@ -181,6 +181,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let config = match serde_json::from_slice(&file::read(model_path.join("config.json")).await?)? {
             AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config,
             AnySpeculatorConfig::DFlareSpeculatorConfig(_) => todo!("DFlare speculator"),
+            AnySpeculatorConfig::MtpSpeculatorConfig(_) => todo!("Mtp speculator via DFlashTfm loader"),
         };
 
         Ok(Some(ResolvedDFlashTfmSpeculator {

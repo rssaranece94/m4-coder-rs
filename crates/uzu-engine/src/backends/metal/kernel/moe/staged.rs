@@ -13,7 +13,7 @@ use crate::{
             kernel::{
                 MoeDownMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel,
                 MoeQuantizeInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
-                MoeTrellisRotateInPlaceMetalKernel, MoeTrellisRotateMetalKernel,
+                MoeSortChunksLptMetalKernel, MoeTrellisRotateInPlaceMetalKernel, MoeTrellisRotateMetalKernel,
                 moe::{MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
@@ -94,6 +94,7 @@ pub(super) struct MoeStaged {
     select_direct: Option<MoeSelectExpertsMetalKernel>,
     select_grouped: MoeSelectExpertsMetalKernel,
     group: MoeGroupExpertsMetalKernel,
+    sort_lpt: MoeSortChunksLptMetalKernel,
     quantize_in: Option<MoeQuantizeInputMetalKernel>,
     trellis_rotate_in: Option<MoeTrellisRotateMetalKernel>,
     trellis_rotate_hidden: Option<MoeTrellisRotateInPlaceMetalKernel>,
@@ -186,6 +187,7 @@ impl MoeStaged {
             select_direct: needs_direct.then(|| select(false)).transpose()?,
             select_grouped: select(true)?,
             group: MoeGroupExpertsMetalKernel::new(context, shared, routed, chunk_size)?,
+            sort_lpt: MoeSortChunksLptMetalKernel::new(context, chunk_size)?,
             quantize_in,
             trellis_rotate_in,
             trellis_rotate_hidden,
@@ -299,8 +301,11 @@ impl MoeStaged {
             let pairs = batch as usize * shape.num_routed_active_experts as usize;
             let nonempty = (routed as usize).min(pairs);
             let max_chunks = nonempty + (pairs - nonempty) / self.chunk_size as usize;
-            let mut chunks = cb.allocate_scratch(max_chunks.max(1) * 3 * size_of::<u32>())?;
-            self.group.encode(&mut chunks, &mut sync, batch, cb);
+            let chunk_buf_bytes = max_chunks.max(1) * 3 * size_of::<u32>();
+            let mut raw_chunks = cb.allocate_scratch(chunk_buf_bytes)?;
+            let mut sorted_chunks = cb.allocate_scratch(chunk_buf_bytes)?;
+            self.group.encode(&mut raw_chunks, &mut sync, batch, cb);
+            self.sort_lpt.encode(&raw_chunks, &mut sorted_chunks, &mut sync, cb);
             if self.quantize_in.is_none() {
                 cb.encode_fill(&mut accum, 0);
             }
@@ -310,7 +315,7 @@ impl MoeStaged {
                 input_sums,
                 weights,
                 routes.as_ref().unwrap(),
-                Some(&chunks),
+                Some(&sorted_chunks),
                 &mut sync,
                 &mut intermediates.hidden_output,
                 hidden_scales.as_mut(),

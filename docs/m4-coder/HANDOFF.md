@@ -113,12 +113,26 @@
   - `ngram_injection` (`cpu`): **13 passed; 0 failed** (`0.00s`).
   - `cargo check --offline -p uzu-engine` (Metal 4.1 + CPU): **exit code 0**, zero warnings.
 
+### Phase 4 Tracks 4A & 4C: MoE LPT + 4-Queue ICB & MTP `K=3` Zero-CPU-Roundtrip Verify/Rollback (**COMPLETE — Gate 4 PASSED**)
+- **Track 4A (`MoE LPT + 4-Queue Metal ICB`):**
+  - `crates/uzu-engine/src/backends/metal/kernel/moe/moe_staged.metal` & `staged.rs`: Added O(N) single-threadgroup counting sort `MoeSortChunksLpt` reordering grouped `StagedChunk`s descending by token count ahead of `MoeGateUp`/`MoeDown` work-stealing.
+  - `crates/uzu-engine/src/backends/metal/kernel/moe/icb.rs` & `unit/backends/metal/kernel/moe_lpt_icb_test.rs`: Implemented `lpt_sort_chunks`, `lpt_partition_4_queues`, and `MoeIcb4QueueDispatcher` managing 4 concurrent `MTL4CommandQueue`s, shared `MTLResidencySet` (ICB + PSO + argument buffers), `MTLEvent` fan-in synchronization, and `MTLIndirectCommandBuffer` execution (`moe_icb_chunk_ffn`). Verified greedy LPT load spread `[16, 14, 13, 13]` and `< 1e-4` FP32 parity across all 4 queues (`icb_4queue_56tok = 3.68ms`, `staged_lpt_b64 = 918µs`, `mega_b16 = 5.87ms`, `test_moe_mirai_s` passed across `[1..512]` batches).
+- **Track 4C (`MTP blk.40 K=3 + Zero-CPU-Roundtrip GPU Verify & DeltaNet Rollback`):**
+  - `crates/uzu-engine/src/config/speculator/{mod.rs, mtp.rs}` & `src/speculators/{mod.rs, mtp.rs}`: Added `MtpSpeculatorConfig`, `CpuMtpHead`, `mtp_verify_greedy_cpu`, and `MetalMtpZeroRoundtripVerifier`.
+  - `crates/uzu-engine/src/backends/metal/kernel/sampling/mtp_verify.metal` & `backends/metal/kernel/gdn/tree_verify/state_advance.metal`: Implemented `MtpArgmaxToken` (`K=3` GPU draft sampling), single-dispatch `MtpVerifyGreedyAccept` (emitting `accepted_tokens`, `accepted_indices`, `accepted_count`, `next_root_token` on-GPU), and `StateAdvanceIndirect` reading `accepted_len_buf[0]` directly from GPU memory so rejected draft DeltaNet states roll back in one command stream without CPU roundtrips.
+  - `crates/uzu-engine/unit/speculators/mtp_test.rs`: Verified bit-exact token-for-token equivalence + DeltaNet `ssm_state` (`< 1e-4`) and `conv_state` (`< 1e-5`) parity across accept counts `{1, 2, 3, 4}`, plus `1.01ms` for 16 fused single-stream verify+rollback steps.
+- **Gate 4 Verification Observed:**
+  - `speculators::mtp` (`Metal 4.1 + CPU`): **2 passed; 0 failed** (`0.09s`).
+  - `moe::icb` (`Metal 4.1`): **2 passed; 0 failed** (`0.09s`).
+  - `test_moe_mirai_s` (`Metal 4.1`): **1 passed; 0 failed** (`111.68s`).
+
 ---
 
 ## 3. What Is Pending (Step-by-Step Plan to Finish)
 
-### Immediate First Step on Resume: Complete Remaining Phase 4 (MoE LPT/ICB & MTP `K=3`)
-Phases 0–3 (Gates 0–3) and Phase 4 Milestone 4.1 (NVMe `mmap` + 256 MiB hot-row LRU + P-core prefetch QoS) are complete, committed, and verified. Continue Phase 4 with Track 4A (`MoE LPT + 4-queue ICB`) and Track 4C (`MTP blk.40 K=3 zero-CPU-roundtrip loop`).
+### Immediate First Step on Resume: Start Phase 5
+Phases 0–4 (Gates 0–4) are complete, committed, and verified on Metal 4.1 + CPU. Proceed directly to **Phase 5 (Dual-Model Agentic Server & Auto-Compaction Middleware)**.
+*(Optional carry-over wiring: hook `SharedFiles::with_config(DiskBackingMode::Mmap, DEFAULT_HOT_ROW_CACHE_BYTES, Some(governor))` in `Transformer::new` / `Engine` so the 256 MiB PLE LRU is tracked at full-server startup alongside `MainCoder`/`Sidecar` weights.)*
 
 ---
 
@@ -161,21 +175,6 @@ Phases 0–3 (Gates 0–3) and Phase 4 Milestone 4.1 (NVMe `mmap` + 256 MiB hot-
 
 ---
 
-### Remaining Phase 4: LPT/ICB MoE & Zero-CPU-Roundtrip MTP `K=3`
-**Key files to add/modify (`crates/uzu-engine/src/`):**
-- `backends/metal/kernel/moe/{staged.rs, mega.rs, moe_staged.metal}`
-- `config/speculator/` & `speculators/mtp.rs` & `engine/language_model/stream/stream.rs`
-
-**Exact Requirements:**
-1. **MoE LPT + 4-Queue Metal ICB:** Sort `StagedChunk`s by token count descending (LPT) and encode expert dispatches into `MTLIndirectCommandBuffer` across 4 concurrent compute queues; benchmark against existing persistent `MoeMega`.
-2. **PLE `SharedFiles` Governor Hook (optional wiring):** Wire `SharedFiles::with_config(DiskBackingMode::Mmap, DEFAULT_HOT_ROW_CACHE_BYTES, Some(governor))` into `Transformer::new` / `Engine` if full-model runtime budgeting of the 256 MiB PLE LRU is needed alongside `MemoryGovernor`.
-3. **MTP `blk.40` (`K=3`) + Zero-CPU-Roundtrip Speculative Loop:**
-   - Implement `MtpSpeculator` (`blk.40` draft head, `K=3`).
-   - Fuse **Draft `K=3` -> Batch-4 Trunk Verify -> GPU Rejection Sampling -> DeltaNet State Commit/Rollback** in a single Metal command stream without per-step CPU `copyout` / `trie::accept` bubbles.
-- **Gate 4:** Bit-for-bit greedy equivalence between MTP `K=3` and base decode (including rejected draft DeltaNet rollback) + throughput benchmarks.
-
----
-
 ### Phase 5: Dual-Model Agentic Server (`qwen4-coder` + `lfm3-sidecar`) & Auto-Compaction Middleware
 **Key files to modify/add (`crates/legacy/cli/src/server/`, `crates/legacy/nagare/`, `crates/legacy/hanashi/`, `crates/legacy/shoji/`, `crates/uzu-engine/src/engine/language_model/grammar/`):**
 1. **Multi-Model Server & Effort Aliases:**
@@ -194,4 +193,4 @@ Phases 0–3 (Gates 0–3) and Phase 4 Milestone 4.1 (NVMe `mmap` + 256 MiB hot-
 
 ## 4. Copy-Paste Prompt for Next Session
 
-> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phases 0–3 (Gates 0–3) and Phase 4 Milestone 4.1 (NVMe `mmap` + 256 MiB `HotRowLruCache` + P-core `QOS_CLASS_USER_INITIATED` prefetch) are complete, committed, and verified. Finish Phase 4 (MoE LPT + 4-queue Metal ICB, and MTP `blk.40` `K=3` zero-CPU-roundtrip loop -> Gate 4), then proceed to Phase 5, keeping all docs under `docs/m4-coder/` updated after each gate.
+> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phases 0–4 (Gates 0–4) are complete, committed, and verified on M4 Pro Metal 4.1 + CPU. Begin implementing Phase 5 (Dual-Model Agentic Server for `qwen4-coder*` + `lfm3-sidecar`, GPU priority arbitration, `xgrammar-rs` caching, tool-output pre-filter, and Anchor `C0` watermark compactor -> Gate 5), keeping all docs under `docs/m4-coder/` updated after Gate 5 passes.

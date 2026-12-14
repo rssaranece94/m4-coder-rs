@@ -43,34 +43,24 @@ METAL_FUNC void advance_conv_state(
 }
 
 template <typename T, uint HEAD_K_DIM>
-VARIANTS(T, float, bfloat)
-VARIANTS(HEAD_K_DIM, 128)
-PUBLIC KERNEL(StateAdvance)(
-    // [tree_size, num_k_heads, HEAD_K_DIM]
+METAL_FUNC void state_advance_impl(
     device const T* k_norm,
-    // [tree_size, num_v_heads, HEAD_K_DIM]
     device const T* v,
-    // [tree_size, num_v_heads]
     device const float* log_decay_buf,
-    // [tree_size, num_v_heads]
     device const float* beta_buf,
-    // [accepted_len]
     device const uint* accepted_indices,
-    // [num_v_heads, HEAD_K_DIM, HEAD_K_DIM], input/output
     device float* state,
-    // [tree_size, total_proj_dim]
     device const T* in_proj,
-    // [conv_dim, CONV_STATE_TAPS], input/output
     device float* conv_state,
-    constant const uint& accepted_len,
-    constant const uint& total_proj_dim,
-    constant const uint& conv_dim,
-    const uint num_v_heads SPECIALIZE,
-    const uint num_k_heads SPECIALIZE,
+    const uint accepted_len,
+    const uint total_proj_dim,
+    const uint conv_dim,
+    const uint num_v_heads,
+    const uint num_k_heads,
     const ThreadContext thread_context,
-    const uint hv_idx GROUPS(num_v_heads),
-    const uint dv_group_idx GROUPS(STATE_ADVANCE_DV_GROUPS),
-    const uint thread_idx THREADS(STATE_ADVANCE_THREADS)
+    const uint hv_idx,
+    const uint dv_group_idx,
+    const uint thread_idx
 ) {
   constexpr uint ELEMS = HEAD_K_DIM / METAL_SIMD_SIZE;
   constexpr uint NUM_SG = STATE_ADVANCE_THREADS / METAL_SIMD_SIZE;
@@ -130,5 +120,100 @@ PUBLIC KERNEL(StateAdvance)(
       conv_dim,
       (hv_idx * STATE_ADVANCE_DV_GROUPS + dv_group_idx) * STATE_ADVANCE_THREADS + thread_idx,
       num_v_heads * STATE_ADVANCE_DV_GROUPS * STATE_ADVANCE_THREADS
+  );
+}
+
+template <typename T, uint HEAD_K_DIM>
+VARIANTS(T, float, bfloat)
+VARIANTS(HEAD_K_DIM, 128)
+PUBLIC KERNEL(StateAdvance)(
+    // [tree_size, num_k_heads, HEAD_K_DIM]
+    device const T* k_norm,
+    // [tree_size, num_v_heads, HEAD_K_DIM]
+    device const T* v,
+    // [tree_size, num_v_heads]
+    device const float* log_decay_buf,
+    // [tree_size, num_v_heads]
+    device const float* beta_buf,
+    // [accepted_len]
+    device const uint* accepted_indices,
+    // [num_v_heads, HEAD_K_DIM, HEAD_K_DIM], input/output
+    device float* state,
+    // [tree_size, total_proj_dim]
+    device const T* in_proj,
+    // [conv_dim, CONV_STATE_TAPS], input/output
+    device float* conv_state,
+    constant const uint& accepted_len,
+    constant const uint& total_proj_dim,
+    constant const uint& conv_dim,
+    const uint num_v_heads SPECIALIZE,
+    const uint num_k_heads SPECIALIZE,
+    const ThreadContext thread_context,
+    const uint hv_idx GROUPS(num_v_heads),
+    const uint dv_group_idx GROUPS(STATE_ADVANCE_DV_GROUPS),
+    const uint thread_idx THREADS(STATE_ADVANCE_THREADS)
+) {
+  state_advance_impl<T, HEAD_K_DIM>(
+      k_norm,
+      v,
+      log_decay_buf,
+      beta_buf,
+      accepted_indices,
+      state,
+      in_proj,
+      conv_state,
+      accepted_len,
+      total_proj_dim,
+      conv_dim,
+      num_v_heads,
+      num_k_heads,
+      thread_context,
+      hv_idx,
+      dv_group_idx,
+      thread_idx
+  );
+}
+
+// Zero-CPU-roundtrip variant reading `accepted_len_buf[0]` directly from GPU memory written by `MtpVerifyGreedyAccept`.
+template <typename T, uint HEAD_K_DIM>
+VARIANTS(T, float, bfloat)
+VARIANTS(HEAD_K_DIM, 128)
+KERNEL(StateAdvanceIndirect)(
+    device const T* k_norm,
+    device const T* v,
+    device const float* log_decay_buf,
+    device const float* beta_buf,
+    device const uint* accepted_indices,
+    device const uint* accepted_len_buf,
+    device float* state,
+    device const T* in_proj,
+    device float* conv_state,
+    constant const uint& total_proj_dim,
+    constant const uint& conv_dim,
+    const uint num_v_heads SPECIALIZE,
+    const uint num_k_heads SPECIALIZE,
+    const ThreadContext thread_context,
+    const uint hv_idx GROUPS(num_v_heads),
+    const uint dv_group_idx GROUPS(STATE_ADVANCE_DV_GROUPS),
+    const uint thread_idx THREADS(STATE_ADVANCE_THREADS)
+) {
+  state_advance_impl<T, HEAD_K_DIM>(
+      k_norm,
+      v,
+      log_decay_buf,
+      beta_buf,
+      accepted_indices,
+      state,
+      in_proj,
+      conv_state,
+      accepted_len_buf[0],
+      total_proj_dim,
+      conv_dim,
+      num_v_heads,
+      num_k_heads,
+      thread_context,
+      hv_idx,
+      dv_group_idx,
+      thread_idx
   );
 }

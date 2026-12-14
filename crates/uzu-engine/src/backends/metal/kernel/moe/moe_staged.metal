@@ -254,6 +254,58 @@ KERNEL(MoeGroupExperts)(
   }
 }
 
+// Reorders grouped `StagedChunk`s in descending token-count order (Longest Processing Time first)
+// using an O(N) counting sort over `[1..=min(chunk_size, 32)]` so heavy expert chunks execute before tails.
+KERNEL(MoeSortChunksLpt)(
+    const device uint* chunks_in_raw,
+    device uint* chunks_out_raw,
+    device atomic_uint* sync_raw,
+    const uint chunk_size SPECIALIZE,
+    threadgroup uint* bucket_raw THREADGROUP(33),
+    uint lane THREADS(METAL_SIMD_SIZE),
+    uint sg THREADS(8),
+    uint tg GROUPS(1)
+) {
+  const uint tid = sg * 32u + lane;
+  auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
+  const uint n = atomic_load_explicit(&sync.chunk_count, memory_order_relaxed);
+  if (n == 0u)
+    return;
+
+  const device StagedChunk* src = reinterpret_cast<const device StagedChunk*>(chunks_in_raw);
+  device StagedChunk* dst = reinterpret_cast<device StagedChunk*>(chunks_out_raw);
+  threadgroup atomic_uint* bucket_counts = reinterpret_cast<threadgroup atomic_uint*>(bucket_raw);
+  const uint max_c = min(chunk_size, 32u);
+
+  if (tid <= max_c) {
+    atomic_store_explicit(&bucket_counts[tid], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint i = tid; i < n; i += 256u) {
+    uint c = min(src[i].count, max_c);
+    atomic_fetch_add_explicit(&bucket_counts[c], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint running = 0u;
+    for (int c = int(max_c); c >= 0; --c) {
+      uint cnt = atomic_load_explicit(&bucket_counts[uint(c)], memory_order_relaxed);
+      atomic_store_explicit(&bucket_counts[uint(c)], running, memory_order_relaxed);
+      running += cnt;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint i = tid; i < n; i += 256u) {
+    StagedChunk chunk = src[i];
+    uint c = min(chunk.count, max_c);
+    uint pos = atomic_fetch_add_explicit(&bucket_counts[c], 1u, memory_order_relaxed);
+    dst[pos] = chunk;
+  }
+}
+
 METAL_FUNC WorkChunk decode_staged_chunk(
     uint b,
     uint blocks,

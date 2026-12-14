@@ -1,3 +1,4 @@
+pub mod icb;
 mod mega;
 mod staged;
 
