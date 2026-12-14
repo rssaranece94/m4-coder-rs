@@ -118,3 +118,37 @@ fn short_file_fails_and_pool_keeps_working() {
 
     std::fs::remove_file(path).expect("remove file");
 }
+
+#[cfg(unix)]
+#[uzu_test]
+fn mmap_random_access_unaligned_and_pcore_qos() {
+    use super::{MmapRegion, ReadTarget, promote_current_thread_to_p_core_qos, start_read_targets_at};
+
+    promote_current_thread_to_p_core_qos();
+
+    const LEN: usize = 32 * 1024 + 137;
+    let path = write_file("mmap-random-access", 9, LEN);
+    let f = File::open(&path).expect("open");
+    // Deliberately choose a non-page-aligned offset (5003).
+    let offset = 5003u64;
+    let map_len = 8197usize;
+    let region = Arc::new(MmapRegion::map_random_access(&f, offset, map_len).expect("mmap"));
+    std::fs::remove_file(&path).expect("unlink while mmap active");
+
+    let reads = vec![
+        (ReadTarget::Mmap(region.clone()), 0, vec![0u8; 64]),
+        (ReadTarget::Mmap(region.clone()), 4093, vec![0u8; 257]),
+    ];
+    let bufs = start_read_targets_at(reads).wait().expect("mmap target read");
+    assert_eq!(
+        bufs[0],
+        (offset as usize..offset as usize + 64).map(|i| byte(9, i)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        bufs[1],
+        (offset as usize + 4093..offset as usize + 4093 + 257).map(|i| byte(9, i)).collect::<Vec<_>>()
+    );
+
+    let oob = MmapRegion::map_random_access(&f, LEN as u64 - 10, 20);
+    assert!(matches!(oob, Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof));
+}

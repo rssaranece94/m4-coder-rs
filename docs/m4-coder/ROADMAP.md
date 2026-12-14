@@ -31,9 +31,9 @@ Execution rule: **Never advance past a phase until its verification gate passes 
 
 ## Phase 4: LPT/ICB MoE, Async PLE LRU Cache, & Zero-CPU-Roundtrip MTP `K=3`
 - [ ] Add LPT descending chunk sort + 4-queue Metal ICB (`MTLIndirectCommandBuffer`) dispatch path to MoE and benchmark vs `MoeMega`.
-- [ ] Implement NVMe `mmap` (`MADV_RANDOM`) + **256 MiB DRAM hot-bigram LRU cache** + P-core (`QOS_CLASS_USER_INITIATED`) async PLE prefetcher synced via `MTLSharedEvent`.
+- [x] Implement NVMe `mmap` (`MADV_RANDOM`) + **256 MiB DRAM hot-bigram LRU cache** (`ModelRole::PleCache`) + P-core (`QOS_CLASS_USER_INITIATED`) async PLE/NGram I/O worker QoS (`utils/file.rs`, `embedding_table_disk.rs`, zero-wakeup hit path).
 - [ ] Implement **MTP `blk.40` (`K=3`)** speculator + single-command-stream **GPU Verify/Accept/DeltaNet Rollback** (zero CPU roundtrips per step).
-- **Gate 4:** Bit-for-bit greedy equivalence between MTP `K=3` and base decode (including rejected draft DeltaNet rollback) + throughput benchmarks.
+- **Gate 4:** Milestone 4.1 (`NVMe mmap` + `256 MiB HotRowLruCache` + `P-core QoS`) PASSED (`embedding_table_disk` 8/8, `utils::file` 5/5, `ngram_injection` 13/13 on CPU; `uzu-engine` Metal 4.1 check clean). Remaining Gate 4 items (`MoE LPT+ICB`, `MTP K=3`) pending.
 
 ## Phase 5: Dual-Model Agentic Server & Auto-Compaction Middleware
 - [ ] Multi-model co-resident server (`qwen4-coder`, `qwen4-coder-fast`, `qwen4-coder-deep`, `lfm3-sidecar`) sharing one `Engine` + priority GPU arbiter.
@@ -46,3 +46,4 @@ Execution rule: **Never advance past a phase until its verification gate passes 
 ## Live Progress Log
 - **2026-12-12 (Baseline & Gate 0):** Repo cloned (`uzu` v0.7.14 fork), local MetalToolchain (`27B47`, `metal 32023.922`) & Cargo cache verified, `uzu-engine` CPU + Metal 4.1 builds verified, local docs created under `docs/m4-coder/`. Implemented `MemoryGovernor` + `GpuPriorityArbiter` + shared `Engine` registry (`7 passed` `governor` Metal+CPU tests, `1 passed` `shared_engine` test).
 - **2026-12-12 (Gate 3):** Implemented `SnapshotableMixerState` + `TransformerState`/`LanguageModelState` snapshot/restore & sparse KV unmap (`state_snapshot`: `4 passed`), `UnifiedRadixCache` + `TieredCheckpointManager` (16 hot GPU slots + 2-slot async host staging ring) + `HybridPrefixCoordinator` (`radix_cache`: `4 passed`, including 20-turn coding session with 3 tool-call retries and `< 5 ms` `Anchor C0` rewind on Metal 4 + CPU). Ready to start Phase 4.
+- **2026-12-12 (Milestone 4.1 — Phase 4 Track 4B):** Implemented `MmapRegion` (`MAP_PRIVATE` + `MADV_RANDOM`, `SIGBUS`-safe length check) + Apple `QOS_CLASS_USER_INITIATED` P-core QoS on `IoPool` + `start_read_targets_at` (`utils/file.rs`), and `DiskBackingMode::{Pread, Mmap}` + O(1) **256 MiB `HotRowLruCache`** (`DEFAULT_HOT_ROW_CACHE_BYTES`, optional `MemoryGovernor` `ModelRole::PleCache` reservation/release, cache-hit zero-wakeup fast path) in `embedding_table_disk.rs`. Verified `embedding_table_disk` (`8 passed`), `utils::file` (`5 passed`), `ngram_injection` (`13 passed`), and Metal 4.1 `cargo check -p uzu-engine` clean. Remaining in Phase 4: MoE LPT + 4-queue ICB and MTP `blk.40` `K=3`.

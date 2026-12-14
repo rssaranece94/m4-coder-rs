@@ -1,11 +1,16 @@
-use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+use std::io;
 
+#[cfg(not(target_arch = "wasm32"))]
+use parking_lot::Mutex;
 use thiserror::Error;
 
 use crate::{
@@ -15,13 +20,331 @@ use crate::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
     data_type::DataType,
-    utils::file::{self, open_random_access},
+    engine::governor::{MemoryGovernor, ModelRole},
+    utils::file::{self, ReadTarget, open_random_access},
 };
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+use crate::utils::file::MmapRegion;
+
+/// Default DRAM capacity for the PLE / N-gram hot-row LRU cache (256 MiB).
+pub const DEFAULT_HOT_ROW_CACHE_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const PLE_CACHE_MODEL_ID: &str = "ple-hot-row-lru";
+
+/// Backing I/O strategy for [`EmbeddingTableDisk`] lookups.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskBackingMode {
+    /// Random-access `pread` (`F_NOCACHE`, `F_RDAHEAD=0` on Apple Silicon) via the P-core I/O pool.
+    Pread,
+    /// `mmap(..., PROT_READ | MAP_PRIVATE)` + `madvise(MADV_RANDOM)` (falls back to `Pread` on non-Unix).
+    Mmap,
+}
+
+impl Default for DiskBackingMode {
+    fn default() -> Self {
+        #[cfg(unix)]
+        {
+            Self::Mmap
+        }
+        #[cfg(not(unix))]
+        {
+            Self::Pread
+        }
+    }
+}
+
+/// Telemetry snapshot for [`HotRowLruCache`].
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PleCacheStats {
+    pub resident_bytes: usize,
+    pub max_bytes: usize,
+    pub entries: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LruSlot {
+    key: (u64, u64),
+    value: Arc<[u8]>,
+    prev: Option<usize>,
+    next: Option<usize>,
+    occupied: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LruInner {
+    map: HashMap<(u64, u64), usize>,
+    slots: Vec<LruSlot>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    resident_bytes: usize,
+    max_bytes: usize,
+    governor_reserved_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LruInner {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            resident_bytes: 0,
+            max_bytes,
+            governor_reserved_bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn detach(
+        &mut self,
+        idx: usize,
+    ) {
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        match prev {
+            Some(p) => self.slots[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.slots[n].prev = prev,
+            None => self.tail = prev,
+        }
+        self.slots[idx].prev = None;
+        self.slots[idx].next = None;
+    }
+
+    fn push_front(
+        &mut self,
+        idx: usize,
+    ) {
+        self.slots[idx].prev = None;
+        self.slots[idx].next = self.head;
+        match self.head {
+            Some(old_head) => self.slots[old_head].prev = Some(idx),
+            None => self.tail = Some(idx),
+        }
+        self.head = Some(idx);
+    }
+
+    fn evict_tail(&mut self) -> Option<usize> {
+        let tail_idx = self.tail?;
+        self.detach(tail_idx);
+        let slot = &mut self.slots[tail_idx];
+        slot.occupied = false;
+        let freed = slot.value.len();
+        slot.value = Arc::from([]);
+        let key = slot.key;
+        self.map.remove(&key);
+        self.resident_bytes = self.resident_bytes.saturating_sub(freed);
+        self.evictions += 1;
+        self.free.push(tail_idx);
+        Some(freed)
+    }
+
+    fn get(
+        &mut self,
+        key: (u64, u64),
+    ) -> Option<Arc<[u8]>> {
+        if self.max_bytes == 0 {
+            self.misses += 1;
+            return None;
+        }
+        let Some(&idx) = self.map.get(&key) else {
+            self.misses += 1;
+            return None;
+        };
+        self.detach(idx);
+        self.push_front(idx);
+        self.hits += 1;
+        Some(self.slots[idx].value.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: (u64, u64),
+        bytes: &[u8],
+    ) {
+        let row_len = bytes.len();
+        if self.max_bytes == 0 || row_len == 0 || row_len > self.max_bytes {
+            return;
+        }
+        if let Some(&existing_idx) = self.map.get(&key) {
+            let old_len = self.slots[existing_idx].value.len();
+            self.slots[existing_idx].value = Arc::from(bytes);
+            self.resident_bytes = self.resident_bytes.saturating_sub(old_len).saturating_add(row_len);
+            self.detach(existing_idx);
+            self.push_front(existing_idx);
+            while self.resident_bytes > self.max_bytes {
+                if self.evict_tail().is_none() {
+                    break;
+                }
+            }
+            return;
+        }
+
+        while self.resident_bytes.saturating_add(row_len) > self.max_bytes {
+            if self.evict_tail().is_none() {
+                break;
+            }
+        }
+
+        let value: Arc<[u8]> = Arc::from(bytes);
+        let idx = if let Some(reused) = self.free.pop() {
+            self.slots[reused] = LruSlot {
+                key,
+                value,
+                prev: None,
+                next: None,
+                occupied: true,
+            };
+            reused
+        } else {
+            let next_idx = self.slots.len();
+            self.slots.push(LruSlot {
+                key,
+                value,
+                prev: None,
+                next: None,
+                occupied: true,
+            });
+            next_idx
+        };
+        self.map.insert(key, idx);
+        self.resident_bytes = self.resident_bytes.saturating_add(row_len);
+        self.push_front(idx);
+    }
+}
+
+/// Bounded O(1) DRAM LRU cache for hot PLE / N-gram rows (default 256 MiB).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct HotRowLruCache {
+    inner: Mutex<LruInner>,
+    governor: Option<Arc<MemoryGovernor>>,
+    // Cached hit/miss atomics mirror `inner` for lock-free inspection if desired.
+    hit_counter: AtomicU64,
+    miss_counter: AtomicU64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HotRowLruCache {
+    /// Creates an LRU row cache capped at `max_bytes` with optional [`MemoryGovernor`] tracking.
+    pub fn new(
+        max_bytes: usize,
+        governor: Option<Arc<MemoryGovernor>>,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(LruInner::new(max_bytes)),
+            governor,
+            hit_counter: AtomicU64::new(0),
+            miss_counter: AtomicU64::new(0),
+        }
+    }
+
+    pub fn get(
+        &self,
+        key: (u64, u64),
+    ) -> Option<Arc<[u8]>> {
+        let res = self.inner.lock().get(key);
+        if res.is_some() {
+            self.hit_counter.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.miss_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    pub fn insert(
+        &self,
+        key: (u64, u64),
+        bytes: &[u8],
+    ) {
+        let mut inner = self.inner.lock();
+        if let Some(governor) = &self.governor {
+            let projected_resident = inner.resident_bytes.saturating_add(bytes.len()).min(inner.max_bytes);
+            if projected_resident > inner.governor_reserved_bytes {
+                let delta = projected_resident - inner.governor_reserved_bytes;
+                if governor.try_reserve(PLE_CACHE_MODEL_ID, ModelRole::PleCache, delta).is_err() {
+                    // Pressure above wired cap: skip growing DRAM cache rather than risking swap.
+                    return;
+                }
+                inner.governor_reserved_bytes = projected_resident;
+            }
+        }
+        inner.insert(key, bytes);
+        if let Some(governor) = &self.governor
+            && inner.governor_reserved_bytes > inner.resident_bytes
+        {
+            let excess = inner.governor_reserved_bytes - inner.resident_bytes;
+            governor.release(PLE_CACHE_MODEL_ID, ModelRole::PleCache, excess);
+            inner.governor_reserved_bytes = inner.resident_bytes;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn stats(&self) -> PleCacheStats {
+        let inner = self.inner.lock();
+        PleCacheStats {
+            resident_bytes: inner.resident_bytes,
+            max_bytes: inner.max_bytes,
+            entries: inner.map.len(),
+            hits: inner.hits,
+            misses: inner.misses,
+            evictions: inner.evictions,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock();
+        inner.map.clear();
+        inner.slots.clear();
+        inner.free.clear();
+        inner.head = None;
+        inner.tail = None;
+        inner.resident_bytes = 0;
+        if let Some(governor) = &self.governor
+            && inner.governor_reserved_bytes > 0
+        {
+            governor.release(PLE_CACHE_MODEL_ID, ModelRole::PleCache, inner.governor_reserved_bytes);
+            inner.governor_reserved_bytes = 0;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for HotRowLruCache {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut();
+        if let Some(governor) = &self.governor
+            && inner.governor_reserved_bytes > 0
+        {
+            governor.release(PLE_CACHE_MODEL_ID, ModelRole::PleCache, inner.governor_reserved_bytes);
+            inner.governor_reserved_bytes = 0;
+        }
+    }
+}
 
 /// Like [`EmbeddingTable`](super::embedding_table::EmbeddingTable), but stored on disk (used for ngram embeddings).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct EmbeddingTableDisk {
     file: Arc<std::fs::File>,
+    file_id: u64,
+    #[cfg(unix)]
+    mmap: Option<Arc<MmapRegion>>,
+    hot_cache: Arc<HotRowLruCache>,
     range: std::range::Range<u64>,
     num_rows: u32,
     row_size: usize,
@@ -31,24 +354,64 @@ pub struct EmbeddingTableDisk {
 #[cfg(target_arch = "wasm32")]
 pub enum EmbeddingTableDisk {}
 
-#[derive(Default)]
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct SharedFiles {
     #[cfg(not(target_arch = "wasm32"))]
-    files: HashMap<PathBuf, Arc<std::fs::File>>,
+    files: HashMap<PathBuf, (u64, Arc<std::fs::File>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    backing_mode: DiskBackingMode,
+    #[cfg(not(target_arch = "wasm32"))]
+    hot_cache: Arc<HotRowLruCache>,
+}
+
+impl Default for SharedFiles {
+    fn default() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::with_config(DiskBackingMode::default(), DEFAULT_HOT_ROW_CACHE_BYTES, None)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {}
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SharedFiles {
+    /// Creates a [`SharedFiles`] handle registry with explicit backing I/O mode,
+    /// DRAM hot-row cache budget, and optional [`MemoryGovernor`] tracking.
+    pub fn with_config(
+        backing_mode: DiskBackingMode,
+        hot_cache_bytes: usize,
+        governor: Option<Arc<MemoryGovernor>>,
+    ) -> Self {
+        Self {
+            files: HashMap::new(),
+            backing_mode,
+            hot_cache: Arc::new(HotRowLruCache::new(hot_cache_bytes, governor)),
+        }
+    }
+
+    /// Returns the shared hot-row LRU cache used by tables loaded via this registry.
+    #[allow(dead_code)]
+    pub fn hot_cache(&self) -> &Arc<HotRowLruCache> {
+        &self.hot_cache
+    }
+
     fn open(
         &mut self,
         path: &Path,
-    ) -> io::Result<Arc<std::fs::File>> {
-        if let Some(file) = self.files.get(path) {
-            return Ok(file.clone());
+    ) -> io::Result<(u64, Arc<std::fs::File>)> {
+        if let Some((file_id, file)) = self.files.get(path) {
+            return Ok((*file_id, file.clone()));
         }
         let file = Arc::new(open_random_access(path)?);
-        self.files.insert(path.to_path_buf(), file.clone());
-        Ok(file)
+        let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        self.files.insert(path.to_path_buf(), (file_id, file.clone()));
+        Ok((file_id, file))
     }
 }
 
@@ -104,13 +467,46 @@ impl EmbeddingTableDisk {
         files: &mut SharedFiles,
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
         let region = tree.claim("records", &[num_rows, row_size as u32], DataType::U8)?;
-        let file = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
+        let (file_id, file) = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
+        #[cfg(unix)]
+        let mmap = if files.backing_mode == DiskBackingMode::Mmap {
+            let map_len = usize::try_from(region.range.end.saturating_sub(region.range.start))
+                .ok()
+                .filter(|&len| len == num_rows as usize * row_size);
+            match map_len {
+                Some(len) => MmapRegion::map_random_access(&file, region.range.start, len).ok().map(Arc::new),
+                None => None,
+            }
+        } else {
+            None
+        };
         Ok(Self {
             file,
+            file_id,
+            #[cfg(unix)]
+            mmap,
+            hot_cache: files.hot_cache.clone(),
             range: region.range,
             num_rows,
             row_size,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn hot_cache(&self) -> &Arc<HotRowLruCache> {
+        &self.hot_cache
+    }
+
+    #[allow(dead_code)]
+    pub fn is_mmap_backed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.mmap.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     fn offset(
@@ -122,7 +518,7 @@ impl EmbeddingTableDisk {
     }
 }
 
-/// Reads only the rows `ahead` doesn't.
+/// Reads only the rows `ahead` doesn't already cover and aren't in the hot-row LRU cache.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn start_lookup<'a>(
     query: &[(&'a EmbeddingTableDisk, impl AsRef<[u32]>)],
@@ -130,6 +526,9 @@ pub fn start_lookup<'a>(
 ) -> PendingLookup<'a> {
     let PendingLookup {
         mut unique_index,
+        mut slots,
+        mut pending_count,
+        mut miss_targets,
         mut reads,
         ..
     } = ahead.unwrap_or_default();
@@ -141,12 +540,34 @@ pub fn start_lookup<'a>(
                 .as_ref()
                 .iter()
                 .map(|&id| {
-                    let next = unique_index.len();
-                    let offset = table.offset(id);
-                    *unique_index.entry((Arc::as_ptr(&table.file).addr(), offset)).or_insert_with(|| {
-                        new_reads.push((table.file.clone(), offset, vec![0u8; table.row_size]));
-                        next
-                    })
+                    let file_offset = table.offset(id);
+                    let cache_key = (table.file_id, file_offset);
+                    if let Some(&existing) = unique_index.get(&cache_key) {
+                        return existing;
+                    }
+                    let slot_idx = slots.len();
+                    unique_index.insert(cache_key, slot_idx);
+                    if let Some(cached) = table.hot_cache.get(cache_key) {
+                        slots.push(UniqueSlot::Cached(cached));
+                    } else {
+                        let miss_idx = pending_count + new_reads.len();
+                        slots.push(UniqueSlot::Pending(miss_idx));
+                        let (target, read_offset) = {
+                            #[cfg(unix)]
+                            if let Some(mmap) = &table.mmap {
+                                (ReadTarget::Mmap(mmap.clone()), id as u64 * table.row_size as u64)
+                            } else {
+                                (ReadTarget::File(table.file.clone()), file_offset)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                (ReadTarget::File(table.file.clone()), file_offset)
+                            }
+                        };
+                        new_reads.push((target, read_offset, vec![0u8; table.row_size]));
+                        miss_targets.push((table.hot_cache.clone(), cache_key));
+                    }
+                    slot_idx
                 })
                 .collect();
             TableLookup {
@@ -155,27 +576,42 @@ pub fn start_lookup<'a>(
             }
         })
         .collect();
-    reads.push(file::start_read_exact_at(new_reads));
+    if !new_reads.is_empty() {
+        pending_count += new_reads.len();
+        reads.push(file::start_read_targets_at(new_reads));
+    }
     PendingLookup {
         tables,
         unique_index,
+        slots,
+        pending_count,
+        miss_targets,
         reads,
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum UniqueSlot {
+    Cached(Arc<[u8]>),
+    Pending(usize),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct PendingLookup<'a> {
     tables: Vec<TableLookup<'a>>,
-    /// (file address, offset) to row index in `reads`.
-    unique_index: HashMap<(usize, u64), usize>,
+    /// (file_id, file_offset) -> slot index in `slots`.
+    unique_index: HashMap<(u64, u64), usize>,
+    slots: Vec<UniqueSlot>,
+    pending_count: usize,
+    miss_targets: Vec<(Arc<HotRowLruCache>, (u64, u64))>,
     reads: Vec<file::PendingRead>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 struct TableLookup<'a> {
     table: &'a EmbeddingTableDisk,
-    /// Each id's row index in `PendingLookup::reads`.
+    /// Each id's slot index in `PendingLookup::slots`.
     unique_indices: Vec<usize>,
 }
 
@@ -183,17 +619,23 @@ struct TableLookup<'a> {
 impl PendingLookup<'_> {
     /// Returns each table's rows in id order.
     pub fn finish(self) -> io::Result<Vec<Vec<u8>>> {
-        let mut unique_rows = Vec::new();
+        let mut fetched_rows = Vec::with_capacity(self.pending_count);
         for read in self.reads {
-            unique_rows.extend(read.wait()?);
+            fetched_rows.extend(read.wait()?);
+        }
+        for ((cache, key), row_bytes) in self.miss_targets.into_iter().zip(&fetched_rows) {
+            cache.insert(key, row_bytes);
         }
         let outputs = self
             .tables
             .into_iter()
             .map(|lookup| {
                 let mut rows = Vec::with_capacity(lookup.unique_indices.len() * lookup.table.row_size);
-                for &index in &lookup.unique_indices {
-                    rows.extend_from_slice(&unique_rows[index]);
+                for &slot_idx in &lookup.unique_indices {
+                    match &self.slots[slot_idx] {
+                        UniqueSlot::Cached(bytes) => rows.extend_from_slice(bytes),
+                        UniqueSlot::Pending(miss_idx) => rows.extend_from_slice(&fetched_rows[*miss_idx]),
+                    }
                 }
                 rows
             })

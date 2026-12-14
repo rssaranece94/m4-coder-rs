@@ -5,7 +5,11 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::cpu::Cpu,
-    encodable_block::embedding_table_disk::{EmbeddingTableDisk, EmbeddingTableDiskError, SharedFiles, start_lookup},
+    encodable_block::embedding_table_disk::{
+        DEFAULT_HOT_ROW_CACHE_BYTES, DiskBackingMode, EmbeddingTableDisk, EmbeddingTableDiskError, SharedFiles,
+        start_lookup,
+    },
+    engine::governor::{MemoryGovernor, MemoryGovernorConfig},
     safetensors::{ParameterLoader, ParameterLoaderError},
     tests::helpers::create_context,
 };
@@ -145,4 +149,100 @@ fn load_rejects_wrong_shape_without_claiming() {
         );
     });
     std::fs::remove_file(&path).expect("remove safetensors");
+}
+
+#[uzu_test]
+fn hot_row_lru_cache_hits_evicts_and_tracks_governor() {
+    assert_eq!(DEFAULT_HOT_ROW_CACHE_BYTES, 256 * 1024 * 1024);
+
+    let path = write_table("ngram-table-lru");
+    let context = create_context::<Cpu>();
+    let governor = MemoryGovernor::new(MemoryGovernorConfig::with_wired_limit_bytes(64 * 1024 * 1024));
+    let mut files = SharedFiles::with_config(DiskBackingMode::Mmap, ROW_SIZE * 2, Some(governor.clone()));
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let table = runtime.block_on(async {
+        let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
+        let table = EmbeddingTableDisk::load(
+            NUM_ROWS,
+            ROW_SIZE,
+            &loader.tree().subtree("ngram_embedding"),
+            &mut files,
+        )
+        .await
+        .expect("load table");
+        loader.assert_all_tensors_read().expect("claim marks tensor read");
+        table
+    });
+    assert!(table.is_mmap_backed(), "Unix default Mmap mode should attach MmapRegion");
+    std::fs::remove_file(&path).expect("remove safetensors after mmap");
+
+    // 1. Cold lookup of [1, 2] -> 2 misses, both inserted (fills 2-row cap).
+    let rows = lookup(&[(&table, [1, 2])]).expect("cold lookup");
+    assert_eq!(rows[0], [row(1), row(2)].concat());
+    let stats = table.hot_cache().stats();
+    assert_eq!(stats.misses, 2);
+    assert_eq!(stats.hits, 0);
+    assert_eq!(stats.entries, 2);
+    assert_eq!(stats.resident_bytes, ROW_SIZE * 2);
+    assert_eq!(governor.snapshot().logical_reserved_bytes, ROW_SIZE * 2);
+
+    // 2. Warm lookup of [2, 1] (touches row 2, then row 1 -> row 2 becomes LRU!) -> 2 hits, 0 misses.
+    let warm = lookup(&[(&table, [2, 1])]).expect("warm lookup");
+    assert_eq!(warm[0], [row(2), row(1)].concat());
+    let stats = table.hot_cache().stats();
+    assert_eq!(stats.misses, 2);
+    assert_eq!(stats.hits, 2);
+
+    // 3. Lookup row 3 (miss) -> evicts row 2 (LRU), keeps [1, 3].
+    let evict = lookup(&[(&table, [3])]).expect("evict lookup");
+    assert_eq!(evict[0], row(3));
+    let stats = table.hot_cache().stats();
+    assert_eq!(stats.misses, 3);
+    assert_eq!(stats.evictions, 1);
+    assert_eq!(stats.entries, 2);
+    assert_eq!(stats.resident_bytes, ROW_SIZE * 2);
+
+    // Row 1 must hit, row 2 must miss.
+    let check_hit = lookup(&[(&table, [1])]).expect("row 1 should still be cached");
+    assert_eq!(check_hit[0], row(1));
+    assert_eq!(table.hot_cache().stats().hits, 3);
+
+    let check_evicted = lookup(&[(&table, [2])]).expect("row 2 was evicted");
+    assert_eq!(check_evicted[0], row(2));
+    assert_eq!(table.hot_cache().stats().misses, 4);
+
+    // Drop table & SharedFiles -> releases MemoryGovernor PleCache reservation.
+    drop(table);
+    drop(files);
+    assert_eq!(governor.snapshot().logical_reserved_bytes, 0);
+}
+
+#[uzu_test]
+fn pread_mode_matches_mmap_with_ahead_and_cache() {
+    let path = write_table("ngram-table-pread");
+    let context = create_context::<Cpu>();
+    let mut files = SharedFiles::with_config(DiskBackingMode::Pread, ROW_SIZE * 4, None);
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let table = runtime.block_on(async {
+        let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
+        let table = EmbeddingTableDisk::load(
+            NUM_ROWS,
+            ROW_SIZE,
+            &loader.tree().subtree("ngram_embedding"),
+            &mut files,
+        )
+        .await
+        .expect("load table");
+        loader.assert_all_tensors_read().expect("claim marks tensor read");
+        table
+    });
+    assert!(!table.is_mmap_backed());
+    std::fs::remove_file(&path).expect("remove safetensors");
+
+    let ahead = start_lookup(&[(&table, [4, 7])], None);
+    let rows = start_lookup(&[(&table, [7, 10, 4])], Some(ahead)).finish().expect("ahead + pread lookup");
+    assert_eq!(rows[0], [row(7), row(10), row(4)].concat());
+    assert_eq!(table.hot_cache().stats().entries, 3);
 }

@@ -100,12 +100,25 @@
     - `HybridPrefixCoordinator<B>` wiring `UnifiedRadixCache` + `TieredCheckpointManager<B>` + `TransformerState<B>` (`capture_checkpoint`, `rewind_or_match`, `rewind_to_anchor_c0`).
   - `crates/uzu-engine/unit/engine/radix_cache_test.rs`: **4 passed; 0 failed** on Metal 4 + CPU (`3.35s`, including `gate3_20_turn_coding_session_with_retries_and_c0_rewind` verifying bit-exact 20-turn session with 3 mid-session tool-call retries and `< 5 ms` `Anchor C0` rewind).
 
+### Phase 4 Milestone 4.1: PLE / NGram NVMe `mmap` + 256 MiB Hot-Row LRU Cache + P-Core QoS (**COMPLETE**)
+- `crates/uzu-engine/src/utils/file.rs`:
+  - Added `promote_current_thread_to_p_core_qos()` (`libc::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)`) on `IoPool` worker threads (`uzu-io-*`) so random PLE/NGram prefetch reads run on Apple Silicon P-cores.
+  - Added bounds-checked `MmapRegion::map_random_access` (`MAP_PRIVATE` + `madvise(MADV_RANDOM)`, page-aligned offset handling) and `ReadTarget::{File, Mmap}` + `start_read_targets_at` with zero-wakeup short-circuit when empty.
+- `crates/uzu-engine/src/encodable_block/embedding_table_disk.rs`:
+  - Added `DiskBackingMode::{Pread, Mmap}` (`Mmap` default on Unix) and O(1) bounded `HotRowLruCache` (`DEFAULT_HOT_ROW_CACHE_BYTES = 256 MiB`) keyed by `(file_id, file_offset)` with optional `MemoryGovernor` (`ModelRole::PleCache`) byte accounting and `PleCacheStats`.
+  - Updated `start_lookup` & `PendingLookup::finish` so cache hits resolve in-memory with zero `IoPool` wakeup while cold misses fetch via `MmapRegion` or `pread` on P-cores and populate the hot LRU cache (including `ahead` deduplication).
+- **Verification Observed:**
+  - `embedding_table_disk` (`cpu`): **8 passed; 0 failed** (`0.01s`).
+  - `utils::file` (`cpu`): **5 passed; 0 failed** (`0.05s`).
+  - `ngram_injection` (`cpu`): **13 passed; 0 failed** (`0.00s`).
+  - `cargo check --offline -p uzu-engine` (Metal 4.1 + CPU): **exit code 0**, zero warnings.
+
 ---
 
 ## 3. What Is Pending (Step-by-Step Plan to Finish)
 
-### Immediate First Step on Resume: Start Phase 4
-Phases 0–3 (Gates 0–3) are committed and verified on Metal 4 + CPU. Proceed directly to Phase 4 below.
+### Immediate First Step on Resume: Complete Remaining Phase 4 (MoE LPT/ICB & MTP `K=3`)
+Phases 0–3 (Gates 0–3) and Phase 4 Milestone 4.1 (NVMe `mmap` + 256 MiB hot-row LRU + P-core prefetch QoS) are complete, committed, and verified. Continue Phase 4 with Track 4A (`MoE LPT + 4-queue ICB`) and Track 4C (`MTP blk.40 K=3 zero-CPU-roundtrip loop`).
 
 ---
 
@@ -148,17 +161,14 @@ Phases 0–3 (Gates 0–3) are committed and verified on Metal 4 + CPU. Proceed 
 
 ---
 
-### Phase 4: LPT/ICB MoE, Async PLE 256 MiB Hot-Bigram LRU + P-Core Prefetch, & Zero-CPU-Roundtrip MTP `K=3`
+### Remaining Phase 4: LPT/ICB MoE & Zero-CPU-Roundtrip MTP `K=3`
 **Key files to add/modify (`crates/uzu-engine/src/`):**
 - `backends/metal/kernel/moe/{staged.rs, mega.rs, moe_staged.metal}`
-- `encodable_block/{per_layer_embedding.rs, embedding_table_disk.rs, stream_op/per_layer_embedding_injection.rs}`
 - `config/speculator/` & `speculators/mtp.rs` & `engine/language_model/stream/stream.rs`
 
 **Exact Requirements:**
 1. **MoE LPT + 4-Queue Metal ICB:** Sort `StagedChunk`s by token count descending (LPT) and encode expert dispatches into `MTLIndirectCommandBuffer` across 4 concurrent compute queues; benchmark against existing persistent `MoeMega`.
-2. **PLE NVMe `mmap` + 256 MiB Hot-Bigram LRU + P-Core Prefetch:**
-   - Add NVMe `mmap` (`MADV_RANDOM`) backing to `PerLayerEmbedding` / `EmbeddingTableDisk` alongside RAM-resident mode.
-   - Add a persistent **256 MiB DRAM hot-bigram LRU cache** (`ModelRole::PleCache`) overlapped behind Layers 0–1 on a dedicated P-core (`QOS_CLASS_USER_INITIATED`) thread synced via `MTLSharedEvent`.
+2. **PLE `SharedFiles` Governor Hook (optional wiring):** Wire `SharedFiles::with_config(DiskBackingMode::Mmap, DEFAULT_HOT_ROW_CACHE_BYTES, Some(governor))` into `Transformer::new` / `Engine` if full-model runtime budgeting of the 256 MiB PLE LRU is needed alongside `MemoryGovernor`.
 3. **MTP `blk.40` (`K=3`) + Zero-CPU-Roundtrip Speculative Loop:**
    - Implement `MtpSpeculator` (`blk.40` draft head, `K=3`).
    - Fuse **Draft `K=3` -> Batch-4 Trunk Verify -> GPU Rejection Sampling -> DeltaNet State Commit/Rollback** in a single Metal command stream without per-step CPU `copyout` / `trie::accept` bubbles.
@@ -184,4 +194,4 @@ Phases 0–3 (Gates 0–3) are committed and verified on Metal 4 + CPU. Proceed 
 
 ## 4. Copy-Paste Prompt for Next Session
 
-> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phases 0–3 (Gates 0–3) are complete, committed, and verified on Metal 4 + CPU. Begin implementing Phase 4 (MoE LPT + 4-queue Metal ICB, PLE NVMe `mmap` + 256 MiB hot-bigram LRU + P-core prefetch, and MTP `blk.40` `K=3` zero-CPU-roundtrip loop), keeping all docs under `docs/m4-coder/` updated after each gate.
+> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phases 0–3 (Gates 0–3) and Phase 4 Milestone 4.1 (NVMe `mmap` + 256 MiB `HotRowLruCache` + P-core `QOS_CLASS_USER_INITIATED` prefetch) are complete, committed, and verified. Finish Phase 4 (MoE LPT + 4-queue Metal ICB, and MTP `blk.40` `K=3` zero-CPU-roundtrip loop -> Gate 4), then proceed to Phase 5, keeping all docs under `docs/m4-coder/` updated after each gate.

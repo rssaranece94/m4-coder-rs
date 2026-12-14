@@ -30,6 +30,140 @@ impl File {
     }
 }
 
+/// Promotes the current thread to high-priority interactive P-core scheduling on Apple Silicon.
+pub fn promote_current_thread_to_p_core_qos() {
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
+/// Read-only `mmap(..., MADV_RANDOM)` region backed by a file descriptor.
+#[cfg(unix)]
+pub struct MmapRegion {
+    base: *mut libc::c_void,
+    map_len: usize,
+    head_pad: usize,
+    len: usize,
+}
+
+#[cfg(unix)]
+// SAFETY: `MmapRegion` holds an immutable `PROT_READ` private mapping for its lifetime
+// and is unmapped only in `Drop`.
+unsafe impl Send for MmapRegion {}
+#[cfg(unix)]
+unsafe impl Sync for MmapRegion {}
+
+#[cfg(unix)]
+impl MmapRegion {
+    /// Maps `[offset .. offset + len]` read-only with `MADV_RANDOM`.
+    pub fn map_random_access(
+        file: &std::fs::File,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mmap offset overflow"))?;
+        let file_len = file.metadata()?.len();
+        if end > file_len {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        if len == 0 {
+            return Ok(Self {
+                base: std::ptr::null_mut(),
+                map_len: 0,
+                head_pad: 0,
+                len: 0,
+            });
+        }
+
+        let page_size_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = if page_size_raw > 0 {
+            page_size_raw as u64
+        } else {
+            4096
+        };
+        let aligned_offset = (offset / page_size) * page_size;
+        let head_pad = (offset - aligned_offset) as usize;
+        let map_len = len
+            .checked_add(head_pad)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mmap length overflow"))?;
+        let libc_offset = libc::off_t::try_from(aligned_offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mmap offset out of off_t range"))?;
+
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                libc_offset,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            let _ = libc::madvise(ptr, map_len, libc::MADV_RANDOM);
+        }
+        Ok(Self {
+            base: ptr,
+            map_len,
+            head_pad,
+            len,
+        })
+    }
+
+    /// Returns the mapped byte slice for this region.
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `[head_pad .. head_pad + len]` lies within `[0 .. map_len]` and was bounds-checked against `file.metadata()?.len()`.
+            unsafe { std::slice::from_raw_parts((self.base as *const u8).add(self.head_pad), self.len) }
+        }
+    }
+
+    /// Copies `[rel_offset .. rel_offset + dst.len()]` out of the mapping.
+    pub fn read_slice(
+        &self,
+        rel_offset: usize,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        let end = rel_offset
+            .checked_add(dst.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        let slice = self.as_slice();
+        if end > slice.len() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        dst.copy_from_slice(&slice[rel_offset..end]);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MmapRegion {
+    fn drop(&mut self) {
+        if self.map_len > 0 && !self.base.is_null() {
+            unsafe {
+                let _ = libc::munmap(self.base, self.map_len);
+            }
+        }
+    }
+}
+
+/// Source backing an async random-access read batch.
+pub enum ReadTarget {
+    File(Arc<std::fs::File>),
+    #[cfg(unix)]
+    Mmap(Arc<MmapRegion>),
+}
+
 /// Tell the OS to avoid caching as much as possible while opening the file.
 pub fn open_random_access(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -62,33 +196,55 @@ pub fn open_random_access(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub fn start_read_exact_at(mut reads: Vec<(Arc<std::fs::File>, u64, Vec<u8>)>) -> PendingRead {
+#[allow(dead_code)]
+pub fn start_read_exact_at(reads: Vec<(Arc<std::fs::File>, u64, Vec<u8>)>) -> PendingRead {
+    let wrapped = reads.into_iter().map(|(file, offset, buf)| (ReadTarget::File(file), offset, buf)).collect();
+    start_read_targets_at(wrapped)
+}
+
+/// Dispatches async random-access reads over files and/or `MmapRegion`s on the P-core I/O pool.
+pub fn start_read_targets_at(mut reads: Vec<(ReadTarget, u64, Vec<u8>)>) -> PendingRead {
+    if reads.is_empty() {
+        return PendingRead {
+            job: None,
+            reads,
+        };
+    }
     // TODO(perf): This is bound by SSD latency, not CPU, so threads are *mostly* fine. However,
     // using io_uring on Linux or IoRing on Windows might be the more proper way to do this. On
     // macOS, Metal IO (`MTLIOCommandQueue`) seems to be slower (~2-5x) for small random reads.
-    let job = Arc::new(ReadJob::new(reads.iter_mut().map(|(file, offset, buffer)| Read {
-        file: Arc::as_ptr(file),
-        offset: *offset,
-        buffer: buffer.as_mut_ptr(),
-        len: buffer.len(),
+    let job = Arc::new(ReadJob::new(reads.iter_mut().map(|(target, offset, buffer)| {
+        let source = match target {
+            ReadTarget::File(file) => ReadSource::File(Arc::as_ptr(file)),
+            #[cfg(unix)]
+            ReadTarget::Mmap(region) => ReadSource::Mmap(Arc::as_ptr(region)),
+        };
+        Read {
+            source,
+            offset: *offset,
+            buffer: buffer.as_mut_ptr(),
+            len: buffer.len(),
+        }
     })));
     io_pool().submit(job.clone());
     PendingRead {
-        job,
+        job: Some(job),
         reads,
     }
 }
 
 /// Reads in flight. Dropping it waits for them.
 pub struct PendingRead {
-    job: Arc<ReadJob>,
-    reads: Vec<(Arc<std::fs::File>, u64, Vec<u8>)>,
+    job: Option<Arc<ReadJob>>,
+    reads: Vec<(ReadTarget, u64, Vec<u8>)>,
 }
 
 impl PendingRead {
     /// Returns the filled buffers in the order they were given.
     pub fn wait(mut self) -> io::Result<Vec<Vec<u8>>> {
-        self.job.wait()?;
+        if let Some(job) = &self.job {
+            job.wait()?;
+        }
         Ok(mem::take(&mut self.reads).into_iter().map(|(_, _, buffer)| buffer).collect())
     }
 }
@@ -96,7 +252,9 @@ impl PendingRead {
 impl Drop for PendingRead {
     fn drop(&mut self) {
         // The pool may still be writing into the buffers.
-        let _ = self.job.wait();
+        if let Some(job) = &self.job {
+            let _ = job.wait();
+        }
     }
 }
 
@@ -122,7 +280,10 @@ fn io_pool() -> &'static IoPool {
         for index in 0..IO_THREADS {
             std::thread::Builder::new()
                 .name(format!("uzu-io-{index}"))
-                .spawn(|| pool.work())
+                .spawn(|| {
+                    promote_current_thread_to_p_core_qos();
+                    pool.work();
+                })
                 .expect("failed to spawn the file read pool");
         }
     });
@@ -162,8 +323,15 @@ impl IoPool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReadSource {
+    File(*const std::fs::File),
+    #[cfg(unix)]
+    Mmap(*const MmapRegion),
+}
+
 struct Read {
-    file: *const std::fs::File,
+    source: ReadSource,
     offset: u64,
     buffer: *mut u8,
     len: usize,
@@ -212,9 +380,18 @@ impl ReadJob {
         // Once a read failed the call fails anyway, so skip the rest.
         if !self.failed.load(Ordering::Relaxed) {
             let read = &self.reads[index];
-            // SAFETY: see `unsafe impl Sync for ReadJob`, `index` was claimed by this thread only.
-            let (file, buffer) = unsafe { (&*read.file, std::slice::from_raw_parts_mut(read.buffer, read.len)) };
-            if let Err(error) = read_one(file, read.offset, buffer) {
+            let buffer = unsafe { std::slice::from_raw_parts_mut(read.buffer, read.len) };
+            let result = match read.source {
+                // SAFETY: see `unsafe impl Sync for ReadJob`, `index` was claimed by this thread only.
+                ReadSource::File(file) => read_one(unsafe { &*file }, read.offset, buffer),
+                #[cfg(unix)]
+                ReadSource::Mmap(region) => {
+                    let rel_offset = usize::try_from(read.offset)
+                        .map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof));
+                    rel_offset.and_then(|off| unsafe { &*region }.read_slice(off, buffer))
+                },
+            };
+            if let Err(error) = result {
                 self.failed.store(true, Ordering::Relaxed);
                 self.error.lock().get_or_insert(error);
             }
