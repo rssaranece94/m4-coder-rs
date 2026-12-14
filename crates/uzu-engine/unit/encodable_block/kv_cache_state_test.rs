@@ -3,7 +3,12 @@ use uzu_engine_macros::uzu_test;
 use super::KVCacheState;
 use crate::{
     backends::cpu::Cpu,
-    encodable_block::{batch_topology::BatchTopology, cell_grid::CellGrid},
+    encodable_block::{
+        batch_topology::BatchTopology,
+        cell_grid::CellGrid,
+        mixer::attention::rope::{RoPE, RoPEAxes},
+    },
+    tests::helpers::create_context,
 };
 
 fn accept(
@@ -62,5 +67,55 @@ fn rope_position_after_image() {
         assert_eq!((state.context_length(), state.rope_position()), (22, 12));
         accept_all(&mut state, BatchTopology::flat(1));
         assert_eq!(state.rope_position(), 13);
+    }
+}
+
+#[uzu_test]
+fn sequential_rope_position_after_image() {
+    let context = create_context::<Cpu>();
+    let sequential_rope = RoPE::<Cpu>::from_inverse_frequencies(&[1.0; 16], 1.0, 32, 4096, &context).unwrap();
+    let mrope = RoPE::<Cpu> {
+        axes: RoPEAxes::InterleavedGrid {
+            height_pairs: 5,
+            width_pairs: 5,
+        },
+        ..RoPE::<Cpu>::from_inverse_frequencies(&[1.0; 16], 1.0, 32, 4096, &context).unwrap()
+    };
+
+    // Test both global attention (ring_capacity = None) and SWA (ring_capacity = Some(10))
+    // across single-batch and multi-chunk image prefill.
+    for ring_capacity in [None, Some(10)] {
+        for chunk_bounds in [vec![0, 15], vec![0, 6, 15]] {
+            let mut state = KVCacheState::new(0, ring_capacity);
+            accept_all(&mut state, BatchTopology::flat(7));
+            assert_eq!(state.context_length(), 7);
+            assert_eq!(state.rope_position(), 7);
+
+            let mut expected_context_len = 7u32;
+            for cells in chunk_bounds.windows(2) {
+                let batch = BatchTopology::image(CellGrid::new(5, 3, 1), cells[0]..cells[1]);
+                let seq_args = sequential_rope.arguments(batch.kind(), state);
+                assert_eq!(seq_args.position_offset, expected_context_len);
+                assert!(seq_args.grid.is_none());
+
+                let mrope_args = mrope.arguments(batch.kind(), state);
+                assert_eq!(mrope_args.position_offset, 7);
+                assert_eq!(mrope_args.grid.unwrap().first_cell, cells[0]);
+
+                let chunk_len = cells[1] - cells[0];
+                accept_all(&mut state, batch);
+                expected_context_len += chunk_len;
+                assert_eq!(state.context_length(), expected_context_len);
+            }
+
+            // Sequential 1D RoPE places post-image text at context_length (22), whereas M-RoPE places it at 12.
+            let next_text = BatchTopology::flat(1);
+            assert_eq!(sequential_rope.arguments(next_text.kind(), state).position_offset, 22);
+            assert_eq!(mrope.arguments(next_text.kind(), state).position_offset, 12);
+
+            accept_all(&mut state, next_text);
+            assert_eq!(state.context_length(), 23);
+            assert_eq!(state.rope_position(), 13);
+        }
     }
 }

@@ -8,10 +8,9 @@ use shoji::{
     types::session::classification::TokenCodecConfig,
 };
 use tokenizers::Tokenizer;
-use uzu_engine::{
-    backends::Backend,
-    engine::{Engine, decision_model::DecisionModel},
-};
+use uzu_engine::{backends::Backend, engine::decision_model::DecisionModel};
+
+use crate::engine::bridge::backend::shared_engine;
 
 pub struct UzuDecisionBackendInstance<B: Backend> {
     model: Arc<DecisionModel<B>>,
@@ -19,7 +18,7 @@ pub struct UzuDecisionBackendInstance<B: Backend> {
 
 impl<B: Backend> UzuDecisionBackendInstance<B> {
     pub async fn new(model_path: String) -> Result<Self, BackendError> {
-        let engine = Engine::<B>::new().await.map_err(|err| err.to_string())?;
+        let engine = shared_engine::<B>().await?;
         let model_path = PathBuf::from(model_path);
         let model = engine.load_decision_model(&model_path).await.map_err(|err| err.to_string())?;
         Ok(Self {

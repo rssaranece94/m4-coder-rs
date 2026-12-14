@@ -41,6 +41,14 @@ pub trait Context: Sized + Send + Sync {
 
     fn peak_memory_usage(&self) -> Option<usize>;
 
+    /// Returns the backend's currently allocated memory in bytes, if available.
+    ///
+    /// Defaults to [`Self::peak_memory_usage`] for backends that do not expose
+    /// live allocation size separately from peak usage.
+    fn current_memory_usage(&self) -> Option<usize> {
+        self.peak_memory_usage()
+    }
+
     fn start_capture(
         &self,
         output_path: &Path,

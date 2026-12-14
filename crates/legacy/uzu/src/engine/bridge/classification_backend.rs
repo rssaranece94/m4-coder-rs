@@ -17,10 +17,9 @@ use shoji::{
 };
 use tokenizers::Tokenizer;
 use tokio_util::sync::CancellationToken;
-use uzu_engine::{
-    backends::Backend,
-    engine::{Engine, classifier_model::ClassifierModel},
-};
+use uzu_engine::{backends::Backend, engine::classifier_model::ClassifierModel};
+
+use crate::engine::bridge::backend::shared_engine;
 
 pub struct UzuClassificationBackendInstance<B: Backend> {
     model: Arc<ClassifierModel<B>>,
@@ -28,7 +27,7 @@ pub struct UzuClassificationBackendInstance<B: Backend> {
 
 impl<B: Backend> UzuClassificationBackendInstance<B> {
     pub async fn new(model_path: String) -> Result<Self, BackendError> {
-        let engine = Engine::<B>::new().await.map_err(|err| err.to_string())?;
+        let engine = shared_engine::<B>().await?;
         let model_path = PathBuf::from(model_path);
         let model = engine.load_classifier_model(&model_path).await.map_err(|err| err.to_string())?;
         Ok(Self {

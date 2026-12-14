@@ -376,6 +376,16 @@ fn test_edge_kernel<T: DataTypeRepr + Float + Debug + Display>() {
     }
 }
 
+fn test_kernel_7<T: DataTypeRepr + Float + Debug + Display>() {
+    for has_bias in [false, true] {
+        let (input, expected_out, expected_state) = get_test_data_basic::<T>(64, 7, 8, has_bias);
+        test_internal(&input, &expected_out, &expected_state);
+
+        let (input, expected_out, expected_state) = get_test_data_branching::<T>(64, 7, has_bias);
+        test_internal(&input, &expected_out, &expected_state);
+    }
+}
+
 // basic tests (linear chain)
 #[uzu_test]
 fn test_basic_f32() {
@@ -454,4 +464,20 @@ fn test_edge_kernel_f16() {
 #[uzu_test]
 fn test_edge_kernel_bf16() {
     test_edge_kernel::<bf16>();
+}
+
+// LFM3 conv_L_cache = 7
+#[uzu_test]
+fn test_kernel_7_f32() {
+    test_kernel_7::<f32>();
+}
+
+#[uzu_test]
+fn test_kernel_7_f16() {
+    test_kernel_7::<f16>();
+}
+
+#[uzu_test]
+fn test_kernel_7_bf16() {
+    test_kernel_7::<bf16>();
 }

@@ -1,7 +1,10 @@
 use super::{MatmulA, MatmulArguments, QuantParamsLayout};
 use crate::backends::common::{
     Backend, BufferMut, BufferRef,
-    gpu_types::gemm::{GemmBPrologueKind, GemmDTransform},
+    gpu_types::{
+        gemm::{GemmBPrologueKind, GemmDTransform},
+        microfloat::MicrofloatFormat,
+    },
     kernel::ActivationQuantization,
 };
 
@@ -25,6 +28,7 @@ pub struct MatmulShape {
     pub b_leading_dimension: Option<u32>,
     pub b_prologue: GemmBPrologueKind,
     pub b_is_trellis: bool,
+    pub b_microfloat: Option<MicrofloatFormat>,
     pub b_bits: Option<u32>,
     pub b_group_size: Option<u32>,
     pub signed_codes: bool,
@@ -53,6 +57,7 @@ impl MatmulShape {
             b_leading_dimension: arguments.b_leading_dimension,
             b_prologue: arguments.b.b_prologue(),
             b_is_trellis: arguments.b.is_trellis(),
+            b_microfloat: arguments.b.microfloat_format(),
             b_bits: arguments.b.bits_per_b(),
             b_group_size: arguments.b.group_size(),
             signed_codes: arguments.b.signed_codes(),

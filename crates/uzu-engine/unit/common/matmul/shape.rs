@@ -133,6 +133,7 @@ pub fn matmul_shape(
         b_leading_dimension: None,
         b_prologue: GemmBPrologueKind::FullPrecision,
         b_is_trellis: false,
+        b_microfloat: None,
         b_bits: None,
         b_group_size: None,
         signed_codes: false,

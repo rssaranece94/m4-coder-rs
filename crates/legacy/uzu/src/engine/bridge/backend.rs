@@ -1,5 +1,11 @@
-use std::pin::Pin;
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+};
 
+use parking_lot::Mutex;
 use shoji::{
     traits::{
         Backend as LlmBackend,
@@ -12,15 +18,42 @@ use shoji::{
     },
     types::session::chat::ChatConfig,
 };
+use tokio::sync::OnceCell;
 use uzu_engine::{
     TOOLCHAIN_VERSION,
     backends::{Backend, BackendSelection, select_backend},
+    engine::Engine,
 };
 
 use crate::engine::bridge::{
     chat_token_backend::UzuChatTokenBackendInstance, classification_backend::UzuClassificationBackendInstance,
     decision_backend::UzuDecisionBackendInstance,
 };
+
+type EngineCellMap = Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>;
+
+static SHARED_ENGINES: OnceLock<EngineCellMap> = OnceLock::new();
+
+/// Returns the process-wide shared [`Engine<B>`] instance, initializing it lazily once per backend.
+///
+/// Sharing a single [`Engine<B>`] across all loaded models ensures they share the same
+/// backend execution context and [`MemoryGovernor`](uzu_engine::engine::governor::MemoryGovernor).
+pub async fn shared_engine<B: Backend>() -> Result<Arc<Engine<B>>, BackendError> {
+    let cell = {
+        let mut map = SHARED_ENGINES.get_or_init(|| Mutex::new(HashMap::new())).lock();
+        let entry = map
+            .entry(TypeId::of::<B>())
+            .or_insert_with(|| Arc::new(OnceCell::<Arc<Engine<B>>>::new()));
+        Arc::clone(entry)
+            .downcast::<OnceCell<Arc<Engine<B>>>>()
+            .expect("shared engine cell type must match Backend")
+    };
+
+    let engine = cell
+        .get_or_try_init(|| async { Engine::<B>::new().await.map_err(|err| BackendError::from(err.to_string())) })
+        .await?;
+    Ok(Arc::clone(engine))
+}
 
 struct ChatTokenInstanceSelection {
     reference: String,
@@ -73,6 +106,11 @@ pub struct UzuLlmBackend;
 impl UzuLlmBackend {
     pub fn new() -> Self {
         Self {}
+    }
+
+    /// Returns the process-wide shared [`Engine<B>`] used by [`UzuLlmBackend`] instances.
+    pub async fn shared_engine<B: Backend>() -> Result<Arc<Engine<B>>, BackendError> {
+        shared_engine::<B>().await
     }
 }
 
@@ -153,5 +191,35 @@ impl DecisionBackend for UzuLlmBackend {
             .await?;
             Ok(instance)
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    struct SharedEnginePtrsSelection;
+
+    impl BackendSelection for SharedEnginePtrsSelection {
+        type Output = ((usize, usize), (usize, usize));
+        type Error = BackendError;
+
+        async fn select<B: Backend>(self) -> Result<Self::Output, Self::Error> {
+            let (first, second) = tokio::try_join!(shared_engine::<B>(), UzuLlmBackend::shared_engine::<B>())?;
+            Ok((
+                (Arc::as_ptr(&first) as usize, Arc::as_ptr(first.governor()) as usize),
+                (Arc::as_ptr(&second) as usize, Arc::as_ptr(second.governor()) as usize),
+            ))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_engine_reuses_same_engine_and_governor() {
+        let ((e1, g1), (e2, g2)) =
+            select_backend(SharedEnginePtrsSelection, BackendError::from("Unable to open any backend"))
+                .await
+                .expect("shared engine selection failed");
+        assert_eq!(e1, e2, "expected shared_engine calls to return the same Arc<Engine<B>>");
+        assert_eq!(g1, g2, "expected shared_engine calls to share the same MemoryGovernor");
     }
 }

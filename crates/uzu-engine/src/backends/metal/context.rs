@@ -248,6 +248,10 @@ impl Context for MetalContext {
         Some(self.peak_memory_usage.load(Ordering::Relaxed))
     }
 
+    fn current_memory_usage(&self) -> Option<usize> {
+        Some(self.device.current_allocated_size())
+    }
+
     fn start_capture(
         &self,
         output_path: &Path,

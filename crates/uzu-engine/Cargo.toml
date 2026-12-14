@@ -103,6 +103,7 @@ libm.workspace = true
 futures.workspace = true
 itertools.workspace = true
 parking_lot.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 wgpu = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "visionos"))'.dependencies]

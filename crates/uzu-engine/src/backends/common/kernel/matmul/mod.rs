@@ -10,7 +10,7 @@ pub use arguments::{MatmulArguments, MatmulGather};
 pub use d_ops::MatmulDOps;
 pub use kernel::MatmulKernel;
 pub use matmul_a::{Int8CodeLayout, MatmulA, packed_half_bytes};
-pub use matmul_b::{MatmulB, QuantizedB, QuantizedCorrection, TrellisFormat};
+pub use matmul_b::{MatmulB, MicrofloatB, QuantizedB, QuantizedCorrection, TrellisFormat};
 pub use output::MatmulOutput;
 #[cfg(any(backend = "metal", backend = "vulkan", backend = "cpu"))] // TODO: webgpu
 pub use output::MatmulOutputError;

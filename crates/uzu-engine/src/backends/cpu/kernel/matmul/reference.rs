@@ -4,7 +4,7 @@ use crate::{
     backends::{
         common::{
             BufferRef,
-            gpu_types::trellis::TrellisCodebook,
+            gpu_types::{microfloat::MicrofloatFormat, trellis::TrellisCodebook},
             kernel::matmul::{MatmulB, QuantParamsStrides, TrellisFormat},
         },
         cpu::{Cpu, buffer::CpuBufferExt, kernel::matmul::MatmulCpuError},
@@ -36,6 +36,13 @@ pub enum WeightData {
         bits: usize,
         group_size: usize,
         signed_codes: bool,
+    },
+    Microfloat {
+        codes: SendPtr<u8>,
+        scales: SendPtr<u8>,
+        global_scale: Option<SendPtr<f32>>,
+        format: MicrofloatFormat,
+        group_size: usize,
     },
 }
 
@@ -103,6 +110,26 @@ impl WeightData {
                 group_size: quantized.group_size as usize,
                 signed_codes: quantized.signed_codes,
             }),
+            MatmulB::Microfloat(microfloat) => {
+                let valid_format = match microfloat.format {
+                    MicrofloatFormat::Nvfp4 => microfloat.group_size == 16 && microfloat.global_scale.is_some(),
+                    MicrofloatFormat::Mxfp4 | MicrofloatFormat::Mxfp8 => {
+                        microfloat.group_size == 32 && microfloat.global_scale.is_none()
+                    },
+                };
+                if !b_transpose || b_leading_dimension.is_some() || !valid_format {
+                    return Err(MatmulCpuError::UnsupportedLayout {
+                        path: "CpuMatmul",
+                    });
+                }
+                Ok(WeightData::Microfloat {
+                    codes: buffer_ptr(microfloat.codes),
+                    scales: buffer_ptr(microfloat.scales),
+                    global_scale: microfloat.global_scale.map(|gs| SendPtr(buffer_ptr(gs).as_ptr().cast::<f32>())),
+                    format: microfloat.format,
+                    group_size: microfloat.group_size as usize,
+                })
+            },
         }
     }
 
@@ -170,6 +197,42 @@ fn decode_level(
     let hash_byte = ((hash ^ hash >> 16) >> (8 * (column % format.vector_width as usize))) & 0xFF;
     let field_sum: u32 = (0..4).map(|field| (hash_byte >> (2 * field)) & 3).sum();
     (8 * field_sum + ((3 * (hash_byte & 15)) & 15)) as i32 - 54
+}
+
+#[inline]
+pub(super) fn fp4_to_f32(nibble: u8) -> f32 {
+    const FP4: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let value = FP4[usize::from(nibble & 7)];
+    if nibble & 8 != 0 {
+        -value
+    } else {
+        value
+    }
+}
+
+#[inline]
+pub(super) fn e4m3_to_f32(bits: u8) -> f32 {
+    let exponent = (bits >> 3) & 15;
+    let mantissa = bits & 7;
+    let value = match (exponent, mantissa) {
+        (0, m) => f32::from(m) / 512.0,
+        (15, 7) => f32::NAN,
+        (e, m) => (8 + m) as f32 * 2.0f32.powi(i32::from(e) - 10),
+    };
+    if bits & 128 == 0 {
+        value
+    } else {
+        -value
+    }
+}
+
+#[inline]
+pub(super) fn e8m0_to_f32(bits: u8) -> f32 {
+    if bits == 0xFF {
+        f32::NAN
+    } else {
+        f32::from_bits(u32::from(bits) << 23)
+    }
 }
 
 #[inline]

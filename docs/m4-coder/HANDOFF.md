@@ -1,0 +1,162 @@
+# `m4-coder-rs` — Complete Status, Plan & Resume Handoff
+
+**Last updated:** 2026-12-12  
+**Repo:** `/Users/saran/Code/m4-coder-rs` (fork of `trymirai/uzu` `v0.7.14`, commit `085b9a33`)  
+**Target Hardware:** Apple M4 Pro (14-core CPU, 20-core Apple9 GPU, 48 GiB unified LPDDR5X, 273 GB/s), macOS 27.2.1 (`arm64`), Xcode 27.2.
+
+---
+
+## 1. Environment & Build/Test Quickstart (Verified Working)
+
+1. **Wired Memory Limit** (run once per reboot for 256K–1M dual-model co-residency):
+   ```bash
+   sudo sysctl iogpu.wired_limit_mb=43008   # 42.0 GiB wired cap (6 GiB for OS/IDE)
+   ```
+2. **Metal 4.1 Toolchain Path** (Xcode 27.2 `MetalToolchain` cryptex mount on this machine):
+   ```bash
+   export EXTERNAL_TOOLCHAINS_DIR=/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.2.47.0.XeqYo9
+   export RUSTC_BOOTSTRAP=1   # Required because Homebrew rustc 1.100.1 is stable and uzu-engine tests use #![feature(custom_test_frameworks)]
+   ```
+   *(If the cryptex path changes after a reboot, run `xcodebuild -showComponent MetalToolchain` to read `Toolchain Search Path`.)*
+3. **Verify Commands:**
+   ```bash
+   # Fast CPU check (works offline, inside sandbox):
+   cargo check --offline -p uzu-engine --no-default-features --features cpu
+
+   # Full Metal 4.1 + CPU check (needs EXTERNAL_TOOLCHAINS_DIR & access to cryptex mount):
+   cargo check --offline -p uzu-engine
+
+   # Run uzu-engine tests (Metal + CPU):
+   cargo test --offline -p uzu-engine <filter>
+   ```
+
+---
+
+## 2. What Is Completed
+
+### Baseline & Local Docs
+- Cloned `rssaranece94/m4-coder-rs` (`uzu v0.7.14`), ran `cargo fetch` (all crates cached offline including `mtl-rs v0.5.4`, `objc2-metal v0.3.2`, `xgrammar-rs v0.2.8`).
+- Verified baseline Metal 4.1 build (`cargo check --offline -p uzu-engine`) and baseline Metal GPU tests (`trie`: 23 passed, `kv_cache`: 2 passed).
+- Created local documentation suite in `docs/m4-coder/`:
+  - [README.md](./README.md) — host setup, sysctl, MetalToolchain & test commands
+  - [ARCHITECTURE.md](./ARCHITECTURE.md) — full `uzu-engine` v0.7.14 audit, 48 GB dual-model memory budget, and exact gap matrix
+  - [ROADMAP.md](./ROADMAP.md) — phased plan (Phases 0–5), gate criteria, progress log
+  - [DECISIONS.md](./DECISIONS.md) — ADR-001 (forked `uzu-engine` Path A), ADR-002 (MetalToolchain cryptex), ADR-003 (shared `Engine` + `MemoryGovernor`)
+  - [HANDOFF.md](./HANDOFF.md) — this resume guide
+
+### Phase 0: Shared Engine, `MemoryGovernor`, & `GpuPriorityArbiter` (**COMPLETE — Gate 0 PASSED**)
+- `crates/uzu-engine/src/backends/common/context.rs`: Added `Context::current_memory_usage(&self) -> Option<usize>`.
+- `crates/uzu-engine/src/backends/metal/context.rs`: Implemented `MetalContext::current_memory_usage` returning `Some(self.device.current_allocated_size())`.
+- `crates/uzu-engine/Cargo.toml`: Added `tokio` (`features = ["sync"]`).
+- `crates/uzu-engine/src/engine/governor.rs`:
+  - `MemoryGovernorConfig` (`42 GiB` wired limit, `38.5 GiB` high watermark, `40.0 GiB` critical watermark, `from_host_or_default()` reading `iogpu.wired_limit_mb` via `sysctlbyname`).
+  - `MemoryGovernor` tracking per-model/per-role (`MainCoder`, `Sidecar`, `DeltaNetCheckpoints`, `PleCache`, `ScratchArena`, `KvCache`) reservations + live Metal allocation probe; refuses growth crossing wired/critical limits instead of swapping.
+  - `GpuPriorityArbiter` (`acquire_coder`, `try_acquire_sidecar`, `acquire_sidecar_blocking`, `acquire_sidecar_async`) ensuring `Qwen4` interactive decode always preempts `LFM3` background tasks.
+- `crates/uzu-engine/src/engine/mod.rs`: Wired `governor: Arc<MemoryGovernor>` into `Engine<B>` (`Engine::new`, `Engine::with_governor_config`, `governor()`, `context()`, `current_memory_usage()`).
+- `crates/legacy/uzu/src/engine/bridge/{backend.rs, chat_token_backend.rs, classification_backend.rs, decision_backend.rs}`: Added process-wide `shared_engine::<B>()` + `UzuChatTokenBackendInstance::new_with_engine(...)` so co-resident models share one `Engine`, `MetalContext`, `MetalHeaps`, and `MemoryGovernor`.
+- **Gate 0 Verification Observed:**
+  - `uzu_engine::engine::governor::tests::*`: **7 passed; 0 failed** (Metal + CPU).
+  - `uzu` lib `shared_engine_reuses_same_engine_and_governor`: **1 passed; 0 failed**.
+  - `cargo check --offline -p uzu` (with Metal 4): **exit code 0**.
+
+### Phase 1: 128-Bit NVFP4/MXFP8 Dense Matmul & LFM3/Qwen4 Invariants (**COMPLETE — Gate 1 PASSED**)
+- **Track 1A (`NVFP4` / `MXFP4` / `MXFP8` Dense Matmul):**
+  - `crates/uzu-engine/src/config/weight_matrix/microfloat_spec.rs`: Added `MicrofloatScaleMode::Mxfp8`.
+  - `crates/uzu-engine/src/backends/common/gpu_types/{mod.rs, microfloat.rs}` + generated `crates/uzu-engine/src/backends/metal/kernel/generated/microfloat.h`: Added `MicrofloatFormat { Nvfp4, Mxfp4, Mxfp8 }`.
+  - `crates/uzu-engine/src/backends/common/kernel/matmul/{mod.rs, matmul_b.rs, routing.rs}` + `unit/common/matmul/shape.rs`: Added `MicrofloatB`, `MatmulB::Microfloat`, and `MatmulShape::b_microfloat`.
+  - `crates/uzu-engine/src/encodable_block/{weight_matrix.rs, linear/mod.rs, linear/matmul.rs}`: Added `WeightMatrix::load` and `dyn Linear` support for `MicrofloatSpec` (`Nvfp4`, `Mxfp4`, `Mxfp8`).
+  - `crates/uzu-engine/src/backends/metal/kernel/common/microfloat.h`: Pure ALU bit-shift dequantizers (`fp4_to_half4`, `fp4_to_half`, `e4m3_to_half`, `e4m3x4_to_half4`, `e8m0_to_float`, `e8m0x4_to_float4`, `unpack_fp4_x32`, `unpack_fp8_x16`).
+  - `crates/uzu-engine/src/backends/metal/kernel/matmul/{microfloat_matmul.metal, microfloat.rs, matmul_metal_kernel.rs, mod.rs, gemv/kernel.rs, gemm/kernel.rs}`: Dedicated `MicrofloatGemv` (128-bit `uint4` loads, 4-block unroll, scalar tails, `MatmulGather`, `MatmulDOps`) and `MicrofloatGemm` (`32x64x32` tiled), wired into `MatmulMetalKernel::encode`.
+  - `crates/uzu-engine/src/backends/cpu/kernel/matmul/{reference.rs, kernel.rs}`: CPU reference implementation for `Microfloat`.
+  - `crates/uzu-engine/unit/backends/common/kernel/matmul/{mod.rs, microfloat_matmul_test.rs}`: **57 passed; 0 failed** (Metal 4 + CPU).
+- **Track 1B (`LFM3` & `Qwen4` Invariants + Parity):**
+  - `crates/uzu-engine/src/engine/language_model/mod.rs`: Removed `UnsupportedVisionRoPE` restriction so VLMs (`LFM3-VL-2B`) can use 1D / Dual-RoPE decoder layers.
+  - `crates/uzu-engine/unit/encodable_block/kv_cache_state_test.rs`: Added `sequential_rope_position_after_image` (**1 passed; 0 failed**).
+  - `crates/uzu-engine/unit/backends/common/kernel/short_conv/short_conv_{decode,prefill,pack,trie}_test.rs`: Added `kernel_size = 7` (`conv_L_cache = 7`) tests (**63 passed; 0 failed** on Metal 4 + CPU).
+  - `crates/uzu-engine/src/encodable_block/mod.rs` + `crates/uzu-engine/unit/encodable_block/lfm3_qwen4_parity_test.rs`: Synthetic `LFM3` (`ShortConv L=7` + `Dual-RoPE` + `SWA` + `Sandwich RMSNorm`) and `Qwen4` (`GatedResidual` + `DeltaNet` + `Gated QSA head_dim=256 rope_dim=64 scale_offset=1.0`) prefill+decode parity tests (**2 passed; 0 failed** on Metal 4 + CPU, `cosine_similarity > 0.9995`).
+
+---
+
+## 3. What Is Pending (Step-by-Step Plan to Finish)
+
+### Immediate First Step on Resume: Start Phase 2
+Phase 0 (Gate 0) and Phase 1 (Gate 1) are both verified and passing on Metal 4 + CPU. Proceed directly to Phase 2 below.
+
+---
+
+### Phase 2: FP8 Indexer, NVFP4 / Asymmetric WHT KV, & 256 KiB Page-Blocked Head-Major Attention
+**Key files to modify (`crates/uzu-engine/src/`):**
+- `backends/common/kernel/kv_layout.rs` & `backends/metal/kernel/attention/kv_layout.h`
+- `encodable_block/mixer/attention/{mod.rs, state.rs, indexer.rs}`
+- `backends/metal/kernel/attention/{prepare.metal, block_score.metal, matrix.metal, matrix_mxu.h, matrix_simd.h, vector.metal, kv_cache_update.metal, indexer_cache_update.metal}`
+- `backends/metal/kernel/{indexer.rs, attention/mod.rs}` + CPU mirrors in `backends/cpu/kernel/attention/`
+
+**Exact Requirements:**
+1. **FP8 (`E4M3`) QSA Indexer Keys:** Replace `int8_t` + `BF16` scale in `IndexerCache` (`indexer.rs`) and `prepare.metal` / `block_score.metal` with `F8E4M3` codes + 128-bit (`uint4`) loads + in-register ALU unpack + Split-K scoring across `HEAD_DIM` (supporting `NUM_HEADS=4, HEAD_DIM=128` for QSA).
+2. **KV Cache Formats:**
+   - **Qwen4 QSA:** Native **NVFP4** KV (`E2M1` packed nibbles + `F8E4M3` block-16 scales + global scale, using `common/microfloat.h`).
+   - **LFM3 Global Layers (>4K context):** **Asymmetric Hadamard KV** (WHT rotation + `K = Q8_0`, `V = Q3/Q4` scalar, keeping first and last global attention layers at `FP16`/`Q8_0`).
+3. **256 KiB Page-Blocked Head-Major Layout:**
+   - Change logical `KVShape` from 32-key block-major (`[key_block][kv_head]`) to `[kv_head][page_256kb][tok_in_page][head_dim]`.
+   - QSA: 256 exact 4-token blocks per 256 KiB page in NVFP4 (zero cross-page block splits).
+   - LFM3 SWA (`window = 256`): 2-page rolling map using Metal 4 MMU page unmapping (`MetalSparseBuffer`) so shader needs zero modulo arithmetic.
+   - Single-dispatch **Split-K FlashDecoding** (`num_splits = 16..32` saturating 20 Apple9 GPU cores) fusing `dequant(K) -> QK -> online softmax -> sparse dequant(V) -> AV` (skip V dequant when softmax weight `< eps`).
+- **Gate 2:** Parity tests at 64K & 256K simulated KV lengths, page-mapping latency check, and FP8 indexer decode benchmark.
+
+---
+
+### Phase 3: Unified Radix Prefix Cache + Tiered Async FP32 DeltaNet Checkpoints
+**Key files to add/modify (`crates/uzu-engine/src/`):**
+- New module `engine/radix_cache/` (`mod.rs`, `tree.rs`, `deltanet_checkpoints.rs`)
+- `encodable_block/mixer/{mod.rs, delta_net.rs, short_conv.rs, attention/state.rs}`
+- `encodable_block/stream_op/ngram_injection.rs`
+- `encodable_block/transformer.rs` (`TransformerState`) & `engine/language_model/state.rs` (`LanguageModelState`)
+
+**Exact Requirements:**
+1. **`SnapshotableMixerState` trait:** Implement `snapshot` / `restore` / `byte_size` on `DeltaNetState` (`ssm_state` + `conv_state`, `61.88 MiB` across 30 Qwen4 layers), `ShortConvState`, `AttentionState`, `NGramInjectionState`, `TransformerState`, `LanguageModelState`.
+2. **`UnifiedRadixCache`:** Content-hashed Radix tree sharing 256 KiB sparse KV pages across turns/sessions + longest-common-prefix matching in `LanguageModelStream`.
+3. **Tiered Async FP32 DeltaNet Checkpoint Ring:**
+   - Pin checkpoints automatically at: (a) **Anchor `C0`** (`System + Sorted Tools + Static Repo Map`, never evicted), (b) turn boundaries every 8K–16K tokens, (c) retry/branch junctions, (d) frontier.
+   - Keep **16 hot checkpoints in wired GPU memory (`0.97 GiB`)** via `MemoryGovernor` (`ModelRole::DeltaNetCheckpoints`).
+   - Stream cold checkpoints asynchronously through a **2-slot staging ring** (dedicated Metal blit/compute queue + `MTLSharedEvent`) to pageable host RAM outside the 42 GiB wired cap with zero prefill stall.
+- **Gate 3:** 20-turn 512K-equivalent coding session simulation with 3 mid-session tool-call retries verifying bit-exact state resumption from nearest checkpoint and `< 2.5 s` delta TTFT.
+
+---
+
+### Phase 4: LPT/ICB MoE, Async PLE 256 MiB Hot-Bigram LRU + P-Core Prefetch, & Zero-CPU-Roundtrip MTP `K=3`
+**Key files to add/modify (`crates/uzu-engine/src/`):**
+- `backends/metal/kernel/moe/{staged.rs, mega.rs, moe_staged.metal}`
+- `encodable_block/{per_layer_embedding.rs, embedding_table_disk.rs, stream_op/per_layer_embedding_injection.rs}`
+- `config/speculator/` & `speculators/mtp.rs` & `engine/language_model/stream/stream.rs`
+
+**Exact Requirements:**
+1. **MoE LPT + 4-Queue Metal ICB:** Sort `StagedChunk`s by token count descending (LPT) and encode expert dispatches into `MTLIndirectCommandBuffer` across 4 concurrent compute queues; benchmark against existing persistent `MoeMega`.
+2. **PLE NVMe `mmap` + 256 MiB Hot-Bigram LRU + P-Core Prefetch:**
+   - Add NVMe `mmap` (`MADV_RANDOM`) backing to `PerLayerEmbedding` / `EmbeddingTableDisk` alongside RAM-resident mode.
+   - Add a persistent **256 MiB DRAM hot-bigram LRU cache** (`ModelRole::PleCache`) overlapped behind Layers 0–1 on a dedicated P-core (`QOS_CLASS_USER_INITIATED`) thread synced via `MTLSharedEvent`.
+3. **MTP `blk.40` (`K=3`) + Zero-CPU-Roundtrip Speculative Loop:**
+   - Implement `MtpSpeculator` (`blk.40` draft head, `K=3`).
+   - Fuse **Draft `K=3` -> Batch-4 Trunk Verify -> GPU Rejection Sampling -> DeltaNet State Commit/Rollback** in a single Metal command stream without per-step CPU `copyout` / `trie::accept` bubbles.
+- **Gate 4:** Bit-for-bit greedy equivalence between MTP `K=3` and base decode (including rejected draft DeltaNet rollback) + throughput benchmarks.
+
+---
+
+### Phase 5: Dual-Model Agentic Server (`qwen4-coder` + `lfm3-sidecar`) & Auto-Compaction Middleware
+**Key files to modify/add (`crates/legacy/cli/src/server/`, `crates/legacy/nagare/`, `crates/legacy/hanashi/`, `crates/legacy/shoji/`, `crates/uzu-engine/src/engine/language_model/grammar/`):**
+1. **Multi-Model Server & Effort Aliases:**
+   - Support loading both `--model <qwen4>` and `--sidecar-model <lfm3>` (sharing `UzuLlmBackend::shared_engine`), routing `request.model` across `qwen4-coder-fast` (`/effort low`), `qwen4-coder` (`/effort high`), `qwen4-coder-deep` (`/effort xhigh`), and `lfm3-sidecar`.
+   - Decouple effort switching from mutating system message metadata so **switching effort never wipes the KV cache**.
+   - Add `max_thinking_tokens` cap (4K–8K default for `qwen4-coder`) forcing clean `</think>` closure before tool starvation.
+2. **GPU Arbitration & `xgrammar-rs` Caching:**
+   - Acquire `MemoryGovernor::arbiter().acquire_coder()` for `qwen4-coder` turns and `acquire_sidecar_async()` for `lfm3-sidecar` tasks.
+   - Cache compiled `xgrammar-rs` `GrammarCompiler` / `TokenizerInfo` across requests and enforce constrained JSON/tool-call decoding on large `write_file` payloads.
+3. **LFM3 Tool-Output Filter & Anchor `C0` Auto-Compactor:**
+   - Intercept raw tool outputs `> 2,000` tokens and route through `lfm3-sidecar` to extract paths, line numbers, failing assertions, and concise diffs before appending to `qwen4-coder`.
+   - When `MemoryGovernor::needs_compaction()` fires (`>= 38.5 GiB` high watermark), `lfm3-sidecar` summarizes completed episodes into `SESSION_STATE.md`, then `qwen4-coder` **rewinds to Anchor `C0`** (`< 5 ms`), unmaps freed sparse KV pages, and appends the summary.
+- **Gate 5:** Continuous multi-hour dual-model co-resident soak test (`256K -> 768K`), `< 38.5 GiB` wired GPU memory, `0` swap, zero tool-parser hangs.
+
+---
+
+## 4. Copy-Paste Prompt for Next Session
+
+> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phase 0 (Gate 0) and Phase 1 (Gate 1) are complete and verified on Metal 4 + CPU. Begin implementing Phase 2 (FP8 Indexer keys, NVFP4 / Asymmetric WHT KV, and 256 KiB page-blocked head-major sparse KV + Split-K), keeping all docs under `docs/m4-coder/` updated after each gate.

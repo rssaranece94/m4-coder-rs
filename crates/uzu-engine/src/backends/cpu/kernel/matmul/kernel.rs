@@ -2,7 +2,10 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CpuBuffer, Kernels,
-            gpu_types::{hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, quantization::QuantizationMode},
+            gpu_types::{
+                hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE, microfloat::MicrofloatFormat,
+                quantization::QuantizationMode,
+            },
             kernel::{
                 ActivationTransform, TensorAddBiasKernel,
                 matmul::{Int8CodeLayout, MatmulA, MatmulArguments, MatmulKernel, MatmulOutput},
@@ -15,7 +18,7 @@ use crate::{
             context::CpuContext,
             kernel::matmul::{
                 MatmulCpuError,
-                reference::{WeightData, load, store},
+                reference::{WeightData, e4m3_to_f32, e8m0_to_f32, fp4_to_f32, load, store},
             },
         },
     },
@@ -298,8 +301,49 @@ impl MatmulKernel for MatmulCpuKernel {
                                     };
                                     scale * quantized_value + bias_term
                                 },
+                                WeightData::Microfloat {
+                                    codes,
+                                    scales,
+                                    format,
+                                    group_size,
+                                    ..
+                                } => {
+                                    let scale_byte =
+                                        *scales.as_ptr().add(b_col * k_u.div_ceil(*group_size) + inner / *group_size);
+                                    match format {
+                                        MicrofloatFormat::Nvfp4 => {
+                                            let byte = *codes.as_ptr().add(b_col * k_u.div_ceil(2) + inner / 2);
+                                            let nibble = if inner.is_multiple_of(2) {
+                                                byte & 0x0F
+                                            } else {
+                                                byte >> 4
+                                            };
+                                            fp4_to_f32(nibble) * e4m3_to_f32(scale_byte)
+                                        },
+                                        MicrofloatFormat::Mxfp4 => {
+                                            let byte = *codes.as_ptr().add(b_col * k_u.div_ceil(2) + inner / 2);
+                                            let nibble = if inner.is_multiple_of(2) {
+                                                byte & 0x0F
+                                            } else {
+                                                byte >> 4
+                                            };
+                                            fp4_to_f32(nibble) * e8m0_to_f32(scale_byte)
+                                        },
+                                        MicrofloatFormat::Mxfp8 => {
+                                            let code_byte = *codes.as_ptr().add(b_col * k_u + inner);
+                                            e4m3_to_f32(code_byte) * e8m0_to_f32(scale_byte)
+                                        },
+                                    }
+                                },
                             };
                             accumulator += a_value * b_value;
+                        }
+                        if let WeightData::Microfloat {
+                            global_scale: Some(gs),
+                            ..
+                        } = &weight_data
+                        {
+                            accumulator *= *gs.as_ptr();
                         }
 
                         let output_index = row * row_stride + col;

@@ -22,6 +22,7 @@ use crate::{
                 gemv::{GemvKernel, GemvSpecialization, GemvTile},
                 layout,
                 matmul_dispatch::MatmulDispatch,
+                microfloat::MicrofloatKernel,
                 weight_block_k,
             },
         },
@@ -32,6 +33,7 @@ use crate::{
 pub struct MatmulMetalKernel {
     gemv: GemvKernel,
     pub gemm: GemmKernel,
+    microfloat: MicrofloatKernel,
     weights_data_type: DataType,
     input_data_type: DataType,
     output_data_type: DataType,
@@ -179,10 +181,12 @@ impl MatmulKernel for MatmulMetalKernel {
 
         let gemm = GemmKernel::new(weights_data_type, input_data_type, output_data_type);
         let gemv = GemvKernel::new(weights_data_type, input_data_type, output_data_type);
+        let microfloat = MicrofloatKernel::new(weights_data_type, input_data_type, output_data_type);
 
         Ok(Self {
             gemv,
             gemm,
+            microfloat,
             weights_data_type,
             input_data_type,
             output_data_type,
@@ -308,6 +312,9 @@ impl MatmulKernel for MatmulMetalKernel {
         >,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), Self::Error> {
+        if matches!(arguments.b, crate::backends::common::kernel::matmul::MatmulB::Microfloat(_)) {
+            return self.microfloat.encode(arguments, command_buffer);
+        }
         let shape = MatmulShape::from_arguments(&arguments);
         let plan = match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
             MatmulDispatch::Gemv(gemv) => {

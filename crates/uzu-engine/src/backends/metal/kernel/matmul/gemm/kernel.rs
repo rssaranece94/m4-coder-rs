@@ -195,6 +195,9 @@ impl GemmKernel {
                 }
                 self.trellis.encode_plan(arguments, plan, command_buffer)
             },
+            MatmulB::Microfloat(_) => Err(MatmulMetalError::UnsupportedLayout {
+                path: "Gemm",
+            }),
         }
     }
 

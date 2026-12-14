@@ -87,7 +87,10 @@ impl<B: Backend> LinearMatmul<B> {
         let matrix =
             WeightMatrix::load(None, output_dim, input_dim, weights_data_type, spec, Layout::OutputInput, weights_tree)
                 .await?;
-        if output_hadamard_factors.is_some() && matrix.matmul_b().quantized().is_none() {
+        if output_hadamard_factors.is_some()
+            && matrix.matmul_b().quantized().is_none()
+            && matrix.matmul_b().microfloat().is_none()
+        {
             return Err(LinearMatmulError::UnsupportedConfiguration(
                 "fused output-hadamard factors require quantized weights".into(),
             ));
@@ -193,6 +196,7 @@ impl<B: Backend> LinearMatmul<B> {
             b_leading_dimension: None,
             b_prologue: b.b_prologue(),
             b_is_trellis: b.is_trellis(),
+            b_microfloat: b.microfloat_format(),
             b_bits: b.bits_per_b(),
             b_group_size: b.group_size(),
             signed_codes: b.signed_codes(),

@@ -5,13 +5,15 @@ use crate::{
     backends::common::{
         Backend,
         gpu_types::{
-            quantization::QuantizationMode, quantization_method::QuantizationMethod, trellis::TrellisCodebook,
+            microfloat::MicrofloatFormat, quantization::QuantizationMode, quantization_method::QuantizationMethod,
+            trellis::TrellisCodebook,
         },
         kernel::matmul::{
-            MatmulB, QuantParams, QuantParamsLayout, QuantizedB, QuantizedCorrection, TrellisFormat, WeightsLayout,
+            MatmulB, MicrofloatB, QuantParams, QuantParamsLayout, QuantizedB, QuantizedCorrection, TrellisFormat,
+            WeightsLayout,
         },
     },
-    config::weight_matrix::{AnyWeightMatrixSpec, Layout},
+    config::weight_matrix::{AnyWeightMatrixSpec, Layout, microfloat_spec::MicrofloatScaleMode},
     data_type::DataType,
     safetensors::{ParameterLoaderError, ParameterTree},
 };
@@ -40,6 +42,13 @@ enum WeightEncoding<B: Backend> {
         mode: QuantizationMode,
         group_size: u32,
         signed_codes: bool,
+        weights_layout: WeightsLayout<B>,
+    },
+    Microfloat {
+        scales: B::GlobalGpuBuffer,
+        global_scale: Option<B::GlobalGpuBuffer>,
+        format: MicrofloatFormat,
+        group_size: u32,
         weights_layout: WeightsLayout<B>,
     },
     Trellis {
@@ -98,6 +107,55 @@ impl<B: Backend> WeightMatrix<B> {
                         row_scales,
                         codebook: spec.codebook,
                         format,
+                    },
+                });
+            },
+            AnyWeightMatrixSpec::MicrofloatSpec(spec) => {
+                if spec.layout != Layout::OutputInput || required_layout != Layout::OutputInput {
+                    return Err(WeightMatrixError::UnsupportedConfiguration(format!(
+                        "Microfloat requires OutputInput layout, got stored={:?}, requested={required_layout:?}",
+                        spec.layout
+                    )));
+                }
+                let (format, packing_divisor, weight_dtype, scale_dtype, needs_global_scale) =
+                    match (&spec.scale_mode, spec.bits, spec.group_size) {
+                        (MicrofloatScaleMode::Nvfp4, 4, 16) => {
+                            (MicrofloatFormat::Nvfp4, 2u32, DataType::U8, DataType::F8E4M3, true)
+                        },
+                        (MicrofloatScaleMode::Mxfp4, 4, 32) => {
+                            (MicrofloatFormat::Mxfp4, 2u32, DataType::U8, DataType::U8, false)
+                        },
+                        (MicrofloatScaleMode::Mxfp8, 8, 32) => {
+                            (MicrofloatFormat::Mxfp8, 1u32, DataType::F8E4M3, DataType::U8, false)
+                        },
+                        _ => {
+                            return Err(WeightMatrixError::UnsupportedConfiguration(format!("{spec:?}")));
+                        },
+                    };
+                if !input_dim.is_multiple_of(spec.group_size) {
+                    return Err(WeightMatrixError::UnsupportedConfiguration(format!(
+                        "input_dim {input_dim} must be divisible by microfloat group_size {}",
+                        spec.group_size
+                    )));
+                }
+                let weight_shape = [mixture_dim.as_slice(), &[output_dim, input_dim / packing_divisor]].concat();
+                let values = tree.read_buffer("weights", &weight_shape, weight_dtype).await?;
+                let scale_shape = [mixture_dim.as_slice(), &[output_dim, input_dim / spec.group_size]].concat();
+                let scales = tree.read_buffer("scales", &scale_shape, scale_dtype).await?;
+                let global_scale = if needs_global_scale {
+                    let global_shape = [mixture_dim.as_slice(), &[1]].concat();
+                    Some(tree.read_buffer("global_scale", &global_shape, DataType::F32).await?)
+                } else {
+                    None
+                };
+                return Ok(Self {
+                    values,
+                    encoding: WeightEncoding::Microfloat {
+                        scales,
+                        global_scale,
+                        format,
+                        group_size: spec.group_size,
+                        weights_layout: Default::default(),
                     },
                 });
             },
@@ -212,6 +270,20 @@ impl<B: Backend> WeightMatrix<B> {
                 signed_codes: *signed_codes,
                 weights_layout: *weights_layout,
             }),
+            WeightEncoding::Microfloat {
+                scales,
+                global_scale,
+                format,
+                group_size,
+                weights_layout,
+            } => MatmulB::Microfloat(MicrofloatB {
+                codes: &self.values,
+                scales,
+                global_scale: global_scale.as_ref(),
+                format: *format,
+                group_size: *group_size,
+                weights_layout: *weights_layout,
+            }),
             WeightEncoding::Trellis {
                 row_scales,
                 codebook,
@@ -251,7 +323,10 @@ impl<B: Backend> WeightMatrix<B> {
                 (*weights_layout, *signed_codes) = optimize(&mut self.values)?;
                 Ok(())
             },
-            WeightEncoding::Trellis {
+            WeightEncoding::Microfloat {
+                ..
+            }
+            | WeightEncoding::Trellis {
                 ..
             } => Ok(()),
         }

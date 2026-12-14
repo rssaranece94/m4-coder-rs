@@ -178,6 +178,29 @@ fn test_edge_small<T: DataTypeRepr + Float + Debug + Display>() {
     });
 }
 
+fn test_kernel_7<T: DataTypeRepr + Float + Debug + Display>() {
+    let eps = if matches!(T::data_type(), DataType::F16 | DataType::BF16) {
+        0.02f32
+    } else {
+        1e-5
+    };
+    for suffix_len in [3, 8] {
+        let (input, expected) = get_input::<T>(64, 6, suffix_len);
+        for_each_non_cpu_backend!(|B| {
+            let output = get_output::<T, B>(&input);
+            assert_eq_float::<T>(
+                &expected,
+                &output,
+                eps,
+                &format!(
+                    "ShortConvPack kernel_size=7 (state_stride=6, suffix_len={suffix_len}) failed for backend {}",
+                    std::any::type_name::<B>()
+                ),
+            );
+        });
+    }
+}
+
 // basic tests
 #[uzu_test]
 fn test_basic_f32() {
@@ -240,4 +263,20 @@ fn test_edge_small_f16() {
 #[uzu_test]
 fn test_edge_small_bf16() {
     test_edge_small::<bf16>();
+}
+
+// LFM3 conv_L_cache = 7 (state_stride = 6)
+#[uzu_test]
+fn test_kernel_7_f32() {
+    test_kernel_7::<f32>();
+}
+
+#[uzu_test]
+fn test_kernel_7_f16() {
+    test_kernel_7::<f16>();
+}
+
+#[uzu_test]
+fn test_kernel_7_bf16() {
+    test_kernel_7::<bf16>();
 }

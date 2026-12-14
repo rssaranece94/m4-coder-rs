@@ -367,7 +367,7 @@ impl GemvKernel {
                 ..
             } => b,
             MatmulB::Quantized(quantized) => quantized.codes,
-            MatmulB::Trellis {
+            MatmulB::Microfloat(_) | MatmulB::Trellis {
                 ..
             } => {
                 return Err(MatmulMetalError::UnsupportedLayout {

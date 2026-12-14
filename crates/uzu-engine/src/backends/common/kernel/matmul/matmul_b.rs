@@ -2,7 +2,10 @@ use super::{QuantParams, QuantParamsLayout, WeightsLayout};
 use crate::{
     backends::common::{
         BufferRef,
-        gpu_types::{gemm::GemmBPrologueKind, quantization::QuantizationMode, trellis::TrellisCodebook},
+        gpu_types::{
+            gemm::GemmBPrologueKind, microfloat::MicrofloatFormat, quantization::QuantizationMode,
+            trellis::TrellisCodebook,
+        },
     },
     data_type::DataType,
 };
@@ -37,12 +40,33 @@ pub enum MatmulB<TB: BufferRef> {
         weights_layout: WeightsLayout<TB::Backend>,
     },
     Quantized(QuantizedB<TB>),
+    Microfloat(MicrofloatB<TB>),
     Trellis {
         codes: TB,
         row_scales: TB,
         codebook: TrellisCodebook,
         format: TrellisFormat,
     },
+}
+
+/// Microfloat-encoded right-hand weight operand for matmul (`NVFP4`, `MXFP4`, `MXFP8`).
+pub struct MicrofloatB<TB: BufferRef> {
+    pub codes: TB,
+    pub scales: TB,
+    pub global_scale: Option<TB>,
+    pub format: MicrofloatFormat,
+    pub group_size: u32,
+    pub weights_layout: WeightsLayout<TB::Backend>,
+}
+
+impl<TB: BufferRef> MicrofloatB<TB> {
+    /// Bit width of each stored weight code element.
+    pub fn bits(&self) -> u32 {
+        match self.format {
+            MicrofloatFormat::Nvfp4 | MicrofloatFormat::Mxfp4 => 4,
+            MicrofloatFormat::Mxfp8 => 8,
+        }
+    }
 }
 
 pub struct QuantizedB<TB: BufferRef> {
@@ -125,11 +149,23 @@ impl<TB: BufferRef> MatmulB<TB> {
         matches!(self, Self::Trellis { .. })
     }
 
+    pub fn microfloat(&self) -> Option<&MicrofloatB<TB>> {
+        match self {
+            Self::Microfloat(microfloat) => Some(microfloat),
+            _ => None,
+        }
+    }
+
+    pub fn microfloat_format(&self) -> Option<MicrofloatFormat> {
+        self.microfloat().map(|microfloat| microfloat.format)
+    }
+
     pub fn quantized(&self) -> Option<&QuantizedB<TB>> {
         match self {
             Self::FullPrecision {
                 ..
             }
+            | Self::Microfloat(_)
             | Self::Trellis {
                 ..
             } => None,
@@ -142,11 +178,29 @@ impl<TB: BufferRef> MatmulB<TB> {
     }
 
     pub fn bits_per_b(&self) -> Option<u32> {
-        self.quantized().map(QuantizedB::bits)
+        match self {
+            Self::Quantized(quantized) => Some(quantized.bits()),
+            Self::Microfloat(microfloat) => Some(microfloat.bits()),
+            Self::FullPrecision {
+                ..
+            }
+            | Self::Trellis {
+                ..
+            } => None,
+        }
     }
 
     pub fn group_size(&self) -> Option<u32> {
-        self.quantized().map(|quantized| quantized.group_size)
+        match self {
+            Self::Quantized(quantized) => Some(quantized.group_size),
+            Self::Microfloat(microfloat) => Some(microfloat.group_size),
+            Self::FullPrecision {
+                ..
+            }
+            | Self::Trellis {
+                ..
+            } => None,
+        }
     }
 
     pub fn signed_codes(&self) -> bool {
@@ -160,6 +214,7 @@ impl<TB: BufferRef> MatmulB<TB> {
                 ..
             } => *weights_layout,
             Self::Quantized(quantized) => quantized.weights_layout,
+            Self::Microfloat(microfloat) => microfloat.weights_layout,
             Self::Trellis {
                 ..
             } => Default::default(),

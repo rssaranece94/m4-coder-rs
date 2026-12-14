@@ -35,6 +35,7 @@ use uzu_engine::{
 };
 
 use crate::engine::bridge::{
+    backend::shared_engine,
     chat_token_state::UzuChatTokenBackendInstanceState,
     helpers::{
         error_to_stream_output, get_grammar, get_max_context_length, get_sampling_method,
@@ -55,11 +56,21 @@ pub struct UzuChatTokenBackendInstance<B: Backend> {
 }
 
 impl<B: Backend> UzuChatTokenBackendInstance<B> {
+    /// Loads a chat-token model instance using the process-wide shared [`Engine<B>`].
     pub async fn new(
         model_path: String,
         config: ChatConfig,
     ) -> Result<Self, ShojiBackendError> {
-        let engine = Engine::<B>::new().await.map_err(|err| err.to_string())?;
+        let engine = shared_engine::<B>().await?;
+        Self::new_with_engine(engine, model_path, config).await
+    }
+
+    /// Loads a chat-token model instance backed by an explicit [`Engine<B>`].
+    pub async fn new_with_engine(
+        engine: Arc<Engine<B>>,
+        model_path: String,
+        config: ChatConfig,
+    ) -> Result<Self, ShojiBackendError> {
         let model_path = PathBuf::from(model_path);
         let model = engine.load_language_model(&model_path).await.map_err(|err| err.to_string())?;
 
@@ -84,6 +95,12 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
             max_context_length,
             sampling_defaults,
         })
+    }
+
+    /// Returns the underlying shared [`Engine<B>`] for this backend instance.
+    #[allow(dead_code)]
+    pub fn engine(&self) -> &Arc<Engine<B>> {
+        &self.engine
     }
 }
 

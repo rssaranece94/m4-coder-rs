@@ -262,6 +262,15 @@ fn test_edge_small<T: DataTypeRepr + Float + Debug + Display>() {
     }
 }
 
+fn test_kernel_7<T: DataTypeRepr + Float + Debug + Display>() {
+    for suffix_len in [3, 16] {
+        for has_bias in [false, true] {
+            let (input, expected_out, expected_state) = get_test_data_basic::<T>(64, suffix_len, 7, has_bias);
+            test_internal(&input, &expected_out, &expected_state);
+        }
+    }
+}
+
 // basic tests
 #[uzu_test]
 fn test_basic_f32() {
@@ -324,4 +333,20 @@ fn test_edge_small_f16() {
 #[uzu_test]
 fn test_edge_small_bf16() {
     test_edge_small::<bf16>();
+}
+
+// LFM3 conv_L_cache = 7
+#[uzu_test]
+fn test_kernel_7_f32() {
+    test_kernel_7::<f32>();
+}
+
+#[uzu_test]
+fn test_kernel_7_f16() {
+    test_kernel_7::<f16>();
+}
+
+#[uzu_test]
+fn test_kernel_7_bf16() {
+    test_kernel_7::<bf16>();
 }

@@ -7,6 +7,7 @@ use crate::config::weight_matrix::Layout;
 pub enum MicrofloatScaleMode {
     Nvfp4,
     Mxfp4,
+    Mxfp8,
 }
 
 #[uzu_config(super::WeightMatrixSpec)]

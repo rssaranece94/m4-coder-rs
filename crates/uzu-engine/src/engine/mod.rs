@@ -10,15 +10,18 @@ use crate::{
     },
     config::{model::AnyModelConfig, token_mixer::AnyTokenMixerConfig},
     encodable_block::sampling::SamplingMethod,
+    engine::governor::{MemoryGovernor, MemoryGovernorConfig},
 };
 
 pub mod classifier_model;
 pub mod decision_model;
+pub mod governor;
 pub mod language_model;
 
 pub struct Engine<B: Backend> {
     _capture_span: Option<CaptureMatcherSpan>,
     context: Arc<B::Context>,
+    governor: Arc<MemoryGovernor>,
 }
 
 #[derive(Debug, Error)]
@@ -30,18 +33,45 @@ pub enum EngineNewError<B: Backend> {
 }
 
 impl<B: Backend> Engine<B> {
+    /// Creates an [`Engine`] using [`MemoryGovernorConfig::from_host_or_default`].
     pub async fn new() -> Result<Arc<Self>, EngineNewError<B>> {
+        Self::with_governor_config(MemoryGovernorConfig::from_host_or_default()).await
+    }
+
+    /// Creates an [`Engine`] with an explicit [`MemoryGovernorConfig`] and attaches
+    /// a live backend memory probe backed by [`Context::current_memory_usage`].
+    pub async fn with_governor_config(config: MemoryGovernorConfig) -> Result<Arc<Self>, EngineNewError<B>> {
         let context = <B::Context as Context>::new().await.map_err(EngineNewError::Backend)?;
         let capture_span = CAPTURE_MATCHER.capture::<B>(&context, "")?;
+        let governor = MemoryGovernor::new(config);
+        let weak_context = Arc::downgrade(&context);
+        governor.attach_backend_probe(Arc::new(move || weak_context.upgrade().and_then(|ctx| ctx.current_memory_usage())));
 
         Ok(Arc::new(Self {
             _capture_span: capture_span,
             context,
+            governor,
         }))
     }
 
+    /// Returns the engine's process-shared [`MemoryGovernor`].
+    pub fn governor(&self) -> &Arc<MemoryGovernor> {
+        &self.governor
+    }
+
+    /// Returns the engine's backend execution [`Context`].
+    pub fn context(&self) -> &Arc<B::Context> {
+        &self.context
+    }
+
+    /// Returns peak backend memory usage in bytes, if reported by the context.
     pub fn peak_memory_usage(&self) -> Option<usize> {
         self.context.peak_memory_usage()
+    }
+
+    /// Returns current backend memory usage in bytes, if reported by the context.
+    pub fn current_memory_usage(&self) -> Option<usize> {
+        self.context.current_memory_usage()
     }
 }
 
