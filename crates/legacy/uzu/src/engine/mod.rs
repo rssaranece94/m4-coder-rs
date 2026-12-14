@@ -426,13 +426,13 @@ impl Engine {
         unique_model(&reference, listed.into_iter().chain(by_path))
     }
 
-    /// The model in the directory at `path`, which the caller keeps in place while using it.
+    /// The model in the directory or Ollama manifest file at `path`, which the caller keeps in place while using it.
     #[bindings::export(Method)]
     pub async fn model_by_path(
         &self,
         path: String,
     ) -> Result<Option<Model>, EngineError> {
-        if !kiban::fs::asyn::is_dir(&path).await {
+        if !kiban::fs::asyn::is_dir(&path).await && !kiban::fs::asyn::is_file(&path).await {
             return Ok(None);
         }
         let backend = UzuLlmBackend::new();
@@ -572,6 +572,11 @@ impl Engine {
 }
 
 impl Engine {
+    /// Returns the process-shared [`MemoryGovernor`] for GPU arbitration and memory watermark telemetry.
+    pub async fn shared_governor(&self) -> Option<Arc<uzu_engine::engine::governor::MemoryGovernor>> {
+        UzuLlmBackend::shared_governor().await.ok()
+    }
+
     /// Download state changes of every model, keyed by model identifier.
     /// The stream ends at once when the engine has no managed storage.
     pub fn storage_subscribe(&self) -> BroadcastStream<(ModelIdentifier, DownloadState)> {

@@ -152,7 +152,11 @@ Phases 0–4 (Gates 0–4), Pre-Phase-5, and **Phase 5A** are complete.
    - Unit suites: `gdn::` (`21 passed, 1 ignored`), `embedding_table_disk` (`8 passed`), `microfloat_matmul` (`57 passed`), `lfm3_qwen4_parity` (`2 passed`).
 
 #### Next Steps
-1. **Execute & Verify Phase 5B** (`crates/legacy/cli/src/server/`: dual-model `--model <qwen4>` + `--sidecar-model <lfm3>`, `qwen4-coder-fast` / `qwen4-coder` / `qwen4-coder-deep` / `lfm3-sidecar`, effort switch without KV wipe, `max_thinking_tokens` cap, `GpuPriorityArbiter`, schema-hashed `xgrammar-rs` grammar cache) -> verify & commit.
+1. **Phase 5B COMPLETE (2026-12-13):**
+   - `crates/uzu-engine/src/engine/language_model/grammar/grammar.rs`: Bounded schema-hashed `GrammarCompileCache` (`TokenizerInfo` + `GrammarCompiler` + `CompiledGrammar` cache + `grammar_cache_stats()`) -> `grammar` (`13/13`).
+   - `crates/uzu-engine/src/engine/language_model/stream/{mod.rs, stream.rs}` + `shoji/reply/config.rs` + `uzu/bridge/chat_token_backend.rs`: Added `max_thinking_tokens` + `ThinkingGuard` forcing `</think>` bitmask at cap -> `thinking_guard` (`1/1`).
+   - `crates/uzu-engine/src/engine/mod.rs` + `uzu/{engine/mod.rs, engine/bridge/backend.rs, registry/local/mod.rs}`: Enabled `.is_file()` Ollama manifests in `Engine::model_by_path` / `LocalRegistry` with `HanashiConfig::Qwen4` / `Lfm25Instruct` encoding synthesis + `shared_governor()`.
+   - `crates/legacy/cli/src/{main.rs, server/{state.rs, models.rs, runner.rs, chat_completions.rs}}`: Added `--sidecar-model`, `/v1/models` route aliases (`qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, `lfm3-sidecar`), `GpuPriorityArbiter` coder > sidecar preemption, and `align_messages_preserving_prefix_effort` -> `cli` (`91/91`, 1 ignored, zero warnings).
 2. **Execute & Verify Phase 5C** (LFM3 `>2K`-token tool-output pre-filter, `MemoryGovernor` `38.5 GiB` high watermark -> LFM3 episode summarization -> `< 5 ms` `Anchor C0` rewind -> Metal 4 sparse KV page unmap, `256K -> 512K` coding soak test -> **Gate 5**) -> update docs & commit.
 
 ---

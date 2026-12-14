@@ -101,6 +101,17 @@ impl BackendSelection for DecisionInstanceSelection {
     }
 }
 
+struct SharedGovernorSelection;
+
+impl BackendSelection for SharedGovernorSelection {
+    type Output = Arc<uzu_engine::engine::governor::MemoryGovernor>;
+    type Error = BackendError;
+
+    async fn select<B: Backend>(self) -> Result<Self::Output, Self::Error> {
+        Ok(Arc::clone(shared_engine::<B>().await?.governor()))
+    }
+}
+
 pub struct UzuLlmBackend;
 
 impl UzuLlmBackend {
@@ -111,6 +122,11 @@ impl UzuLlmBackend {
     /// Returns the process-wide shared [`Engine<B>`] used by [`UzuLlmBackend`] instances.
     pub async fn shared_engine<B: Backend>() -> Result<Arc<Engine<B>>, BackendError> {
         shared_engine::<B>().await
+    }
+
+    /// Returns the active [`MemoryGovernor`] shared across co-resident backend instances.
+    pub async fn shared_governor() -> Result<Arc<uzu_engine::engine::governor::MemoryGovernor>, BackendError> {
+        select_backend(SharedGovernorSelection, BackendError::from("Unable to open any backend")).await
     }
 }
 

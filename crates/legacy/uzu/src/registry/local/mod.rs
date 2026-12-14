@@ -12,7 +12,7 @@ use shoji::{
         model::{Model, ModelAccessibility, ModelSource, ModelSpecialization},
     },
 };
-use uzu_engine::engine::{ModelType, resolve_model_type};
+use uzu_engine::engine::{ModelType, ollama_manifest_model_type, resolve_model_type};
 
 use crate::registry::RegistryError;
 
@@ -55,7 +55,7 @@ impl RegistryTrait for Registry {
     fn models(&self) -> Pin<Box<dyn Future<Output = Result<Vec<Model>, RegistryError>> + Send + '_>> {
         Box::pin(MakeSendFuture::new(async {
             let path = Path::new(&self.config.path);
-            if fs::is_file(path.join("config.json")).await {
+            if fs::is_file(path).await || fs::is_file(path.join("config.json")).await {
                 return Ok(vec![self.model(path).await?]);
             }
 
@@ -122,6 +122,21 @@ impl Registry {
 }
 
 async fn load_encoding(model_path: &Path) -> Option<Value> {
+    if fs::is_file(model_path).await {
+        let model_type = ollama_manifest_model_type(model_path).ok()?;
+        let name = if model_type.starts_with("qwen4") {
+            "qwen4"
+        } else if model_type.starts_with("lfm3") {
+            "lfm2.5-instruct"
+        } else {
+            return None;
+        };
+        let value = Value::from(serde_json::json!({
+            "type": "hanashi",
+            "name": name,
+        }));
+        return EncodingConfig::select(&[value]);
+    }
     let Ok(text) = fs::read_to_string(model_path.join("encoding.json")).await else {
         return None;
     };

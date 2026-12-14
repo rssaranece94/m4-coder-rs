@@ -93,7 +93,24 @@ pub enum ResolveModelTypeError {
     UnableToDeserializeConfig(#[from] serde_json::Error),
 }
 
+pub fn ollama_manifest_model_type(model_path: &Path) -> std::io::Result<String> {
+    let manifest = crate::safetensors_ollama::OllamaManifest::open(model_path, None)?;
+    let bytes = manifest.read_json_bytes("config.json")?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(val["model_type"].as_str().unwrap_or_default().to_string())
+}
+
 pub async fn resolve_model_type(model_path: &Path) -> Result<ModelType, ResolveModelTypeError> {
+    if model_path.is_file() {
+        let manifest = crate::safetensors_ollama::OllamaManifest::open(model_path, None)?;
+        let bytes = manifest.read_json_bytes("config.json")?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let supports_vision = val.get("vision_config").is_some_and(|v| !v.is_null());
+        return Ok(ModelType::LanguageModel {
+            supports_vision,
+        });
+    }
     Ok(match read_model_config(model_path).await? {
         AnyModelConfig::LanguageModelConfig(config) => ModelType::LanguageModel {
             supports_vision: config.vision_config.is_some(),

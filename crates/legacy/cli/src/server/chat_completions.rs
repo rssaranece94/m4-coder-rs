@@ -25,6 +25,7 @@ use uzu::{
         },
     },
 };
+use uzu_engine::engine::governor::GpuPriorityArbiter;
 
 use crate::{
     common::thinking::ThinkingSupport,
@@ -42,10 +43,111 @@ use crate::{
     },
 };
 
-pub struct ChatState {
+pub(crate) const CODER_FAST_MODEL: &str = "qwen4-coder-fast";
+pub(crate) const CODER_DEFAULT_MODEL: &str = "qwen4-coder";
+pub(crate) const CODER_DEEP_MODEL: &str = "qwen4-coder-deep";
+pub(crate) const SIDECAR_MODEL_ALIAS: &str = "lfm3-sidecar";
+
+pub struct ChatModelSession {
+    pub model_name: String,
     pub session: Arc<Mutex<ChatSession>>,
     pub thinking_support: ThinkingSupport,
     pub prefix_cache: bool,
+}
+
+pub struct ChatState {
+    pub coder: ChatModelSession,
+    pub sidecar: Option<ChatModelSession>,
+    pub arbiter: Option<GpuPriorityArbiter>,
+}
+
+struct ResolvedRoute<'a> {
+    target: &'a ChatModelSession,
+    response_model: String,
+    default_effort: Option<ReasoningEffort>,
+    default_thinking_budget: Option<u32>,
+    is_sidecar: bool,
+}
+
+fn thinking_budget_for_effort(effort: ReasoningEffort) -> Option<u32> {
+    match effort {
+        ReasoningEffort::Disabled => Some(0),
+        ReasoningEffort::Low => Some(1024),
+        ReasoningEffort::Medium => Some(3072),
+        ReasoningEffort::Default | ReasoningEffort::High => Some(6144),
+        ReasoningEffort::XHigh => Some(16384),
+    }
+}
+
+fn supports_thinking(support: ThinkingSupport) -> bool {
+    !matches!(support, ThinkingSupport::Unsupported)
+}
+
+fn resolve_route<'a>(
+    requested_model: Option<&str>,
+    chat: &'a ChatState,
+) -> Result<ResolvedRoute<'a>, (&'static str, String)> {
+    match requested_model {
+        Some(SIDECAR_MODEL_ALIAS) => match &chat.sidecar {
+            Some(sidecar) => Ok(ResolvedRoute {
+                target: sidecar,
+                response_model: SIDECAR_MODEL_ALIAS.to_string(),
+                default_effort: None,
+                default_thinking_budget: None,
+                is_sidecar: true,
+            }),
+            None => Err((
+                "model_not_found",
+                "lfm3-sidecar requested but no --sidecar-model is loaded".to_string(),
+            )),
+        },
+        Some(name) if chat.sidecar.as_ref().is_some_and(|sidecar| sidecar.model_name == name) => {
+            let sidecar = chat.sidecar.as_ref().unwrap();
+            Ok(ResolvedRoute {
+                target: sidecar,
+                response_model: sidecar.model_name.clone(),
+                default_effort: None,
+                default_thinking_budget: None,
+                is_sidecar: true,
+            })
+        },
+        Some(CODER_FAST_MODEL) => Ok(ResolvedRoute {
+            target: &chat.coder,
+            response_model: CODER_FAST_MODEL.to_string(),
+            default_effort: supports_thinking(chat.coder.thinking_support).then_some(ReasoningEffort::Low),
+            default_thinking_budget: supports_thinking(chat.coder.thinking_support).then_some(1024),
+            is_sidecar: false,
+        }),
+        Some(CODER_DEFAULT_MODEL) => Ok(ResolvedRoute {
+            target: &chat.coder,
+            response_model: CODER_DEFAULT_MODEL.to_string(),
+            default_effort: supports_thinking(chat.coder.thinking_support).then_some(ReasoningEffort::High),
+            default_thinking_budget: supports_thinking(chat.coder.thinking_support).then_some(6144),
+            is_sidecar: false,
+        }),
+        Some(CODER_DEEP_MODEL) => Ok(ResolvedRoute {
+            target: &chat.coder,
+            response_model: CODER_DEEP_MODEL.to_string(),
+            default_effort: supports_thinking(chat.coder.thinking_support).then_some(ReasoningEffort::XHigh),
+            default_thinking_budget: supports_thinking(chat.coder.thinking_support).then_some(16384),
+            is_sidecar: false,
+        }),
+        None => Ok(ResolvedRoute {
+            target: &chat.coder,
+            response_model: chat.coder.model_name.clone(),
+            default_effort: None,
+            default_thinking_budget: supports_thinking(chat.coder.thinking_support).then_some(6144),
+            is_sidecar: false,
+        }),
+        Some(name) if name == chat.coder.model_name => Ok(ResolvedRoute {
+            target: &chat.coder,
+            response_model: chat.coder.model_name.clone(),
+            default_effort: None,
+            default_thinking_budget: supports_thinking(chat.coder.thinking_support).then_some(6144),
+            is_sidecar: false,
+        }),
+        Some(unknown) => Err(("model_not_found", format!("Model '{unknown}' is not loaded on this server"))),
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -123,8 +225,9 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub chat_template_kwargs: Option<serde_json::Value>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub max_thinking_tokens: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -452,6 +555,14 @@ pub(crate) fn build_messages(
     request: &ChatCompletionRequest,
     thinking_support: ThinkingSupport,
 ) -> Result<Vec<ChatMessage>, MessageBuildError> {
+    build_messages_with_default_effort(request, thinking_support, None)
+}
+
+fn build_messages_with_default_effort(
+    request: &ChatCompletionRequest,
+    thinking_support: ThinkingSupport,
+    route_default_effort: Option<ReasoningEffort>,
+) -> Result<Vec<ChatMessage>, MessageBuildError> {
     let tools =
         choose_tools(request.tools.as_deref(), request.tool_choice.as_ref()).map_err(MessageBuildError::ToolChoice)?;
     if let Some(message) = request.messages.iter().find(|message| message.has_image() && message.role != "user") {
@@ -462,7 +573,11 @@ pub(crate) fn build_messages(
     }
 
     let mut messages = to_chat_messages(&request.messages);
-    if let Some((effort, source)) = requested_reasoning_effort(request)? {
+    let requested = match requested_reasoning_effort(request)? {
+        Some(pair) => Some(pair),
+        None => route_default_effort.map(|effort| (effort, ReasoningSource::ReasoningEffort)),
+    };
+    if let Some((effort, source)) = requested {
         let fulfilled = thinking_support.fulfill_requested_effort(effort).map_err(|detail| source.error(detail))?;
         if let Some(effort) = fulfilled {
             // The engine reads the effort from a reasoning_effort block carried on a system
@@ -555,6 +670,24 @@ fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static st
         return Err(("top_k", format!("top_k must be at least 1, got {top_k}")));
     }
     Ok(())
+}
+
+fn build_reply_config_with_budget(
+    request: &ChatCompletionRequest,
+    thinking_support: ThinkingSupport,
+    route_default_effort: Option<ReasoningEffort>,
+    route_default_budget: Option<u32>,
+) -> Result<ChatReplyConfig, ResponseFormatError> {
+    let config = build_reply_config(request)?;
+    let requested_effort = requested_reasoning_effort(request).ok().flatten().map(|(e, _)| e).or(route_default_effort);
+    let thinking_budget = request.max_thinking_tokens.or_else(|| {
+        if supports_thinking(thinking_support) {
+            requested_effort.and_then(thinking_budget_for_effort).or(route_default_budget)
+        } else {
+            None
+        }
+    });
+    Ok(config.with_max_thinking_tokens(thinking_budget))
 }
 
 fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig, ResponseFormatError> {
@@ -770,6 +903,50 @@ fn messages_have_prefix(
         })
 }
 
+/// Aligns `messages[0]`'s system-level `ReasoningEffort` with `cached[0]` when
+/// extending an active `prefix_cache` session whose remaining history matches,
+/// so switching effort routes (`qwen4-coder-fast` / `qwen4-coder` /
+/// `qwen4-coder-deep`) enforces the new thinking budget without wiping KV cache.
+pub(crate) fn align_messages_preserving_prefix_effort(
+    messages: &mut Vec<ChatMessage>,
+    cached: &[ChatMessage],
+) {
+    if cached.is_empty() || messages.is_empty() || messages_have_prefix(messages, cached) {
+        return;
+    }
+
+    let first_cached = &cached[0];
+    let first_msg = &messages[0];
+    if first_cached.role == (ChatRole::System {}) && first_msg.role == (ChatRole::System {}) {
+        let mut candidate = messages.clone();
+        let mut aligned_content: Vec<ChatContentBlock> = candidate[0]
+            .content
+            .iter()
+            .filter(|block| !matches!(block, ChatContentBlock::ReasoningEffort { .. }))
+            .cloned()
+            .collect();
+        if let Some(cached_effort) = first_cached.reasoning_effort() {
+            aligned_content.push(ChatContentBlock::ReasoningEffort {
+                value: cached_effort,
+            });
+        }
+        candidate[0].content = aligned_content;
+        if messages_have_prefix(&candidate, cached) {
+            *messages = candidate;
+        }
+    } else if first_cached.role != (ChatRole::System {})
+        && first_msg.role == (ChatRole::System {})
+        && first_msg
+            .content
+            .iter()
+            .all(|block| matches!(block, ChatContentBlock::ReasoningEffort { .. }))
+        && messages.len() > cached.len()
+        && messages_have_prefix(&messages[1..], cached)
+    {
+        messages.remove(0);
+    }
+}
+
 /// Returns only the messages the session has not seen yet when the request
 /// extends the session's current history; otherwise resets the session and
 /// returns the full list. Retaining the session history also retains assistant
@@ -783,8 +960,11 @@ async fn prepare_input(
 ) -> Result<Vec<ChatMessage>, uzu::session::chat::ChatSessionError> {
     if prefix_cache {
         let current = session.messages().await;
-        if !current.is_empty() && messages.len() > current.len() && messages_have_prefix(&messages, &current) {
-            return Ok(messages.split_off(current.len()));
+        if !current.is_empty() {
+            align_messages_preserving_prefix_effort(&mut messages, &current);
+            if messages.len() > current.len() && messages_have_prefix(&messages, &current) {
+                return Ok(messages.split_off(current.len()));
+            }
         }
     }
     session.reset().await?;
@@ -815,6 +995,8 @@ async fn run_blocking(
     created: i64,
     prefix_cache: bool,
     parameter_types: ToolParameterTypes,
+    is_sidecar: bool,
+    arbiter: Option<GpuPriorityArbiter>,
     sender: mpsc::UnboundedSender<Vec<u8>>,
     log: RequestLog,
 ) {
@@ -824,6 +1006,28 @@ async fn run_blocking(
     // periodic newline — insignificant leading whitespace for the JSON body —
     // keeps forcing that write while the request queues and generates.
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(3));
+
+    // Acquire GPU priority guard: Qwen4 coder pre-empts background LFM3 sidecar work.
+    let (_coder_guard, _sidecar_guard) = match arbiter.as_ref() {
+        Some(arb) if is_sidecar => {
+            let mut wait_sidecar = std::pin::pin!(arb.acquire_sidecar_async());
+            let guard = loop {
+                tokio::select! {
+                    guard = &mut wait_sidecar => break guard,
+                    () = sender.closed() => {
+                        log.fail("client disconnected");
+                        return;
+                    },
+                    _ = keepalive.tick() => {
+                        let _ = sender.send(b"\n".to_vec());
+                    },
+                }
+            };
+            (None, Some(guard))
+        },
+        Some(arb) => (Some(arb.acquire_coder()), None),
+        None => (None, None),
+    };
 
     // Requests serialize on the single session, so a client can disconnect
     // while still queued; generating for it would block everyone behind it.
@@ -947,9 +1151,27 @@ async fn run_stream(
     created: i64,
     prefix_cache: bool,
     parameter_types: ToolParameterTypes,
+    is_sidecar: bool,
+    arbiter: Option<GpuPriorityArbiter>,
     sender: mpsc::UnboundedSender<Event>,
     log: RequestLog,
 ) {
+    // Acquire GPU priority guard: Qwen4 coder pre-empts background LFM3 sidecar work.
+    let (_coder_guard, _sidecar_guard) = match arbiter.as_ref() {
+        Some(arb) if is_sidecar => {
+            let guard = tokio::select! {
+                guard = arb.acquire_sidecar_async() => guard,
+                () = sender.closed() => {
+                    log.fail("client disconnected");
+                    return;
+                },
+            };
+            (None, Some(guard))
+        },
+        Some(arb) => (Some(arb.acquire_coder()), None),
+        None => (None, None),
+    };
+
     // Same as the blocking path: don't start generating for a client that
     // disconnected while queued on the session.
     let session = tokio::select! {
@@ -1247,7 +1469,7 @@ async fn run_stream(
 #[tracing::instrument(skip_all, parent = &request_info.span)]
 pub async fn handle_chat_completions(
     body: Data<'_>,
-    state: &State<ServerState>,
+    _state: &State<ServerState>,
     chat: &State<ChatState>,
     request_info: &RequestInfo,
     content_type: &ContentType,
@@ -1280,7 +1502,14 @@ pub async fn handle_chat_completions(
         },
     };
 
-    let model = state.model_name.clone();
+    let route = match resolve_route(request.model.as_deref(), chat) {
+        Ok(route) => route,
+        Err((code, message)) => {
+            return invalid_request_response("model", code, message);
+        },
+    };
+    let target = route.target;
+    let model = route.response_model;
     let created = request_info.created_at;
     let is_stream = request.stream.unwrap_or(false);
     let log = RequestLog::start(
@@ -1294,14 +1523,19 @@ pub async fn handle_chat_completions(
         log.fail(&message);
         return invalid_request_response(param, "out_of_range", message);
     }
-    let config = match build_reply_config(&request) {
+    let config = match build_reply_config_with_budget(
+        &request,
+        target.thinking_support,
+        route.default_effort,
+        route.default_thinking_budget,
+    ) {
         Ok(config) => config,
         Err(error) => {
             log.fail(&error.message());
             return invalid_request_response("response_format", error.code(), error.message());
         },
     };
-    let messages = match build_messages(&request, chat.thinking_support) {
+    let messages = match build_messages_with_default_effort(&request, target.thinking_support, route.default_effort) {
         Ok(messages) => messages,
         Err(error) => {
             let param = error.param();
@@ -1317,17 +1551,31 @@ pub async fn handle_chat_completions(
     let parameter_types = tool_parameter_types(request.tools.as_deref());
 
     let id = request_info.id.as_str().to_owned();
+    let arbiter = chat.arbiter.clone();
     if is_stream {
-        let session = Arc::clone(&chat.session);
+        let session = Arc::clone(&target.session);
         let (sender, receiver) = mpsc::unbounded_channel::<Event>();
         tokio::spawn(
-            run_stream(session, messages, config, id, model, created, chat.prefix_cache, parameter_types, sender, log)
-                .in_current_span(),
+            run_stream(
+                session,
+                messages,
+                config,
+                id,
+                model,
+                created,
+                target.prefix_cache,
+                parameter_types,
+                route.is_sidecar,
+                arbiter,
+                sender,
+                log,
+            )
+            .in_current_span(),
         );
         let body: Pin<Box<dyn Stream<Item = Event> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
         ChatCompletionResult::Stream(EventStream::from(body))
     } else {
-        let session = Arc::clone(&chat.session);
+        let session = Arc::clone(&target.session);
         let (sender, receiver) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(
             run_blocking(
@@ -1337,8 +1585,10 @@ pub async fn handle_chat_completions(
                 id,
                 model,
                 created,
-                chat.prefix_cache,
+                target.prefix_cache,
                 parameter_types,
+                route.is_sidecar,
+                arbiter,
                 sender,
                 log,
             )

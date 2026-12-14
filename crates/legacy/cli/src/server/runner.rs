@@ -13,14 +13,18 @@ use uzu::{
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
-        ChatState, DecisionState, ServerState, handle_chat_completions, handle_decisions, handle_models,
-        handle_system_one,
+        ChatState, DecisionState, ServerState,
+        chat_completions::{
+            CODER_DEEP_MODEL, CODER_DEFAULT_MODEL, CODER_FAST_MODEL, ChatModelSession, SIDECAR_MODEL_ALIAS,
+        },
+        handle_chat_completions, handle_decisions, handle_models, handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
     },
 };
 
 pub async fn run_server(
     model: String,
+    sidecar_model: Option<String>,
     host: String,
     port: u16,
     prefix_cache: bool,
@@ -63,6 +67,39 @@ pub async fn run_server(
     spinner.finish_with_message(format!("Loaded: {}", resolved.identifier));
 
     let model_name = resolved.identifier.clone();
+    let resolved_sidecar = if let Some(ref sidecar_ref) = sidecar_model {
+        let sidecar = engine
+            .resolve_model(sidecar_ref.clone())
+            .await?
+            .with_context(|| format!("Sidecar model not found: {sidecar_ref}"))?;
+        let sidecar_dl = engine.download(&sidecar).await.context("Failed to start sidecar model download")?;
+        while let Some(update) = sidecar_dl.next().await {
+            if let DownloadPhase::Error {
+                message,
+            } = update.phase
+            {
+                bail!("Failed to download sidecar {}: {message}", sidecar.identifier);
+            }
+        }
+        Some(sidecar)
+    } else {
+        None
+    };
+
+    let sidecar_model_name = resolved_sidecar.as_ref().map(|m| m.identifier.clone());
+    let mut advertised_models = vec![
+        model_name.clone(),
+        CODER_FAST_MODEL.to_string(),
+        CODER_DEFAULT_MODEL.to_string(),
+        CODER_DEEP_MODEL.to_string(),
+    ];
+    if let Some(ref sidecar_id) = sidecar_model_name {
+        advertised_models.push(SIDECAR_MODEL_ALIAS.to_string());
+        if !advertised_models.contains(sidecar_id) {
+            advertised_models.push(sidecar_id.clone());
+        }
+    }
+
     let address: IpAddr = host.parse().with_context(|| format!("Invalid host: {host}"))?;
     let config = Config {
         port,
@@ -74,6 +111,7 @@ pub async fn run_server(
     let rocket = rocket::custom(config)
         .manage(ServerState {
             model_name: model_name.clone(),
+            advertised_models,
         })
         .attach(RequestLoggingFairing);
 
@@ -99,11 +137,31 @@ pub async fn run_server(
                 seed,
             })
         });
-        let session = engine.chat(resolved, chat_config).await.context("Failed to create chat session")?;
+        let session = engine.chat(resolved, chat_config.clone()).await.context("Failed to create chat session")?;
+        let sidecar = if let Some(sidecar_resolved) = resolved_sidecar {
+            let sidecar_thinking = ThinkingSupport::for_model(&sidecar_resolved);
+            let sidecar_id = sidecar_resolved.identifier.clone();
+            let sidecar_session =
+                engine.chat(sidecar_resolved, chat_config).await.context("Failed to create sidecar chat session")?;
+            Some(ChatModelSession {
+                model_name: sidecar_id,
+                session: Arc::new(Mutex::new(sidecar_session)),
+                thinking_support: sidecar_thinking,
+                prefix_cache,
+            })
+        } else {
+            None
+        };
+        let arbiter = engine.shared_governor().await.map(|gov| gov.arbiter().clone());
         let state = ChatState {
-            session: Arc::new(Mutex::new(session)),
-            thinking_support,
-            prefix_cache,
+            coder: ChatModelSession {
+                model_name: model_name.clone(),
+                session: Arc::new(Mutex::new(session)),
+                thinking_support,
+                prefix_cache,
+            },
+            sidecar,
+            arbiter,
         };
         let rocket = rocket
             .manage(state)
@@ -114,12 +172,18 @@ pub async fn run_server(
         } else {
             "disabled"
         };
+        let sidecar_line = sidecar_model_name
+            .as_ref()
+            .map(|name| format!("🤖 Sidecar model: {name} (alias: {SIDECAR_MODEL_ALIAS})\n"))
+            .unwrap_or_default();
         let details = format!(
             concat!(
+                "{sidecar_line}",
                 "🗄️  Prefix cache: {prefix_cache_enabled}\n",
                 "📝 Endpoints:\n",
                 "   POST /v1/chat/completions (or /chat/completions)\n",
             ),
+            sidecar_line = sidecar_line,
             prefix_cache_enabled = prefix_cache_enabled,
         );
         (rocket, "OpenAI-compatible server", details)

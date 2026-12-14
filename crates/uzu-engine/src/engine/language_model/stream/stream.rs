@@ -44,6 +44,71 @@ pub struct LanguageModelStream<'a, B: Backend> {
     emitting: Option<(ResolvedJob<B>, usize)>,
 }
 
+#[derive(Debug, Clone)]
+struct ThinkingGuard {
+    max_thinking_tokens: u32,
+    think_start_token_id: Option<u64>,
+    think_end_token_id: u64,
+    in_thinking: bool,
+    thinking_tokens_used: u32,
+}
+
+impl ThinkingGuard {
+    fn new(
+        max_thinking_tokens: u32,
+        tokenizer: &tokenizers::Tokenizer,
+    ) -> Option<Self> {
+        let think_end_token_id = tokenizer.token_to_id("</think>").map(u64::from)?;
+        let think_start_token_id = tokenizer.token_to_id("<think>").map(u64::from);
+        Some(Self {
+            max_thinking_tokens,
+            think_start_token_id,
+            think_end_token_id,
+            in_thinking: false,
+            thinking_tokens_used: 0,
+        })
+    }
+
+    fn should_force_close(&self) -> bool {
+        self.in_thinking && self.thinking_tokens_used >= self.max_thinking_tokens
+    }
+
+    fn observe_tokens(
+        &mut self,
+        tokens: &[u64],
+    ) {
+        for &tok in tokens {
+            if self.think_start_token_id == Some(tok) {
+                self.in_thinking = true;
+                self.thinking_tokens_used = 0;
+            } else if tok == self.think_end_token_id {
+                self.in_thinking = false;
+            } else if self.in_thinking {
+                self.thinking_tokens_used = self.thinking_tokens_used.saturating_add(1);
+            }
+        }
+    }
+
+    fn fill_force_close_bitmask(
+        &self,
+        bitmask: &mut [u32],
+        vocab_size: usize,
+    ) {
+        let words_per_row = vocab_size.div_ceil(DataType::U32.size_in_bits());
+        let rows = (bitmask.len() / words_per_row).max(1);
+        let tok = self.think_end_token_id as usize;
+        if tok >= vocab_size {
+            return;
+        }
+        let word = tok / 32;
+        let bit = 1u32 << (tok % 32);
+        bitmask.fill(0);
+        for row in 0..rows {
+            bitmask[row * words_per_row + word] = bit;
+        }
+    }
+}
+
 struct StreamEnqueuer<'a, B: Backend> {
     model: &'a LanguageModel<B>,
     model_state: &'a mut LanguageModelState<B>,
@@ -52,6 +117,7 @@ struct StreamEnqueuer<'a, B: Backend> {
     context_ring: Option<B::GlobalGpuBuffer>,
     metrics: TokenStreamMetrics,
     propose_trie: bool,
+    thinking_guard: Option<ThinkingGuard>,
 }
 
 enum GenerationJob<B: Backend> {
@@ -302,6 +368,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         let metrics = TokenStreamMetrics::default();
+        let thinking_guard = options
+            .max_thinking_tokens
+            .and_then(|limit| ThinkingGuard::new(limit, model.tokenizer()));
 
         Ok(StreamEnqueuer {
             model,
@@ -311,6 +380,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             context_ring,
             metrics,
             propose_trie: true,
+            thinking_guard,
         })
     }
 
@@ -331,8 +401,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         &mut self,
         mut job: GenerationJob<B>,
     ) -> Result<ResolvedJob<B>, LanguageModelStreamError<B>> {
-        job.resolve(&self.model.engine.context, self.options.grammar.as_mut(), self.options.timestamps.as_ref())
+        let resolved = job
+            .resolve(&self.model.engine.context, self.options.grammar.as_mut(), self.options.timestamps.as_ref())
             .await?;
+        if let Some(guard) = self.thinking_guard.as_mut() {
+            guard.observe_tokens(&resolved.output_tokens);
+        }
         let GenerationJob::Resolved(resolved) = job else {
             unreachable!()
         };
@@ -344,6 +418,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         &mut self,
         input: &[LanguageModelInput<'_>],
     ) -> Result<GenerationJob<B>, LanguageModelStreamError<B>> {
+        if let Some(guard) = self.thinking_guard.as_mut() {
+            for &part in input {
+                if let LanguageModelInput::Tokens(tokens) = part {
+                    guard.observe_tokens(tokens);
+                }
+            }
+            guard.thinking_tokens_used = 0;
+        }
         let _capture_span = CAPTURE_MATCHER.capture::<B>(&self.model.engine.context, "prefill")?;
         let _span = CpuSpan::start(self.options.timestamps.as_ref(), "prefill");
 
@@ -503,14 +585,23 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             None
         };
 
-        let bitmask = if let Some(grammar) = self.options.grammar.as_mut() {
+        let force_think_close = self.thinking_guard.as_ref().is_some_and(ThinkingGuard::should_force_close);
+        let bitmask = if self.options.grammar.is_some() || force_think_close {
             let mut bitmask = command_buffer
                 .allocate_constant(
                     self.model.vocab_size.div_ceil(DataType::U32.size_in_bits()) * DataType::U32.size_in_bytes(),
                 )
                 .map_err(LanguageModelStreamError::Backend)?;
 
-            if grammar.next_bitmask(bitmask.as_slice_mut()) {
+            if force_think_close {
+                self.thinking_guard
+                    .as_ref()
+                    .unwrap()
+                    .fill_force_close_bitmask(bitmask.as_slice_mut(), self.model.vocab_size);
+                Some(bitmask)
+            } else if let Some(grammar) = self.options.grammar.as_mut()
+                && grammar.next_bitmask(bitmask.as_slice_mut())
+            {
                 Some(bitmask)
             } else {
                 None
@@ -807,17 +898,22 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(LanguageModelStreamError::NGramEmbeddingRead)?;
         }
 
-        if self.options.grammar.is_some() {
+        let thinking_guard_active = self.thinking_guard.is_some();
+        if self.options.grammar.is_some() || thinking_guard_active {
             pendings.push(command_buffer.end_encoding().submit());
             command_buffer = self.start_recording(&format!("decode {round} (sample and accept)"))?;
 
             // Not a CPU-bubble, forward pass is overlapped.
-            last_job
+            let resolved = last_job
                 .resolve(&self.model.engine.context, self.options.grammar.as_mut(), self.options.timestamps.as_ref())
                 .await?;
+            if let Some(guard) = self.thinking_guard.as_mut() {
+                guard.observe_tokens(&resolved.output_tokens);
+            }
         }
 
-        let bitmask = if let Some(grammar) = self.options.grammar.as_mut() {
+        let force_think_close = self.thinking_guard.as_ref().is_some_and(ThinkingGuard::should_force_close);
+        let bitmask = if self.options.grammar.is_some() || force_think_close {
             let mut bitmask = command_buffer
                 .allocate_constant(
                     self.model.vocab_size.div_ceil(DataType::U32.size_in_bits())
@@ -826,30 +922,40 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
                 .map_err(LanguageModelStreamError::Backend)?;
 
-            let was_filled = if batch_dim.nodes().is_some() {
-                if trie_cpu.is_none()
-                    && let Some(speculator_pendings) = speculator_pendings.take()
-                {
-                    let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
-                    for pending in speculator_pendings {
-                        wait(pending, self.options.timestamps.as_ref())
-                            .await
-                            .map_err(LanguageModelStreamError::Backend)?;
+            if force_think_close {
+                self.thinking_guard
+                    .as_ref()
+                    .unwrap()
+                    .fill_force_close_bitmask(bitmask.as_slice_mut(), self.model.vocab_size);
+                Some(bitmask)
+            } else if let Some(grammar) = self.options.grammar.as_mut() {
+                let was_filled = if batch_dim.nodes().is_some() {
+                    if trie_cpu.is_none()
+                        && let Some(speculator_pendings) = speculator_pendings.take()
+                    {
+                        let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
+                        for pending in speculator_pendings {
+                            wait(pending, self.options.timestamps.as_ref())
+                                .await
+                                .map_err(LanguageModelStreamError::Backend)?;
+                        }
+                        drop(wait_span);
+
+                        let _copyout_span = CpuSpan::start(self.options.timestamps.as_ref(), "copyout trie");
+                        trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
                     }
-                    drop(wait_span);
+                    let (trie_nodes, trie_tokens) = trie_cpu.as_ref().unwrap();
+                    let trie_tokens = trie_tokens.iter().map(|&t| t as u64).collect::<Box<[_]>>();
 
-                    let _copyout_span = CpuSpan::start(self.options.timestamps.as_ref(), "copyout trie");
-                    trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
-                }
-                let (trie_nodes, trie_tokens) = trie_cpu.as_ref().unwrap();
-                let trie_tokens = trie_tokens.iter().map(|&t| t as u64).collect::<Box<[_]>>();
+                    trie::fill_bitmasks(trie_nodes, &trie_tokens, bitmask.as_slice_mut(), self.model.vocab_size, grammar)
+                } else {
+                    grammar.next_bitmask(bitmask.as_slice_mut())
+                };
 
-                trie::fill_bitmasks(trie_nodes, &trie_tokens, bitmask.as_slice_mut(), self.model.vocab_size, grammar)
+                was_filled.then_some(bitmask)
             } else {
-                grammar.next_bitmask(bitmask.as_slice_mut())
-            };
-
-            was_filled.then_some(bitmask)
+                None
+            }
         } else {
             None
         };
@@ -1328,5 +1434,42 @@ impl<'a, B: Backend> Drop for LanguageModelStream<'a, B> {
         {
             let _ = block_on(self.close());
         }
+    }
+}
+
+#[cfg(test)]
+mod thinking_guard_tests {
+    use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
+    use uzu_engine_macros::uzu_test;
+
+    use super::ThinkingGuard;
+
+    #[uzu_test]
+    fn thinking_guard_forces_close_at_token_budget() {
+        let vocab = ["a", "b", "<think>", "</think>", "<eos>", "<unk>"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, tok)| (tok.to_string(), id as u32))
+            .collect();
+        let tokenizer = Tokenizer::new(WordLevel::builder().vocab(vocab).unk_token("<unk>".into()).build().unwrap());
+        let mut guard = ThinkingGuard::new(3, &tokenizer).expect("guard");
+
+        // Prompt ends with <think>: active at 0 tokens used.
+        guard.observe_tokens(&[0, 2]);
+        guard.thinking_tokens_used = 0;
+        assert!(!guard.should_force_close());
+
+        guard.observe_tokens(&[0, 1]);
+        assert!(!guard.should_force_close());
+
+        guard.observe_tokens(&[1]);
+        assert!(guard.should_force_close());
+
+        let mut bitmask = [u32::MAX; 1];
+        guard.fill_force_close_bitmask(&mut bitmask, 6);
+        assert_eq!(bitmask, [1 << 3]);
+
+        guard.observe_tokens(&[3]);
+        assert!(!guard.should_force_close());
     }
 }

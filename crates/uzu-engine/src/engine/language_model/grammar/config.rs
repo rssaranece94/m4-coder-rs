@@ -1,6 +1,6 @@
 use schemars::JsonSchema;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GrammarConfig {
     JsonSchema {
         schema: String,

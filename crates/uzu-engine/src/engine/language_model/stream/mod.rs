@@ -32,6 +32,7 @@ pub struct LanguageModelStreamOptions {
     pub sampling_method: SamplingMethod,
     pub timestamps: Option<TimestampSender>,
     pub grammar: Option<Grammar>,
+    pub max_thinking_tokens: Option<u32>,
 }
 
 #[derive(Debug, Error)]
@@ -65,6 +66,7 @@ impl<B: Backend> LanguageModel<B> {
             sampling_method: self.default_sampling_method(),
             timestamps: trace::sender_from_env(),
             grammar: None,
+            max_thinking_tokens: None,
         }
     }
 

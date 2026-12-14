@@ -35,9 +35,12 @@ enum Commands {
     /// List the models that `--model` accepts.
     ListModels,
     Server {
-        /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory.
+        /// Model repository ID, such as trymirai/Qwen3.5-0.8B-M, or local model directory / Ollama manifest.
         #[arg(long, value_name = "MODEL")]
         model: String,
+        /// Optional co-resident sidecar model (e.g. LFM3-1.7B for tool filtering & compaction).
+        #[arg(long, value_name = "MODEL")]
+        sidecar_model: Option<String>,
         #[arg(long, default_value_t = 8000)]
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
@@ -81,6 +84,7 @@ async fn run(cli: Cli) -> Result<()> {
         Some(Commands::ListModels) => interactive::run_list_models().await?,
         Some(Commands::Server {
             model,
+            sidecar_model,
             port,
             host,
             prefix_cache,
@@ -90,6 +94,7 @@ async fn run(cli: Cli) -> Result<()> {
         }) => {
             server::run_server(
                 model,
+                sidecar_model,
                 host,
                 port,
                 prefix_cache || !no_prefix_cache,

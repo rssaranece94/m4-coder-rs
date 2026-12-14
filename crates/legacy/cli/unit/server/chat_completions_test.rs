@@ -744,3 +744,66 @@ fn overflow_text_without_the_variant_stays_a_backend_error() {
     assert_eq!(body["error"]["param"], serde_json::Value::Null);
     assert_eq!(body["error"]["message"], "Context overflow");
 }
+
+#[test]
+fn effort_switch_preserves_cached_system_prefix_without_kv_wipe() {
+    let support = any_levels();
+    let cached = build_messages_with_default_effort(
+        &request(r#"{"messages":[{"role":"system","content":"Repo map"},{"role":"user","content":"turn 1"}]}"#),
+        support,
+        Some(ReasoningEffort::High),
+    )
+    .expect("cached messages");
+    let mut turn2 = build_messages_with_default_effort(
+        &request(r#"{"model":"qwen4-coder-fast","messages":[{"role":"system","content":"Repo map"},{"role":"assistant","content":"ok"},{"role":"user","content":"turn 2"}]}"#),
+        support,
+        Some(ReasoningEffort::Low),
+    )
+    .expect("turn2 messages");
+    // Align cached history to include turn 1's assistant reply before turn 2.
+    let cached_prefix = vec![cached[0].clone(), turn2[1].clone()];
+    assert!(!messages_have_prefix(&turn2, &cached_prefix), "raw turn2 diverges on system effort");
+    align_messages_preserving_prefix_effort(&mut turn2, &cached_prefix);
+    assert!(messages_have_prefix(&turn2, &cached_prefix), "aligned turn2 must preserve KV prefix");
+    assert_eq!(turn2[0].reasoning_effort(), Some(ReasoningEffort::High));
+}
+
+#[test]
+fn max_thinking_tokens_tracks_effort_route_and_explicit_override() {
+    let support = any_levels();
+    let low_cfg = build_reply_config_with_budget(
+        &request(r#"{"messages":[]}"#),
+        support,
+        Some(ReasoningEffort::Low),
+        Some(1024),
+    )
+    .unwrap();
+    assert_eq!(low_cfg.max_thinking_tokens, Some(1024));
+
+    let high_cfg = build_reply_config_with_budget(
+        &request(r#"{"messages":[],"reasoning_effort":"high"}"#),
+        support,
+        None,
+        Some(6144),
+    )
+    .unwrap();
+    assert_eq!(high_cfg.max_thinking_tokens, Some(6144));
+
+    let override_cfg = build_reply_config_with_budget(
+        &request(r#"{"messages":[],"max_thinking_tokens":2048}"#),
+        support,
+        Some(ReasoningEffort::XHigh),
+        Some(16384),
+    )
+    .unwrap();
+    assert_eq!(override_cfg.max_thinking_tokens, Some(2048));
+}
+
+#[test]
+fn gpu_priority_arbiter_admits_coder_before_sidecar() {
+    let arbiter = GpuPriorityArbiter::new();
+    let coder_guard = arbiter.acquire_coder();
+    assert!(arbiter.try_acquire_sidecar().is_none());
+    drop(coder_guard);
+    assert!(arbiter.try_acquire_sidecar().is_some());
+}

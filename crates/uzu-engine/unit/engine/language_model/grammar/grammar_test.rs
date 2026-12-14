@@ -95,3 +95,16 @@ fn invalid_grammars_preserve_compilation_errors() {
         assert!(std::error::Error::source(&error).is_some());
     }
 }
+
+#[uzu_test]
+fn compiled_grammar_cache_hits_on_repeated_schema() {
+    let schema = r#"{"type":"object","properties":{"path":{"type":"string"},"ok":{"type":"boolean"}},"required":["path","ok"],"additionalProperties":false}"#;
+    let config = GrammarConfig::json_schema_simple(schema.to_string());
+    let before = super::grammar_cache_stats();
+    let _first = grammar(&config, None);
+    let after_first = super::grammar_cache_stats();
+    let _second = grammar(&config, None);
+    let after_second = super::grammar_cache_stats();
+    assert!(after_first.misses >= before.misses + 1);
+    assert!(after_second.hits >= after_first.hits + 1);
+}

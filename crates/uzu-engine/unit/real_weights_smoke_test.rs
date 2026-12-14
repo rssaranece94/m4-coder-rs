@@ -616,6 +616,7 @@ fn real_weights_lfm3_64_token_ollama_parity() {
             sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
             timestamps: None,
             grammar: None,
+            max_thinking_tokens: None,
         };
         let mut stream = model
             .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT_TOKENS)], &mut state, options)
@@ -694,6 +695,7 @@ fn real_weights_qwen4_64_token_ollama_parity() {
             sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
             timestamps: None,
             grammar: None,
+            max_thinking_tokens: None,
         };
         let mut stream = model
             .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_tokens)], &mut state, options)
@@ -772,6 +774,7 @@ fn real_weights_qwen4_tg128_speed() {
             sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
             timestamps: None,
             grammar: None,
+            max_thinking_tokens: None,
         };
         let mut stream = model
             .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)], &mut state, options)

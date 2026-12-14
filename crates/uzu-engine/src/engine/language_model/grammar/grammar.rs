@@ -1,7 +1,199 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::{Hash, Hasher},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use parking_lot::Mutex;
 use tokenizers::Tokenizer;
-use xgrammar::{GrammarCompiler, GrammarMatcher, TokenizerInfo, get_bitmask_size};
+use xgrammar::{CompiledGrammar, GrammarCompiler, GrammarMatcher, TokenizerInfo, get_bitmask_size};
 
 use crate::engine::language_model::grammar::{GrammarConfig, GrammarError, engagement::GrammarEngagementState};
+
+const MAX_CACHED_COMPILERS: usize = 16;
+const MAX_CACHED_GRAMMARS: usize = 256;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GrammarCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+}
+
+#[derive(Clone)]
+struct CachedGrammarEntry {
+    compiled: CompiledGrammar,
+    bitmask_size: usize,
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct GrammarCacheKey {
+    tokenizer_hash: u64,
+    config_hash: u64,
+}
+
+#[derive(Default)]
+struct GrammarCompileCache {
+    compilers: HashMap<u64, (Arc<GrammarCompiler>, usize)>,
+    compiler_order: VecDeque<u64>,
+    grammars: HashMap<GrammarCacheKey, CachedGrammarEntry>,
+    grammar_order: VecDeque<GrammarCacheKey>,
+}
+
+static GRAMMAR_CACHE: OnceLock<Mutex<GrammarCompileCache>> = OnceLock::new();
+static GRAMMAR_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static GRAMMAR_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns global hit/miss/entry telemetry for the compiled `xgrammar-rs` grammar cache.
+pub fn grammar_cache_stats() -> GrammarCacheStats {
+    let entries = GRAMMAR_CACHE.get().map_or(0, |cache| cache.lock().grammars.len());
+    GrammarCacheStats {
+        hits: GRAMMAR_CACHE_HITS.load(Ordering::Relaxed),
+        misses: GRAMMAR_CACHE_MISSES.load(Ordering::Relaxed),
+        entries,
+    }
+}
+
+fn hash_value<H: Hash>(value: &H) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn tokenizer_fingerprint(
+    tokenizer: &Tokenizer,
+    stop_token_ids: Option<&[i32]>,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let vocab_size = tokenizer.get_vocab_size(true);
+    vocab_size.hash(&mut hasher);
+    stop_token_ids.hash(&mut hasher);
+
+    if vocab_size <= 256 {
+        for id in 0..vocab_size {
+            if let Some(tok) = tokenizer.id_to_token(id as u32) {
+                id.hash(&mut hasher);
+                tok.hash(&mut hasher);
+            }
+        }
+    } else {
+        for id in 0..64 {
+            if let Some(tok) = tokenizer.id_to_token(id as u32) {
+                id.hash(&mut hasher);
+                tok.hash(&mut hasher);
+            }
+        }
+        let step = (vocab_size / 64).max(1);
+        for i in 0..64 {
+            let id = i * step;
+            if let Some(tok) = tokenizer.id_to_token(id as u32) {
+                id.hash(&mut hasher);
+                tok.hash(&mut hasher);
+            }
+        }
+        for id in (vocab_size - 64)..vocab_size {
+            if let Some(tok) = tokenizer.id_to_token(id as u32) {
+                id.hash(&mut hasher);
+                tok.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+fn get_or_compile_grammar(
+    config: &GrammarConfig,
+    tokenizer: &Tokenizer,
+    stop_token_ids: Option<&[i32]>,
+) -> Result<(CompiledGrammar, usize), GrammarError> {
+    let tokenizer_hash = tokenizer_fingerprint(tokenizer, stop_token_ids);
+    let config_hash = hash_value(config);
+    let key = GrammarCacheKey {
+        tokenizer_hash,
+        config_hash,
+    };
+
+    let cache_mutex = GRAMMAR_CACHE.get_or_init(|| Mutex::new(GrammarCompileCache::default()));
+    {
+        let cache = cache_mutex.lock();
+        if let Some(entry) = cache.grammars.get(&key) {
+            GRAMMAR_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok((entry.compiled.clone(), entry.bitmask_size));
+        }
+    }
+
+    let (compiler, bitmask_size) = {
+        let maybe_existing = cache_mutex.lock().compilers.get(&tokenizer_hash).cloned();
+        if let Some(entry) = maybe_existing {
+            entry
+        } else {
+            let tokenizer_info =
+                TokenizerInfo::from_huggingface(tokenizer, None, stop_token_ids).map_err(GrammarError::XGrammar)?;
+            let bitmask_size = get_bitmask_size(tokenizer_info.vocab_size()) as usize;
+            let created = (Arc::new(GrammarCompiler::with_defaults(tokenizer_info)), bitmask_size);
+            let mut cache = cache_mutex.lock();
+            if let Some(existing) = cache.compilers.get(&tokenizer_hash) {
+                existing.clone()
+            } else {
+                if cache.compilers.len() >= MAX_CACHED_COMPILERS
+                    && let Some(evict) = cache.compiler_order.pop_front()
+                {
+                    cache.compilers.remove(&evict);
+                }
+                cache.compiler_order.push_back(tokenizer_hash);
+                cache.compilers.insert(tokenizer_hash, created.clone());
+                created
+            }
+        }
+    };
+
+    let compiled = match config {
+        GrammarConfig::JsonSchema {
+            schema,
+            any_whitespace,
+            indent,
+            separators,
+            strict_mode,
+        } => {
+            let separators_ref = separators.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+            compiler.compile_json_schema(schema, *any_whitespace, *indent, separators_ref, *strict_mode, None)?
+        },
+        GrammarConfig::Regex {
+            pattern,
+            print_converted_ebnf,
+        } => {
+            let compiled = compiler.compile_regex(pattern)?;
+            if *print_converted_ebnf {
+                println!("{}", compiled.grammar());
+            }
+            compiled
+        },
+        GrammarConfig::BuiltinJson => compiler.compile_builtin_json_grammar(),
+    };
+
+    GRAMMAR_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let mut cache = cache_mutex.lock();
+    if !cache.grammars.contains_key(&key) {
+        if cache.grammars.len() >= MAX_CACHED_GRAMMARS
+            && let Some(evict) = cache.grammar_order.pop_front()
+        {
+            cache.grammars.remove(&evict);
+        }
+        cache.grammar_order.push_back(key.clone());
+        cache.grammars.insert(
+            key,
+            CachedGrammarEntry {
+                compiled: compiled.clone(),
+                bitmask_size,
+            },
+        );
+    }
+
+    Ok((compiled, bitmask_size))
+}
 
 pub struct Grammar {
     bitmask_size: usize,
@@ -16,35 +208,7 @@ impl Grammar {
         trigger_token_sequence: Option<Vec<u64>>,
         stop_token_ids: Option<&[i32]>,
     ) -> Result<Self, GrammarError> {
-        let tokenizer_info =
-            TokenizerInfo::from_huggingface(tokenizer, None, stop_token_ids).map_err(GrammarError::XGrammar)?;
-
-        let bitmask_size = get_bitmask_size(tokenizer_info.vocab_size()) as usize;
-        let compiler = GrammarCompiler::with_defaults(tokenizer_info);
-
-        let compiled = match config {
-            GrammarConfig::JsonSchema {
-                schema,
-                any_whitespace,
-                indent,
-                separators,
-                strict_mode,
-            } => {
-                let separators_ref = separators.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
-                compiler.compile_json_schema(schema, *any_whitespace, *indent, separators_ref, *strict_mode, None)?
-            },
-            GrammarConfig::Regex {
-                pattern,
-                print_converted_ebnf,
-            } => {
-                let compiled = compiler.compile_regex(pattern)?;
-                if *print_converted_ebnf {
-                    println!("{}", compiled.grammar());
-                }
-                compiled
-            },
-            GrammarConfig::BuiltinJson => compiler.compile_builtin_json_grammar(),
-        };
+        let (compiled, bitmask_size) = get_or_compile_grammar(config, tokenizer, stop_token_ids)?;
         let matcher = GrammarMatcher::from_compiled_grammar(&compiled, true);
 
         let engagement_state = match trigger_token_sequence.filter(|sequence| !sequence.is_empty()) {

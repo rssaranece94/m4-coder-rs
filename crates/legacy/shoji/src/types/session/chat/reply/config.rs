@@ -13,6 +13,9 @@ pub struct ChatReplyConfig {
     pub tool_turn_limit: Option<u32>,
     /// Seed for this reply only. `Default` keeps the session's seed from `ChatConfig`.
     pub sampling_seed: SamplingSeed,
+    /// Optional cap on `<think>` reasoning tokens before forcing `</think>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_thinking_tokens: Option<u32>,
 }
 
 #[bindings::export(Implementation)]
@@ -89,6 +92,18 @@ impl ChatReplyConfig {
     ) -> Self {
         Self {
             sampling_seed,
+            ..self.clone()
+        }
+    }
+}
+
+impl ChatReplyConfig {
+    pub fn with_max_thinking_tokens(
+        &self,
+        max_thinking_tokens: Option<u32>,
+    ) -> Self {
+        Self {
+            max_thinking_tokens,
             ..self.clone()
         }
     }
