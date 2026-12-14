@@ -5,7 +5,7 @@ use crate::backends::{
 
 mod activation;
 pub(crate) mod activation_transform;
-mod attention;
+pub(crate) mod attention;
 mod attention_residual;
 mod confidence_head;
 mod convolution;

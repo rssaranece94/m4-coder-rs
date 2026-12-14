@@ -1,4 +1,4 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, ops::Range};
 
 use crate::backends::{
     common::{Backend, Buffer, GpuBuffer, SparseBuffer},
@@ -25,6 +25,24 @@ impl SparseBuffer for CpuSparseBuffer {
         &mut self,
         _until: usize,
     ) -> Result<(), <Self::Backend as Backend>::Error> {
+        match self.never {}
+    }
+
+    fn map_range(
+        &mut self,
+        _byte_range: Range<usize>,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        match self.never {}
+    }
+
+    fn unmap_range(
+        &mut self,
+        _byte_range: Range<usize>,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        match self.never {}
+    }
+
+    fn mapped_page_count(&self) -> usize {
         match self.never {}
     }
 }

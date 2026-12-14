@@ -1,3 +1,4 @@
+pub mod paged;
 mod policy;
 
 use crate::{

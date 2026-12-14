@@ -6,7 +6,9 @@ use crate::{
             rope::RoPEKind,
         },
         kernel::{
-            AttentionPrepareKernel, IndexerCacheUpdateKernel, attention::KeyBlocks, indexer::IndexerKernel,
+            AttentionPrepareKernel, IndexerCacheUpdateKernel,
+            attention::KeyBlocks,
+            indexer::{IndexerKernel, IndexerPrecision},
             radix_top_k_small::MAX_K,
         },
     },
@@ -27,7 +29,7 @@ pub struct Indexer<B: Backend> {
     norm_params: QKVNormParams,
     query_norm_scales: Option<B::GlobalGpuBuffer>,
     key_norm_scales: Option<B::GlobalGpuBuffer>,
-    prepare: [[<B::Kernels as Kernels>::AttentionPrepareKernel; 2]; 2],
+    prepare: Option<[[<B::Kernels as Kernels>::AttentionPrepareKernel; 2]; 2]>,
     kernel: <B::Kernels as Kernels>::IndexerKernel,
 }
 
@@ -61,32 +63,42 @@ impl<B: Backend> Indexer<B> {
         };
         let query_norm_scales = load_norm(0, &config.query_norm_config, "query_norm").await?;
         let key_norm_scales = load_norm(1, &config.key_norm_config, "key_norm").await?;
-        let prepare = |has_queries, has_trie| {
-            <B::Kernels as Kernels>::AttentionPrepareKernel::new(
-                context,
-                DataType::BF16,
-                config.head_dim,
-                rope.kind(),
-                1,
-                0,
-                true,
-                has_queries,
-                has_queries && query_norm_scales.is_some(),
-                key_norm_scales.is_some(),
-                false,
-                true,
-                config.compression_ratio,
-                has_trie,
-            )
-            .map_err(AttentionNewError::Backend)
+        let precision = <B::Kernels as Kernels>::IndexerKernel::default_precision(context, config.head_dim);
+        let prepare = if precision == IndexerPrecision::Int8 {
+            let make_prepare = |has_queries, has_trie| {
+                <B::Kernels as Kernels>::AttentionPrepareKernel::new(
+                    context,
+                    DataType::BF16,
+                    config.head_dim,
+                    rope.kind(),
+                    1,
+                    0,
+                    true,
+                    has_queries,
+                    has_queries && query_norm_scales.is_some(),
+                    key_norm_scales.is_some(),
+                    false,
+                    true,
+                    config.compression_ratio,
+                    has_trie,
+                )
+                .map_err(AttentionNewError::Backend)
+            };
+            Some([[make_prepare(false, false)?, make_prepare(false, true)?], [
+                make_prepare(true, false)?,
+                make_prepare(true, true)?,
+            ]])
+        } else {
+            None
         };
         Ok(Self {
-            prepare: [[prepare(false, false)?, prepare(false, true)?], [prepare(true, false)?, prepare(true, true)?]],
-            kernel: <B::Kernels as Kernels>::IndexerKernel::new(
+            prepare,
+            kernel: <B::Kernels as Kernels>::IndexerKernel::new_with_precision(
                 context,
                 config.num_heads,
                 config.head_dim,
                 config.compression_ratio,
+                precision,
             )
             .map_err(AttentionNewError::Backend)?,
             config,
@@ -112,6 +124,7 @@ impl<B: Backend> Indexer<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, B::Error> {
         let prefix = cache.prefix_len();
+        let rope_kind = rope.kind();
         let rope = rope.arguments(topology.kind(), cache);
         let block_budget = self.config.token_budget / self.config.compression_ratio;
         let suffix = topology.size();
@@ -137,6 +150,69 @@ impl<B: Backend> Indexer<B> {
             command_buffer,
         );
         let query_rows = suffix * query_heads;
+        let skipped_query_bytes =
+            ((self.config.num_heads - query_heads) * self.config.head_dim) as usize * DataType::BF16.size_in_bytes();
+        let candidates = if topology.nodes().is_none() {
+            (prefix + suffix) / self.config.compression_ratio
+        } else {
+            prefix / self.config.compression_ratio + suffix
+        };
+
+        if self.kernel.precision() == IndexerPrecision::Fp8E4M3 {
+            let mut query_fp8 = if requires_block_ranking {
+                Some(command_buffer.allocate_scratch(query_rows as usize * self.config.head_dim as usize)?)
+            } else {
+                None
+            };
+            self.kernel.prepare_fp8(
+                projected.subrange(skipped_query_bytes..),
+                query_fp8.as_mut(),
+                &mut keys.block_codes,
+                Some(rope.inverse_frequencies),
+                self.query_norm_scales.as_ref().filter(|_| requires_block_ranking),
+                self.key_norm_scales.as_ref(),
+                (&query_blocks).subrange(block_ids_bytes..),
+                &mut keys.unpooled_keys,
+                self.norm_params,
+                query_heads,
+                rope_kind,
+                Some(rope.dim),
+                Some(rope.scale),
+                Some(rope.position_offset),
+                rope.grid,
+                0,
+                projected_row_stride,
+                suffix,
+                prefix,
+                topology.nodes(),
+                keys.unpooled_rope_coordinates.as_mut(),
+                DataType::BF16,
+                command_buffer,
+            );
+            if !requires_block_ranking {
+                return Ok(None);
+            }
+            let query_fp8 = query_fp8.expect("block ranking requires query buffer");
+            self.kernel.select_blocks_fp8(
+                &query_fp8,
+                &keys.block_codes,
+                suffix,
+                prefix,
+                ATTENTION_SUFFIX_CAPACITY,
+                candidates,
+                KeyBlocks {
+                    query_blocks: &mut query_blocks,
+                    blocks_per_query: block_budget,
+                },
+                topology.nodes(),
+                command_buffer,
+            )?;
+            return Ok(Some(KeyBlocks {
+                query_blocks,
+                blocks_per_query: block_budget,
+            }));
+        }
+
         let (mut query_codes, mut query_scales) = if requires_block_ranking {
             let codes = command_buffer.allocate_scratch(query_rows as usize * self.config.head_dim as usize)?;
             let scales = command_buffer.allocate_scratch(query_rows as usize * DataType::BF16.size_in_bytes())?;
@@ -144,14 +220,15 @@ impl<B: Backend> Indexer<B> {
         } else {
             (None, None)
         };
-        let skipped_query_bytes =
-            ((self.config.num_heads - query_heads) * self.config.head_dim) as usize * DataType::BF16.size_in_bytes();
-        self.prepare[usize::from(requires_block_ranking)][usize::from(topology.nodes().is_some())].encode(
+        let block_scales = keys.block_scales.as_mut().expect("Int8 indexer cache requires block_scales");
+        self.prepare.as_ref().expect("Int8 indexer requires AttentionPrepareKernel")[usize::from(requires_block_ranking)]
+            [usize::from(topology.nodes().is_some())]
+        .encode(
             projected.subrange(skipped_query_bytes..),
             query_codes.as_mut(),
             query_scales.as_mut(),
             Some(&mut keys.block_codes),
-            Some(&mut keys.block_scales),
+            Some(block_scales),
             None::<&mut B::ScratchBuffer>,
             None::<&mut B::ScratchBuffer>,
             Some(rope.inverse_frequencies),
@@ -179,16 +256,11 @@ impl<B: Backend> Indexer<B> {
             return Ok(None);
         }
         let (query_codes, query_scales) = query_codes.zip(query_scales).expect("block ranking requires query buffers");
-        let candidates = if topology.nodes().is_none() {
-            (prefix + suffix) / self.config.compression_ratio
-        } else {
-            prefix / self.config.compression_ratio + suffix
-        };
         self.kernel.select_blocks(
             &query_codes,
             &query_scales,
             &keys.block_codes,
-            &keys.block_scales,
+            keys.block_scales.as_ref().expect("Int8 indexer cache requires block_scales"),
             suffix,
             prefix,
             ATTENTION_SUFFIX_CAPACITY,
@@ -207,12 +279,17 @@ impl<B: Backend> Indexer<B> {
     }
 }
 
+enum IndexerCacheAccept<B: Backend> {
+    Int8(<B::Kernels as Kernels>::IndexerCacheUpdateKernel),
+    Fp8(<B::Kernels as Kernels>::IndexerKernel),
+}
+
 pub struct IndexerCache<B: Backend> {
     unpooled_keys: B::GlobalGpuBuffer,
     block_codes: B::GlobalGpuBuffer,
-    block_scales: B::GlobalGpuBuffer,
+    block_scales: Option<B::GlobalGpuBuffer>,
     unpooled_rope_coordinates: Option<B::GlobalGpuBuffer>,
-    accept: <B::Kernels as Kernels>::IndexerCacheUpdateKernel,
+    accept: IndexerCacheAccept<B>,
 }
 
 impl<B: Backend> IndexerCache<B> {
@@ -226,19 +303,35 @@ impl<B: Backend> IndexerCache<B> {
         let has_rope_coordinates = matches!(rope_kind, RoPEKind::ContiguousGrid | RoPEKind::InterleavedGrid);
         let unpooled_rows = (ATTENTION_SUFFIX_CAPACITY + config.compression_ratio - 1) as usize;
         let block_rows = (max_elements / config.compression_ratio + ATTENTION_SUFFIX_CAPACITY) as usize;
+        let precision = <B::Kernels as Kernels>::IndexerKernel::default_precision(context, config.head_dim);
+        let (block_scales, accept) = match precision {
+            IndexerPrecision::Int8 => (
+                Some(context.create_buffer_gpu(block_rows * DataType::BF16.size_in_bytes())?),
+                IndexerCacheAccept::Int8(<B::Kernels as Kernels>::IndexerCacheUpdateKernel::new(
+                    context,
+                    config.head_dim,
+                    config.compression_ratio,
+                    has_rope_coordinates,
+                )?),
+            ),
+            IndexerPrecision::Fp8E4M3 => (
+                None,
+                IndexerCacheAccept::Fp8(<B::Kernels as Kernels>::IndexerKernel::new_fp8_cache_updater(
+                    context,
+                    config.head_dim,
+                    config.compression_ratio,
+                    has_rope_coordinates,
+                )?),
+            ),
+        };
         Ok(Self {
             unpooled_keys: context.create_buffer_gpu(unpooled_rows * head_dim * DataType::BF16.size_in_bytes())?,
             block_codes: context.create_buffer_gpu(block_rows * head_dim)?,
-            block_scales: context.create_buffer_gpu(block_rows * DataType::BF16.size_in_bytes())?,
+            block_scales,
             unpooled_rope_coordinates: has_rope_coordinates
                 .then(|| context.create_buffer_gpu(unpooled_rows * 3 * size_of::<u32>()))
                 .transpose()?,
-            accept: <B::Kernels as Kernels>::IndexerCacheUpdateKernel::new(
-                context,
-                config.head_dim,
-                config.compression_ratio,
-                has_rope_coordinates,
-            )?,
+            accept,
         })
     }
 
@@ -249,17 +342,29 @@ impl<B: Backend> IndexerCache<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
         if !accepted.is_empty() {
-            self.accept.encode(
-                &mut self.block_codes,
-                &mut self.block_scales,
-                &mut self.unpooled_keys,
-                accepted,
-                accepted.len() as u32,
-                prefix,
-                ATTENTION_SUFFIX_CAPACITY,
-                self.unpooled_rope_coordinates.as_mut(),
-                command_buffer,
-            );
+            match &self.accept {
+                IndexerCacheAccept::Int8(accept) => accept.encode(
+                    &mut self.block_codes,
+                    self.block_scales.as_mut().expect("Int8 indexer cache requires block_scales"),
+                    &mut self.unpooled_keys,
+                    accepted,
+                    accepted.len() as u32,
+                    prefix,
+                    ATTENTION_SUFFIX_CAPACITY,
+                    self.unpooled_rope_coordinates.as_mut(),
+                    command_buffer,
+                ),
+                IndexerCacheAccept::Fp8(accept) => accept.cache_update_fp8(
+                    &mut self.block_codes,
+                    &mut self.unpooled_keys,
+                    accepted,
+                    accepted.len() as u32,
+                    prefix,
+                    ATTENTION_SUFFIX_CAPACITY,
+                    self.unpooled_rope_coordinates.as_mut(),
+                    command_buffer,
+                ),
+            }
         }
     }
 }

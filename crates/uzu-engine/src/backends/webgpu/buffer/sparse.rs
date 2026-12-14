@@ -1,4 +1,4 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, ops::Range};
 
 use crate::backends::{
     common::{Buffer, GpuBuffer, SparseBuffer},
@@ -23,6 +23,24 @@ impl SparseBuffer for WebGPUSparseBuffer {
         &mut self,
         _until: usize,
     ) -> Result<(), WebGPUError> {
+        match self.0 {}
+    }
+
+    fn map_range(
+        &mut self,
+        _byte_range: Range<usize>,
+    ) -> Result<(), WebGPUError> {
+        match self.0 {}
+    }
+
+    fn unmap_range(
+        &mut self,
+        _byte_range: Range<usize>,
+    ) -> Result<(), WebGPUError> {
+        match self.0 {}
+    }
+
+    fn mapped_page_count(&self) -> usize {
         match self.0 {}
     }
 }

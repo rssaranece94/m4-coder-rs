@@ -21,7 +21,7 @@ const _: () = {
     assert!(HADAMARD_TRANSFORM_BLOCK_SIZE == METAL_SIMD_SIZE);
 };
 
-mod attention;
+pub(crate) mod attention;
 pub mod gdn;
 mod indexer;
 pub mod matmul;

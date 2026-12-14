@@ -7,7 +7,7 @@ mod decompression;
 mod error;
 mod gpu_types;
 mod heaps;
-mod kernel;
+pub(crate) mod kernel;
 mod metal_extensions;
 mod timestamp_recorder;
 

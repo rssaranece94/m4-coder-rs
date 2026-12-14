@@ -10,6 +10,7 @@ pub mod delta_net_tree_verify;
 pub mod gated_act_mul;
 pub mod indexer;
 pub mod kv_layout;
+pub mod kv_page_layout;
 pub mod matmul;
 pub mod moe;
 pub mod radix_top_k_small;

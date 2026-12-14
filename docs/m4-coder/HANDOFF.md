@@ -75,12 +75,23 @@
   - `crates/uzu-engine/unit/backends/common/kernel/short_conv/short_conv_{decode,prefill,pack,trie}_test.rs`: Added `kernel_size = 7` (`conv_L_cache = 7`) tests (**63 passed; 0 failed** on Metal 4 + CPU).
   - `crates/uzu-engine/src/encodable_block/mod.rs` + `crates/uzu-engine/unit/encodable_block/lfm3_qwen4_parity_test.rs`: Synthetic `LFM3` (`ShortConv L=7` + `Dual-RoPE` + `SWA` + `Sandwich RMSNorm`) and `Qwen4` (`GatedResidual` + `DeltaNet` + `Gated QSA head_dim=256 rope_dim=64 scale_offset=1.0`) prefill+decode parity tests (**2 passed; 0 failed** on Metal 4 + CPU, `cosine_similarity > 0.9995`).
 
+### Phase 2: FP8 Indexer, NVFP4 / Asymmetric WHT KV, & 256 KiB Page-Blocked Head-Major Attention (**COMPLETE — Gate 2 PASSED**)
+- **Track 2A (FP8 `F8E4M3` QSA Indexer + 128-bit Split-K Scorer):**
+  - `crates/uzu-engine/src/backends/metal/kernel/attention/indexer_fp8.metal`: Pure ALU `float_to_e4m3`, `IndexerPrepareFp8`, `IndexerScoreSplitKFp8` (128-bit `uint4` loads unpacked via `e4m3x4_to_half4`), `IndexerScoreReduceFp8`, `IndexerCacheUpdateFp8`.
+  - `crates/uzu-engine/src/backends/common/kernel/indexer.rs`, `backends/metal/kernel/indexer.rs`, `encodable_block/mixer/attention/indexer.rs`: `IndexerPrecision::{Int8, Fp8E4M3}`, `IndexerFp8MetalKernel`, zero-scale-buffer `IndexerCache`.
+  - `crates/uzu-engine/unit/backends/metal/kernel/attention/indexer_fp8_test.rs`: **4 passed; 0 failed** (64K tok `46.3 us`, 256K tok `109.0 us` e2e).
+- **Track 2B (256 KiB Page-Blocked Head-Major Sparse KV + NVFP4 + Asymmetric WHT + Split-K):**
+  - `crates/uzu-engine/src/backends/common/buffer/sparse.rs`, `backends/metal/{heaps.rs, buffer/sparse.rs}`: `map_range`, `unmap_range`, `mapped_page_count`, `MetalHeapPage::split_pages`, hardware MMU unmapping (`MTLSparseTextureMappingMode::Unmap`).
+  - `crates/uzu-engine/src/backends/common/kernel/kv_page_layout.rs`: `PageBlockedHeadMajorLayout` (`256 KiB` pages, `KVQuantFormat::{Int8Wht, Nvfp4, AsymmetricWht}`).
+  - `crates/uzu-engine/src/backends/metal/kernel/attention/{paged_kv.metal, paged.rs}` & `backends/cpu/kernel/attention/paged.rs`: `PagedKVPrepare`, `PagedSplitKAttention` (`16..32` splits, V-dequant skip `< 1e-4`), `PagedSplitKCombine`.
+  - `crates/uzu-engine/unit/backends/common/kernel/attention/paged_kv_attention_test.rs`: **5 passed; 0 failed** on Metal 4 + CPU (`kernel_test` **3 passed; 0 failed**).
+
 ---
 
 ## 3. What Is Pending (Step-by-Step Plan to Finish)
 
-### Immediate First Step on Resume: Start Phase 2
-Phase 0 (Gate 0) and Phase 1 (Gate 1) are both verified and passing on Metal 4 + CPU. Proceed directly to Phase 2 below.
+### Immediate First Step on Resume: Start Phase 3
+Phase 0 (Gate 0), Phase 1 (Gate 1), and Phase 2 (Gate 2) are verified and passing on Metal 4 + CPU. Proceed directly to Phase 3 below.
 
 ---
 
@@ -159,4 +170,4 @@ Phase 0 (Gate 0) and Phase 1 (Gate 1) are both verified and passing on Metal 4 +
 
 ## 4. Copy-Paste Prompt for Next Session
 
-> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phase 0 (Gate 0) and Phase 1 (Gate 1) are complete and verified on Metal 4 + CPU. Begin implementing Phase 2 (FP8 Indexer keys, NVFP4 / Asymmetric WHT KV, and 256 KiB page-blocked head-major sparse KV + Split-K), keeping all docs under `docs/m4-coder/` updated after each gate.
+> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phases 0–2 are complete and verified on Metal 4 + CPU. Begin implementing Phase 3 (Unified Radix Prefix Cache + Tiered Async FP32 DeltaNet Checkpoints), keeping all docs under `docs/m4-coder/` updated after each gate.

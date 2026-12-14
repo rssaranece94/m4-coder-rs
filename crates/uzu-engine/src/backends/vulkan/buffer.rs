@@ -367,4 +367,22 @@ impl SparseBuffer for VkSparseBuffer {
     ) -> Result<(), Error> {
         match *self {}
     }
+
+    fn map_range(
+        &mut self,
+        _byte_range: std::ops::Range<usize>,
+    ) -> Result<(), Error> {
+        match *self {}
+    }
+
+    fn unmap_range(
+        &mut self,
+        _byte_range: std::ops::Range<usize>,
+    ) -> Result<(), Error> {
+        match *self {}
+    }
+
+    fn mapped_page_count(&self) -> usize {
+        match *self {}
+    }
 }

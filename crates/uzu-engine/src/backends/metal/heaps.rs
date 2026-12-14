@@ -210,6 +210,29 @@ impl MetalHeapPage {
     pub fn range(&self) -> Range<usize> {
         self.range
     }
+
+    /// Splits a contiguous multi-page allocation into individual single-page handles without double-freeing.
+    pub(in crate::backends::metal) fn split_pages(self) -> Vec<Self> {
+        let this = std::mem::ManuallyDrop::new(self);
+        let heaps = unsafe { std::ptr::read(&this.heaps) };
+        let heap = unsafe { std::ptr::read(&this.heap) };
+        let range = this.range;
+        if range.iter().len() == 1 {
+            return vec![Self {
+                heaps,
+                heap,
+                range,
+            }];
+        }
+        range
+            .iter()
+            .map(|page| Self {
+                heaps: heaps.clone(),
+                heap: heap.clone(),
+                range: (page..page + 1).into(),
+            })
+            .collect()
+    }
 }
 
 impl Drop for MetalHeapPage {
