@@ -144,6 +144,11 @@ pub enum MixerEncodeError<B: Backend> {
 }
 
 pub trait Mixer<B: Backend>: Any + Send + Sync {
+    /// Maximum suffix that can be prepared in one stream prefill chunk.
+    fn prefill_chunk_capacity(&self) -> u32 {
+        4096
+    }
+
     fn speculation_supported(&self) -> bool;
 
     fn max_context_length(&self) -> Option<u32>;

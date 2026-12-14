@@ -1,6 +1,6 @@
 use uzu_engine_macros::uzu_test;
 
-use super::KVCacheState;
+use super::{ATTENTION_PREFILL_CHUNK_SIZE, ATTENTION_SUFFIX_CAPACITY, KVCacheState, max_cache_elements, suffix_capacity};
 use crate::{
     backends::cpu::Cpu,
     encodable_block::{
@@ -52,6 +52,56 @@ fn ring_accept_over_capacity_keeps_last() {
     // Same with a wrapped ring: destinations keep rotating.
     assert_eq!(accept(&mut state, &[0, 1, 2]), [(3, 0), (4, 1)]);
     assert_eq!(state.ring_params().unwrap().ring_offset, 0);
+}
+
+#[uzu_test]
+fn kv_cache_state_sliding_window_suffix_allocation_tracks_prefill_chunk_and_wraps() {
+    let prefix_capacity = 256;
+    let suffix_capacity = suffix_capacity(Some(prefix_capacity));
+    let allocated_elements = max_cache_elements(prefix_capacity, suffix_capacity);
+
+    assert_eq!(suffix_capacity, ATTENTION_PREFILL_CHUNK_SIZE);
+    assert_eq!(allocated_elements, 512);
+    assert_eq!(
+        allocated_elements,
+        prefix_capacity + ATTENTION_PREFILL_CHUNK_SIZE
+    );
+    assert!(allocated_elements < prefix_capacity + ATTENTION_SUFFIX_CAPACITY);
+
+    let mut state = KVCacheState::new(0, Some(prefix_capacity));
+    // Fill the ring with one multi-token prefill chunk, then append another
+    // chunk across the wrap boundary. Every write source stays inside the
+    // allocated prefix + suffix span.
+    let prefill_indices = (0..ATTENTION_PREFILL_CHUNK_SIZE).collect::<Vec<_>>();
+    let copies = state.accept(&prefill_indices, ATTENTION_PREFILL_CHUNK_SIZE);
+    assert_eq!(state.context_length(), ATTENTION_PREFILL_CHUNK_SIZE);
+    assert_eq!(state.prefix_len(), prefix_capacity);
+    assert!(state.prefix_len() + ATTENTION_PREFILL_CHUNK_SIZE <= allocated_elements);
+    assert!(copies.iter().all(|copy| copy.source < allocated_elements));
+
+    let next_indices = (0..4).collect::<Vec<_>>();
+    let copies = state.accept(&next_indices, 4);
+    assert_eq!(state.context_length(), prefix_capacity + 4);
+    assert_eq!(state.ring_params().unwrap().ring_offset, 4);
+    assert!(state.prefix_len() + next_indices.len() as u32 <= allocated_elements);
+    assert!(copies.iter().all(|copy| copy.source < allocated_elements && copy.destination < prefix_capacity));
+}
+
+#[uzu_test]
+fn kv_cache_state_ane_import_ranges_keep_full_context_and_trim_sliding_window_tail() {
+    let prompt_length = 2_655;
+    assert_eq!(
+        super::ane_import_ranges(prompt_length, None),
+        [0..prompt_length]
+    );
+    assert_eq!(
+        super::ane_import_ranges(prompt_length, Some(256)),
+        [prompt_length - 256..prompt_length]
+    );
+    assert_eq!(
+        super::ane_import_ranges(9_000, None),
+        [0..4_096, 4_096..8_192, 8_192..9_000]
+    );
 }
 
 #[uzu_test]

@@ -468,7 +468,15 @@ pub struct Transformer<B: Backend> {
     residual_head: ResidualHead<B>,
 }
 
+fn min_prefill_chunk_capacity(capacities: impl Iterator<Item = u32>) -> u32 {
+    capacities.min().unwrap_or(4096)
+}
+
 impl<B: Backend> Transformer<B> {
+    pub fn prefill_chunk_capacity(&self) -> u32 {
+        min_prefill_chunk_capacity(self.layers.iter().map(|layer| layer.mixer.prefill_chunk_capacity()))
+    }
+
     pub async fn new(
         input_data_type: DataType,
         output_data_type: DataType,
@@ -614,7 +622,6 @@ impl<B: Backend> Transformer<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error> {
         assert_eq!(ane_layers.len(), self.layers.len(), "ANE/Metal layer count mismatch");
-        state.prepare(0, sequence_length)?;
         for step in &self.schedule.cache_steps {
             let StepState::Owned(state_id) = step.state else {
                 panic!("LFM3 ANE handoff requires independently owned mixer states");

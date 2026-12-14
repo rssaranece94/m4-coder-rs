@@ -7,3 +7,4 @@ mod attention_prepare_test;
 mod cpu_comparison_test;
 mod kv_cache_update_test;
 mod paged_kv_attention_test;
+mod paged_kv_layout_test;

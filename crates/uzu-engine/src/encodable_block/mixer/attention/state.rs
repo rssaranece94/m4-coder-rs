@@ -20,6 +20,37 @@ use crate::{
 use crate::backends::common::{BufferRef, GlobalBufferCpuGpu};
 
 pub const ATTENTION_SUFFIX_CAPACITY: u32 = 4096; // TODO: remove hardcoded suffix capacity
+/// Maximum decoder prefill chunk. Sliding-window caches only reserve this many
+/// suffix rows, while full-attention caches retain the larger maximum above.
+pub const ATTENTION_PREFILL_CHUNK_SIZE: u32 = 256;
+
+const fn suffix_capacity(ring_capacity: Option<u32>) -> u32 {
+    if ring_capacity.is_some() {
+        ATTENTION_PREFILL_CHUNK_SIZE
+    } else {
+        ATTENTION_SUFFIX_CAPACITY
+    }
+}
+
+const fn max_cache_elements(prefix_capacity: u32, suffix_capacity: u32) -> u32 {
+    prefix_capacity + suffix_capacity
+}
+
+#[allow(dead_code)]
+pub(super) fn ane_import_ranges(
+    sequence_length: u32,
+    ring_capacity: Option<u32>,
+) -> Vec<std::ops::Range<u32>> {
+    if let Some(capacity) = ring_capacity {
+        let start = sequence_length.saturating_sub(capacity);
+        vec![start..sequence_length]
+    } else {
+        (0..sequence_length)
+            .step_by(ATTENTION_SUFFIX_CAPACITY as usize)
+            .map(|start| start..start + (sequence_length - start).min(ATTENTION_SUFFIX_CAPACITY))
+            .collect()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct KVCacheState {
@@ -137,6 +168,7 @@ impl<B: Backend> KVCache<B> {
 pub struct AttentionState<B: Backend> {
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
+    suffix_capacity: u32,
     pub kv: KVCache<B>,
     kv_cache_update: <B::Kernels as Kernels>::KVCacheUpdateKernel,
     #[cfg(all(test, feature = "ane", target_os = "macos"))]
@@ -146,6 +178,14 @@ pub struct AttentionState<B: Backend> {
 }
 
 impl<B: Backend> AttentionState<B> {
+    #[allow(dead_code)]
+    pub(crate) fn set_context_for_import(
+        &mut self,
+        context_length: u32,
+    ) {
+        self.cache = KVCacheState::new(context_length, self.cache.ring_capacity);
+    }
+
     pub fn cache(&self) -> KVCacheState {
         self.cache
     }
@@ -191,7 +231,7 @@ impl<B: Backend> AttentionState<B> {
         &mut self,
         target_context_length: u32,
     ) -> Result<usize, B::Error> {
-        let elements_required = self.cache.required_prefix_len(target_context_length) + ATTENTION_SUFFIX_CAPACITY;
+        let elements_required = self.cache.required_prefix_len(target_context_length) + self.suffix_capacity;
         let code_bytes = self.kv.layout.code_bytes(elements_required);
         let scale_bytes = self.kv.layout.scale_bytes(elements_required);
 
@@ -243,7 +283,8 @@ impl<B: Backend> AttentionState<B> {
         let num_kv_heads = attention.num_kv_heads.unwrap();
         let head_dim = attention.head_dim;
         let layout = attention.kernel.kv_layout();
-        let max_elements = max_prefix_elements + ATTENTION_SUFFIX_CAPACITY;
+        let suffix_capacity = suffix_capacity(attention.ring_capacity);
+        let max_elements = max_cache_elements(max_prefix_elements, suffix_capacity);
         let code_bytes = layout.code_bytes(max_elements);
         let scale_bytes = layout.scale_bytes(max_elements);
         let allocate = |bytes| -> Result<Box<dyn GpuBuffer<Backend = B>>, B::Error> {
@@ -280,6 +321,7 @@ impl<B: Backend> AttentionState<B> {
                 None
             },
             cache,
+            suffix_capacity,
             kv,
             kv_cache_update,
             #[cfg(all(test, feature = "ane", target_os = "macos"))]
@@ -296,7 +338,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         context_length: u32,
         suffix_length: u32,
     ) -> Result<(), B::Error> {
-        assert!(suffix_length <= ATTENTION_SUFFIX_CAPACITY, "suffix exceeds capacity");
+        assert!(suffix_length <= self.suffix_capacity, "suffix exceeds allocated capacity");
 
         let map = |buffer: &mut dyn GpuBuffer<Backend = B>, bytes: usize| -> Result<(), B::Error> {
             match (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {

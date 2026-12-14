@@ -22,7 +22,6 @@ use crate::{
     encodable_block::{
         batch_topology::BatchTopology,
         decoder::{DecoderEncodeOutput, DecoderError},
-        mixer::attention::ATTENTION_SUFFIX_CAPACITY,
         sampling::SamplingMethod,
         vision::model::VisionEncodeError,
     },
@@ -494,14 +493,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             );
             return Ok(None);
         }
-        if tokens.len() > ATTENTION_SUFFIX_CAPACITY as usize {
-            eprintln!(
-                "[ane] lfm3 prefill fallback: {} tokens exceed the Metal handoff capacity of {}",
-                tokens.len(),
-                ATTENTION_SUFFIX_CAPACITY
-            );
-            return Ok(None);
-        }
         if self.model.speculator.is_some() {
             eprintln!("[ane] lfm3 prefill fallback: attached speculator requires Metal hidden features");
             return Ok(None);
@@ -690,10 +681,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
         let _capture_span = CAPTURE_MATCHER.capture::<B>(&self.model.engine.context, "prefill")?;
 
-        // NOTE: this is required for attention correctness (hardcoded suffix
-        // capacity). This is really bad design, attention should be rewritten to
-        // allow on-demand suffix length
-        let batch_size = ATTENTION_SUFFIX_CAPACITY as usize;
+        let batch_size = self.model.decoder.transformer().prefill_chunk_capacity() as usize;
         let use_ngram_ramp = self.model.decoder.has_ngram_embeddings();
 
         let mut total_input_length = 0;
@@ -1529,8 +1517,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let row_count = image.grid.cell_count();
         let row_size = image.embeddings.size() / row_count as usize;
-        for start in (0..row_count).step_by(ATTENTION_SUFFIX_CAPACITY as usize) {
-            let length = (row_count - start).min(ATTENTION_SUFFIX_CAPACITY);
+        let image_chunk_capacity = model.decoder.transformer().prefill_chunk_capacity();
+        for start in (0..row_count).step_by(image_chunk_capacity as usize) {
+            let length = (row_count - start).min(image_chunk_capacity);
 
             if model.decoder.has_ngram_embeddings() {
                 let pads = vec![pad_token_id as u32; length as usize];

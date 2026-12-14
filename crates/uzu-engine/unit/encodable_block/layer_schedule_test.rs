@@ -5,7 +5,10 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use uzu_engine_macros::uzu_test;
 
-use super::{CacheStep, LayerId, LayerSchedule, LoopAction, ReadoutStep, ScheduleError, StateId, StepState};
+use super::{
+    CacheStep, LayerId, LayerSchedule, LoopAction, ReadoutStep, ScheduleError, StateId, StepState,
+    min_prefill_chunk_capacity,
+};
 use crate::config::{
     stream_op::AnyStreamOpConfig,
     transformer::TransformerConfig,
@@ -14,6 +17,12 @@ use crate::config::{
 
 fn tagged<T: DeserializeOwned>(value: serde_json::Value) -> T {
     serde_json::from_value(value).unwrap()
+}
+
+#[uzu_test]
+fn prefill_chunk_capacity_preserves_full_attention_and_bounds_sliding_models() {
+    assert_eq!(min_prefill_chunk_capacity([4096, 4096, 4096].into_iter()), 4096);
+    assert_eq!(min_prefill_chunk_capacity([4096, 256, 4096].into_iter()), 256);
 }
 
 /// A layer that only owns its KV cache. Everything [`LayerSchedule`] doesn't read is a placeholder. Every layer

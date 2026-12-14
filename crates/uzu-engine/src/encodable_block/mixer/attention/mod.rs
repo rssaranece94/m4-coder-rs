@@ -41,7 +41,7 @@ mod state;
 use indexer::Indexer;
 #[cfg(all(test, feature = "ane", target_os = "macos"))]
 pub use state::KVCacheReadback;
-pub use state::{ATTENTION_SUFFIX_CAPACITY, AttentionState, KVCache, KVCacheState};
+pub use state::{ATTENTION_PREFILL_CHUNK_SIZE, ATTENTION_SUFFIX_CAPACITY, AttentionState, KVCache, KVCacheState};
 
 pub mod rope;
 
@@ -531,6 +531,14 @@ impl<B: Backend> Attention<B> {
 }
 
 impl<B: Backend> Mixer<B> for Attention<B> {
+    fn prefill_chunk_capacity(&self) -> u32 {
+        if self.ring_capacity.is_some() {
+            ATTENTION_PREFILL_CHUNK_SIZE
+        } else {
+            ATTENTION_SUFFIX_CAPACITY
+        }
+    }
+
     fn speculation_supported(&self) -> bool {
         true
     }
@@ -589,13 +597,22 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         assert_eq!(qkvg_rows.len(), *row_stride * sequence_length as usize, "ANE QKVG rows/stride mismatch");
         // `prepare_kv_only` specializes `num_q_heads = 0`, so its input layout starts
         // with K then V. ANE exports the full Q,K,V,gate row; strip Q and gate here.
-        let mut kv_rows = vec![half::bf16::ZERO; sequence_length as usize * kv_row_stride];
-        for token in 0..sequence_length as usize {
-            let source = &qkvg_rows[token * *row_stride + query_dim..token * *row_stride + query_dim + kv_row_stride];
-            kv_rows[token * kv_row_stride..(token + 1) * kv_row_stride].copy_from_slice(source);
+        for range in state::ane_import_ranges(sequence_length, self.ring_capacity) {
+            let start = range.start;
+            let count = range.end - start;
+            state.set_context_for_import(start);
+            state.prepare(start, count)?;
+
+            let mut kv_rows = vec![half::bf16::ZERO; count as usize * kv_row_stride];
+            for token in 0..count as usize {
+                let source_token = start as usize + token;
+                let source = &qkvg_rows
+                    [source_token * *row_stride + query_dim..source_token * *row_stride + query_dim + kv_row_stride];
+                kv_rows[token * kv_row_stride..(token + 1) * kv_row_stride].copy_from_slice(source);
+            }
+            let kv_rows = command_buffer.allocate_constant_from_slice(&kv_rows)?;
+            self.append_projected_kv(&kv_rows, kv_row_stride as u32, count, state, command_buffer)?;
         }
-        let kv_rows = command_buffer.allocate_constant_from_slice(&kv_rows)?;
-        self.append_projected_kv(&kv_rows, kv_row_stride as u32, sequence_length, state, command_buffer)?;
         Ok(true)
     }
 }
