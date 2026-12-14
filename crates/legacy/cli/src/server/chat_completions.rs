@@ -102,10 +102,7 @@ fn resolve_route<'a>(
                 default_thinking_budget: None,
                 is_sidecar: true,
             }),
-            None => Err((
-                "model_not_found",
-                "lfm3-sidecar requested but no --sidecar-model is loaded".to_string(),
-            )),
+            None => Err(("model_not_found", "lfm3-sidecar requested but no --sidecar-model is loaded".to_string())),
         },
         Some(name) if chat.sidecar.as_ref().is_some_and(|sidecar| sidecar.model_name == name) => {
             let sidecar = chat.sidecar.as_ref().unwrap();
@@ -948,10 +945,7 @@ pub(crate) fn align_messages_preserving_prefix_effort(
         }
     } else if first_cached.role != (ChatRole::System {})
         && first_msg.role == (ChatRole::System {})
-        && first_msg
-            .content
-            .iter()
-            .all(|block| matches!(block, ChatContentBlock::ReasoningEffort { .. }))
+        && first_msg.content.iter().all(|block| matches!(block, ChatContentBlock::ReasoningEffort { .. }))
         && messages.len() > cached.len()
         && messages_have_prefix(&messages[1..], cached)
     {
@@ -1019,24 +1013,11 @@ async fn run_blocking(
     // keeps forcing that write while the request queues and generates.
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(3));
 
-    // Acquire GPU priority guard: Qwen4 coder pre-empts background LFM3 sidecar work.
+    // Each model session has its own mutex. Let the independent sidecar lane run
+    // alongside the primary model; Metal command buffers use separate per-stream
+    // allocations and can be submitted concurrently to the shared context queue.
     let (_coder_guard, _sidecar_guard) = match arbiter.as_ref() {
-        Some(arb) if is_sidecar => {
-            let mut wait_sidecar = std::pin::pin!(arb.acquire_sidecar_async());
-            let guard = loop {
-                tokio::select! {
-                    guard = &mut wait_sidecar => break guard,
-                    () = sender.closed() => {
-                        log.fail("client disconnected");
-                        return;
-                    },
-                    _ = keepalive.tick() => {
-                        let _ = sender.send(b"\n".to_vec());
-                    },
-                }
-            };
-            (None, Some(guard))
-        },
+        Some(arb) if is_sidecar => (None, Some(arb.acquire_sidecar_concurrent())),
         Some(arb) => (Some(arb.acquire_coder()), None),
         None => (None, None),
     };
@@ -1168,18 +1149,10 @@ async fn run_stream(
     sender: mpsc::UnboundedSender<Event>,
     log: RequestLog,
 ) {
-    // Acquire GPU priority guard: Qwen4 coder pre-empts background LFM3 sidecar work.
+    // Keep model lanes independent. Same-model calls serialize on `session`; the
+    // shared Metal context synchronizes its own queue and sparse-cache operations.
     let (_coder_guard, _sidecar_guard) = match arbiter.as_ref() {
-        Some(arb) if is_sidecar => {
-            let guard = tokio::select! {
-                guard = arb.acquire_sidecar_async() => guard,
-                () = sender.closed() => {
-                    log.fail("client disconnected");
-                    return;
-                },
-            };
-            (None, Some(guard))
-        },
+        Some(arb) if is_sidecar => (None, Some(arb.acquire_sidecar_concurrent())),
         Some(arb) => (Some(arb.acquire_coder()), None),
         None => (None, None),
     };

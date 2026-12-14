@@ -833,13 +833,9 @@ fn effort_switch_preserves_cached_system_prefix_without_kv_wipe() {
 #[test]
 fn max_thinking_tokens_tracks_effort_route_and_explicit_override() {
     let support = any_levels();
-    let low_cfg = build_reply_config_with_budget(
-        &request(r#"{"messages":[]}"#),
-        support,
-        Some(ReasoningEffort::Low),
-        Some(1024),
-    )
-    .unwrap();
+    let low_cfg =
+        build_reply_config_with_budget(&request(r#"{"messages":[]}"#), support, Some(ReasoningEffort::Low), Some(1024))
+            .unwrap();
     assert_eq!(low_cfg.max_thinking_tokens, Some(1024));
 
     let high_cfg = build_reply_config_with_budget(
@@ -868,4 +864,43 @@ fn gpu_priority_arbiter_admits_coder_before_sidecar() {
     assert!(arbiter.try_acquire_sidecar().is_none());
     drop(coder_guard);
     assert!(arbiter.try_acquire_sidecar().is_some());
+}
+
+#[test]
+fn primary_and_sidecar_requests_start_on_independent_model_lanes() {
+    let runtime = tokio::runtime::Runtime::new().expect("Tokio runtime");
+    runtime.block_on(async {
+        let arbiter = GpuPriorityArbiter::new();
+
+        // Simulate a long-running primary request. Its guard remains held while
+        // the sidecar request announces that it has started.
+        let primary_guard = arbiter.acquire_coder();
+        let sidecar_arbiter = arbiter.clone();
+        let (sidecar_started_tx, sidecar_started_rx) = tokio::sync::oneshot::channel();
+        let sidecar_task = tokio::spawn(async move {
+            let _sidecar_guard = sidecar_arbiter.acquire_sidecar_concurrent();
+            let _ = sidecar_started_tx.send(());
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), sidecar_started_rx)
+            .await
+            .expect("sidecar should start while primary is active")
+            .expect("sidecar start signal");
+        sidecar_task.await.expect("sidecar task");
+        drop(primary_guard);
+
+        // Conversely, a primary request can start while sidecar work remains active.
+        let sidecar_guard = arbiter.acquire_sidecar_concurrent();
+        let primary_arbiter = arbiter.clone();
+        let (primary_started_tx, primary_started_rx) = tokio::sync::oneshot::channel();
+        let primary_task = tokio::spawn(async move {
+            let _primary_guard = primary_arbiter.acquire_coder();
+            let _ = primary_started_tx.send(());
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), primary_started_rx)
+            .await
+            .expect("primary should start while sidecar is active")
+            .expect("primary start signal");
+        primary_task.await.expect("primary task");
+        drop(sidecar_guard);
+    });
 }

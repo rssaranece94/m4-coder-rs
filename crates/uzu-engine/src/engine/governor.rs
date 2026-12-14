@@ -92,13 +92,7 @@ fn read_iogpu_wired_limit_mb() -> Option<usize> {
     let mut len = buf.len();
     // SAFETY: `name` is NUL-terminated and `buf` is writable for `len` bytes.
     let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
+        libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast::<libc::c_void>(), &mut len, std::ptr::null_mut(), 0)
     };
     if rc != 0 {
         return None;
@@ -461,6 +455,17 @@ impl GpuPriorityArbiter {
                 }
                 notified.await;
             }
+        }
+    }
+
+    /// Acquires a sidecar execution lane without waiting for interactive coder work.
+    ///
+    /// The server uses this for independent model sessions: the per-session mutex
+    /// serializes requests for one model, while Metal safely accepts command buffers
+    /// from both model streams on the shared context queue.
+    pub fn acquire_sidecar_concurrent(&self) -> SidecarGpuGuard {
+        SidecarGpuGuard {
+            inner: Arc::clone(&self.inner),
         }
     }
 
