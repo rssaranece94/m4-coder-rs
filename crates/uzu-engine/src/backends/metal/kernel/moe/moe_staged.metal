@@ -345,45 +345,6 @@ METAL_FUNC void project_panel(
     InputRow input_row,
     Store store
 ) {
-  if (w.chunk_m == 1) {
-    uint2 pair = w.token_slot(routes, 0);
-    auto x = input + size_t(input_row(pair)) * mat.row_u32_stride;
-    if (mat.expert_format == MoeExpertFormat::MiraiM) {
-      project_dot_rows<1, 4, 4, CachePolicy::Cached>(
-          mat,
-          x,
-          [](uint) { return 0u; },
-          row,
-          16,
-          lane,
-          [&](uint, uint r, float v) { store(0u, r - row, v); }
-      );
-      return;
-    }
-    uint k_lane = lane % 8, first_row = lane / 8;
-    float4 values = 0;
-    for (uint packet = k_lane; packet < mat.row_u32_stride; packet += 8) {
-      BF16x8 a = as_type<BF16x8>(x[packet]);
-      float4 lo = float4(a.lo), hi = float4(a.hi);
-      UZU_UNROLL(full)
-      for (uint j = 0; j < 4; ++j) {
-        uint r = row + first_row + j * 4;
-        uint word = mat.w[r * mat.row_u32_stride + packet];
-        F16x8 b = mat.unpack<false>(word, 0, r, packet);
-        values[j] += dot(lo, float4(b.lo)) + dot(hi, float4(b.hi));
-      }
-    }
-    UZU_UNROLL(full)
-    for (uint step = 1; step < 8; step *= 2)
-      values += simd_shuffle_xor(values, step);
-    if (k_lane == 0) {
-      UZU_UNROLL(full)
-      for (uint j = 0; j < 4; ++j)
-        store(0u, first_row + j * 4, values[j] * mat.global_scale);
-    }
-    return;
-  }
-
   project_simd8(routes, w, mat, input, row, 0u, w.chunk_m, lane, input_row, [&](uint t, uint col, float2 v) {
     store(t, col, v.x);
     store(t, col + 1, v.y);
@@ -811,13 +772,13 @@ KERNEL(MoeDown)(
             auto store = [&](uint i, uint col, float4 v0, float4 v1) {
               uint2 p = w.token_slot(routes, i);
               float sc = expert_scores[hidden_row(p)];
-              auto dst = accum + size_t(p.x) * model_dim + row + col;
+              auto dst = accum + size_t(hidden_row(p)) * model_dim + row + col;
               v0 *= sc;
               v1 *= sc;
               UZU_UNROLL(full)
               for (uint j = 0; j < 4; ++j) {
-                atomic_fetch_add_explicit(dst + j, v0[j], memory_order_relaxed);
-                atomic_fetch_add_explicit(dst + 16 + j, v1[j], memory_order_relaxed);
+                atomic_store_explicit(dst + j, v0[j], memory_order_relaxed);
+                atomic_store_explicit(dst + 16 + j, v1[j], memory_order_relaxed);
               }
             };
             if (w.chunk_m > 16u) {
@@ -853,10 +814,10 @@ KERNEL(MoeDown)(
           auto store = [&](uint i, uint col, float4 vals) {
             uint2 p = w.token_slot(routes, i);
             vals *= expert_scores[hidden_row(p)];
-            auto dst = accum + size_t(p.x) * model_dim + row + col;
+            auto dst = accum + size_t(hidden_row(p)) * model_dim + row + col;
             UZU_UNROLL(full)
             for (uint j = 0; j < 4; ++j)
-              atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
+              atomic_store_explicit(dst + j, vals[j], memory_order_relaxed);
           };
           if (format == MoeExpertFormat::MiraiS) {
             auto mat = trellis_projection(weights, w.expert, num_shared, hidden_dim, model_dim, true, column_sums);
@@ -878,19 +839,11 @@ KERNEL(MoeDown)(
           auto store = [&](uint t, uint col, float v) {
             uint2 p = w.token_slot(routes, t);
             float contribution = v * expert_scores[hidden_row(p)];
-            if (!grouped) {
-              atomic_store_explicit(
-                  accum + size_t(hidden_row(p)) * model_dim + row + col,
-                  contribution,
-                  memory_order_relaxed
-              );
-            } else {
-              atomic_fetch_add_explicit(
-                  accum + size_t(p.x) * model_dim + row + col,
-                  contribution,
-                  memory_order_relaxed
-              );
-            }
+            atomic_store_explicit(
+                accum + size_t(hidden_row(p)) * model_dim + row + col,
+                contribution,
+                memory_order_relaxed
+            );
           };
           if (format == MoeExpertFormat::MiraiS) {
             auto mat = trellis_projection(weights, w.expert, num_shared, hidden_dim, model_dim, true, column_sums);
@@ -920,4 +873,19 @@ KERNEL(MoeOutput)(
   for (uint r = 0; r < rows_per_token; ++r)
     sum += accum[(size_t(token) * rows_per_token + r) * model_dim + col];
   output[i] = down_output(sum, format, weights.down_output_signs, col, col % 32);
+}
+
+KERNEL(MoeSharedGateAdd)(
+    device bfloat* routed_out,
+    const device bfloat* shared_out,
+    const device bfloat* gate_logits OPTIONAL(has_gate),
+    const uint model_dim SPECIALIZE,
+    const bool has_gate SPECIALIZE,
+    const constant uint& batch_dim,
+    uint col AXIS(model_dim, 256),
+    uint token AXIS(batch_dim, 1)
+) {
+  const float g = has_gate ? sigmoid(float(gate_logits[token])) : 1.0f;
+  const size_t idx = size_t(token) * model_dim + col;
+  routed_out[idx] = static_cast<bfloat>(float(routed_out[idx]) + g * float(shared_out[idx]));
 }

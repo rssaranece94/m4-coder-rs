@@ -4,6 +4,7 @@ import generated.activation_type;
 
 [[Variants("T", "float, BFloat16")]]
 [[Public]] [[Kernel]] func DeltaNetNormGate<T>(
+  [[Optional("has_raw_in")]] StructuredBuffer<float> raw_in,
   RWStructuredBuffer<T> in_out,
   StructuredBuffer<T> in_proj,
   StructuredBuffer<float> norm_weight,
@@ -16,6 +17,7 @@ import generated.activation_type;
   float activation_alpha,
   uint32_t suffix_len,
   [[Specialize]] ActivationType act_type,
+  [[Specialize]] bool has_raw_in,
   ThreadContext thread_context,
   [[Groups("suffix_len")]] uint32_t token_idx,
   [[Groups("num_v_heads.div_ceil(4)")]] uint32_t head_group,

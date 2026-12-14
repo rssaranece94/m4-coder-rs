@@ -63,6 +63,9 @@ impl<B: Backend> Engine<B> {
         self: &Arc<Self>,
         model_path: &Path,
     ) -> Result<LanguageModel<B>, EngineLoadLanguageModelError<B>> {
+        if model_path.is_file() {
+            return crate::ollama_model::load_ollama_language_model(self, model_path).await;
+        }
         let config: LanguageModelConfig = serde_json::from_slice(&file::read(model_path.join("config.json")).await?)?;
         if config.vision_config.is_some() && config.decoder_config.ple_model_config.is_some() {
             return Err(EngineLoadLanguageModelError::UnsupportedVisionPerLayerEmbedding);
@@ -144,6 +147,31 @@ impl<B: Backend> Engine<B> {
 }
 
 impl<B: Backend> LanguageModel<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        engine: Arc<Engine<B>>,
+        decoder: Decoder<B>,
+        speculator: Option<DFlashTfmSpeculator<B>>,
+        sampling: Sampling<B>,
+        context_ring_update: <B::Kernels as Kernels>::ContextRingUpdateKernel,
+        generation_config: GenerationConfig,
+        tokenizer: Arc<Tokenizer>,
+        vision_model: Option<VisionModel<B>>,
+        vocab_size: usize,
+    ) -> Self {
+        Self {
+            engine,
+            decoder,
+            speculator,
+            sampling,
+            context_ring_update,
+            generation_config,
+            tokenizer,
+            vision_model,
+            vocab_size,
+        }
+    }
+
     pub fn max_context_length(&self) -> Option<u32> {
         let decoder_limit = self.decoder.max_context_length();
         let speculator_limit = self.speculator.as_ref().map(DFlashTfmSpeculator::max_context_length);

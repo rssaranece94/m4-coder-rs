@@ -4,6 +4,7 @@
 mod config;
 mod data_type;
 mod encodable_block;
+mod ollama_model;
 mod safetensors;
 pub mod safetensors_ollama;
 mod speculators;

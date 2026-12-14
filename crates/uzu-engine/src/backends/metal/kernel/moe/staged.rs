@@ -13,7 +13,8 @@ use crate::{
             kernel::{
                 MoeDownMetalKernel, MoeGateUpMetalKernel, MoeGroupExpertsMetalKernel, MoeOutputMetalKernel,
                 MoeQuantizeInputMetalKernel, MoeRouterLogitsMetalKernel, MoeSelectExpertsMetalKernel,
-                MoeSortChunksLptMetalKernel, MoeTrellisRotateInPlaceMetalKernel, MoeTrellisRotateMetalKernel,
+                MoeSharedGateAddMetalKernel, MoeSortChunksLptMetalKernel, MoeTrellisRotateInPlaceMetalKernel,
+                MoeTrellisRotateMetalKernel,
                 moe::{MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
@@ -101,6 +102,7 @@ pub(super) struct MoeStaged {
     direct: Option<Projections>,
     grouped: Projections,
     finish: MoeOutputMetalKernel,
+    shared_gate_add: [MoeSharedGateAddMetalKernel; 2],
 }
 
 impl MoeStaged {
@@ -194,7 +196,28 @@ impl MoeStaged {
             direct: needs_direct.then(|| projections(false)).transpose()?,
             grouped: projections(true)?,
             finish: MoeOutputMetalKernel::new(context, model, format)?,
+            shared_gate_add: [
+                MoeSharedGateAddMetalKernel::new(context, model, false)?,
+                MoeSharedGateAddMetalKernel::new(context, model, true)?,
+            ],
         })
+    }
+
+    pub(super) fn encode_add_gated_shared(
+        &self,
+        routed_output: &mut ScratchBuffer,
+        shared_output: &ScratchBuffer,
+        gate_logits: Option<&ScratchBuffer>,
+        batch_dim: u32,
+        cb: &mut MetalCommandBufferEncoding,
+    ) {
+        self.shared_gate_add[usize::from(gate_logits.is_some())].encode(
+            routed_output,
+            shared_output,
+            gate_logits,
+            batch_dim,
+            cb,
+        );
     }
 
     pub(super) fn encode(
@@ -211,11 +234,7 @@ impl MoeStaged {
         let active = shape.num_active_experts();
         let hidden_rows = batch * active;
         let grouped = self.direct.is_none() || (batch > 1 && batch * active >= 2 * (routed + shape.num_shared_experts));
-        let rows_per_token = if grouped {
-            1
-        } else {
-            active
-        };
+        let rows_per_token = active;
 
         let mut logits = cb.allocate_scratch_for_shape(&[batch, routed], DataType::F32)?;
         self.logits.encode(input, weights.router_weights, weights.router_bias, &mut logits, batch, cb);

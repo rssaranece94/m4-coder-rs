@@ -168,7 +168,11 @@ pub(super) fn encode(
                         }
                         for (c, mut value) in row.finish().into_iter().enumerate() {
                             if let (Some(gate), Some(stride)) = (gate, config.gate_row_stride) {
-                                let index = (query * stride + head * config.head_dim) as usize + c;
+                                let index = if config.per_head_gate {
+                                    (query * stride + head) as usize
+                                } else {
+                                    (query * stride + head * config.head_dim) as usize + c
+                                };
                                 let g: f32 = (*gate.as_ptr().cast::<T>().add(index)).as_();
                                 let rounded: T = value.as_();
                                 value = rounded.as_();

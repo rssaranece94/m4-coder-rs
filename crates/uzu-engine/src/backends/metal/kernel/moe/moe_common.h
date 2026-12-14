@@ -534,7 +534,6 @@ METAL_FUNC void project_simd8(
     Store store
 ) {
   auto f32_elems = [](thread simdgroup_float8x8& m) -> thread float2& { return (thread float2&)m.thread_elements(); };
-  auto f16_elems = [](thread simdgroup_half8x8& m) -> thread half2& { return (thread half2&)m.thread_elements(); };
   ushort2 cell = lane_cell(lane);
   uint panels = tok_count > 8 ? 2u : 1u;
   uint input_bases[2];
@@ -578,13 +577,12 @@ METAL_FUNC void project_simd8(
         for (uint tp = 0; tp < 2; ++tp) {
           if (tp >= panels)
             break;
-          simdgroup_half8x8 tokens, experts;
-          simdgroup_float8x8 out;
+          simdgroup_float8x8 tokens, experts, out;
           f32_elems(out) = prods[r][tp];
           UZU_UNROLL(full)
           for (uint i = 0; i < 4; ++i) {
-            f16_elems(tokens) = half2(as_type<bfloat2>(a[tp][i]));
-            f16_elems(experts) = half2(as_type<half2>(b0[i])[cell.x % 2], as_type<half2>(b1[i])[cell.x % 2]);
+            f32_elems(tokens) = float2(as_type<bfloat2>(a[tp][i]));
+            f32_elems(experts) = float2(as_type<half2>(b0[i])[cell.x % 2], as_type<half2>(b1[i])[cell.x % 2]);
             simdgroup_multiply_accumulate(out, tokens, experts, out);
           }
           prods[r][tp] = f32_elems(out);

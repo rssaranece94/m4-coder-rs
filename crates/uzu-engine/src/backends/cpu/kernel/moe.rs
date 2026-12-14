@@ -506,4 +506,36 @@ impl MoeKernel for CpuMoeKernel {
 
         Ok(())
     }
+
+    fn encode_add_gated_shared(
+        &self,
+        routed_output: &mut <Cpu as Backend>::ScratchBuffer,
+        shared_output: &<Cpu as Backend>::ScratchBuffer,
+        gate_logits: Option<&<Cpu as Backend>::ScratchBuffer>,
+        batch_dim: u32,
+        command_buffer: &mut CpuCommandBufferEncoding,
+    ) -> Result<(), CpuError> {
+        let batch_dim = batch_dim as usize;
+        let model_dim = self.model_dim;
+        let routed_ptr = buffer_ptr_mut::<bf16>(routed_output);
+        let shared_ptr = buffer_ptr::<bf16>(shared_output);
+        let gate_ptr = gate_logits.map(buffer_ptr::<bf16>);
+        command_buffer.push_command(move || unsafe {
+            for token in 0..batch_dim {
+                let g = gate_ptr
+                    .map(|p| {
+                        let x = (*p.as_ptr().add(token)).to_f32();
+                        1.0f32 / (1.0f32 + (-x).exp())
+                    })
+                    .unwrap_or(1.0);
+                for col in 0..model_dim {
+                    let idx = token * model_dim + col;
+                    let r = (*routed_ptr.as_ptr().add(idx)).to_f32();
+                    let s = (*shared_ptr.as_ptr().add(idx)).to_f32();
+                    *routed_ptr.as_ptr().add(idx) = bf16::from_f32(r + g * s);
+                }
+            }
+        });
+        Ok(())
+    }
 }

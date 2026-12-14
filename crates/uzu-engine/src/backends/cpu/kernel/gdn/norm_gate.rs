@@ -16,6 +16,7 @@ use crate::{backends::common::gpu_types::activation_type::ActivationType, data_t
 #[kernel(DeltaNetNormGate)]
 #[variants(T, f32, bf16)]
 pub fn delta_net_norm_gate<T: DataTypeRepr + Float>(
+    #[optional(has_raw_in)] raw_in: Option<*const f32>,
     in_out: *mut T,
     in_proj: *const T,
     norm_weight: *const f32,
@@ -28,6 +29,7 @@ pub fn delta_net_norm_gate<T: DataTypeRepr + Float>(
     activation_alpha: f32,
     suffix_len: u32,
     #[specialize] act_type: ActivationType,
+    #[specialize] has_raw_in: bool,
 ) {
     let in_out_ptr = in_out as *const T;
     let num_v_heads = num_v_heads as usize;
@@ -43,13 +45,21 @@ pub fn delta_net_norm_gate<T: DataTypeRepr + Float>(
 
             let mut sumsq = 0.0f32;
             for i in 0..head_v_dim {
-                let val = unsafe { (*in_out_ptr.add(base + i)).to_f32().unwrap() };
+                let val = if has_raw_in {
+                    unsafe { *raw_in.unwrap().add(base + i) }
+                } else {
+                    unsafe { (*in_out_ptr.add(base + i)).to_f32().unwrap() }
+                };
                 sumsq += val * val;
             }
             let inv_rms = 1.0 / (sumsq / head_v_dim as f32 + norm_epsilon).sqrt();
 
             for i in 0..head_v_dim {
-                let o_i = unsafe { (*in_out_ptr.add(base + i)).to_f32().unwrap() };
+                let o_i = if has_raw_in {
+                    unsafe { *raw_in.unwrap().add(base + i) }
+                } else {
+                    unsafe { (*in_out_ptr.add(base + i)).to_f32().unwrap() }
+                };
                 let norm_w = unsafe { *norm_weight.add(i) };
                 let z_idx = token * total_proj_dim + conv_dim + hv * head_v_dim + i;
                 let z_i = unsafe { (*in_proj.add(z_idx)).to_f32().unwrap() };

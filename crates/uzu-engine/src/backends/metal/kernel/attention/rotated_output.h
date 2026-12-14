@@ -20,7 +20,8 @@ METAL_FUNC void store_output_row(
     const uint kv_head_index,
     const uint grouped_row,
     const uint gate_row_stride,
-    const bool has_gate
+    const bool has_gate,
+    const bool per_head_gate = false
 ) {
   constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
   const uint head_in_group = grouped_row / params.q_len;
@@ -28,7 +29,8 @@ METAL_FUNC void store_output_row(
   const uint q_head_index = kv_head_index * params.gqa_factor + head_in_group;
   device T* output_row =
       output + size_t(q_head_index) * params.o_strides[1] + size_t(query_position) * params.o_strides[2];
-  const device T* gate_row = gate + query_position * gate_row_stride + q_head_index * HEAD_DIM;
+  const device T* gate_row = gate + query_position * gate_row_stride + (per_head_gate ? q_head_index : q_head_index * HEAD_DIM);
+  const float gate_scalar = (has_gate && per_head_gate) ? float(gate_row[0]) : 0.0f;
   const float sink_term = has_sinks ? fast::exp2(float(sinks[q_head_index]) * M_LOG2E_F - row_max) : 0.0f;
   const float inverse_denominator = denominator > 0.0f ? 1.0f / (denominator + sink_term) : 0.0f;
   METAL_PRAGMA_UNROLL
@@ -41,7 +43,8 @@ METAL_FUNC void store_output_row(
     const uint channel = value_index * METAL_SIMD_SIZE + lane;
     T result = static_cast<T>(rotated[value_index] * uzu::kv_layout::rotation_sign(channel));
     if (has_gate) {
-      result = static_cast<T>(sigmoid_gate(float(result), float(gate_row[channel])));
+      const float g = per_head_gate ? gate_scalar : float(gate_row[channel]);
+      result = static_cast<T>(sigmoid_gate(float(result), g));
     }
     output_row[channel] = result;
   }

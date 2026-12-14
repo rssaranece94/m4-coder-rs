@@ -42,6 +42,7 @@ pub struct AttentionKernelConfig {
     pub num_q_heads: u32,
     pub has_sinks: bool,
     pub gate_row_stride: Option<u32>,
+    pub per_head_gate: bool,
     pub is_kv_cache_ring: bool,
     pub is_causal: bool,
     pub sliding_window_size: Option<u32>,

@@ -72,6 +72,8 @@ pub struct AttentionConfig {
     pub has_qkvg_biases: bool,
     pub has_out_biases: bool,
     pub has_gate: bool,
+    #[serde(default)]
+    pub has_per_head_gate: bool,
     pub normalize_values: bool,
     pub is_kv_sharing: bool,
     pub log_scaling_config: Option<LogScalingConfig>,
@@ -88,6 +90,15 @@ impl AttentionConfig {
             heads += self.num_heads; // gate
         }
         heads
+    }
+
+    /// Total output rows of `qkvg_projection` excluding any sparse indexer projection.
+    pub fn qkvg_projection_dim(&self) -> u32 {
+        let mut dim = self.qkvg_head_count() * self.head_dim;
+        if self.has_per_head_gate && !self.has_gate {
+            dim += self.num_heads;
+        }
+        dim
     }
 
     pub fn value_norm_config(&self) -> Option<NormalizationConfig> {

@@ -39,6 +39,7 @@ KERNEL(AttentionVector)(
     const bool is_sliding_window SPECIALIZE,
     const bool is_trie SPECIALIZE,
     const bool has_gate SPECIALIZE,
+    const bool per_head_gate SPECIALIZE_IF(!SPLIT_KV && has_gate),
     const bool has_sinks SPECIALIZE,
     const uint num_kv_heads SPECIALIZE,
     const ThreadContext thread_context,
@@ -213,7 +214,8 @@ KERNEL(AttentionVector)(
           kv_head,
           row + q - kv_head * params.q_len * params.gqa_factor,
           gate_row_stride,
-          has_gate
+          has_gate,
+          per_head_gate
       );
     }
   }

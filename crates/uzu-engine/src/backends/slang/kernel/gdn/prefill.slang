@@ -2,15 +2,16 @@
 import definitions;
 
 [[Variants("T", "float, BFloat16")]]
+[[Variants("OutT", "float, BFloat16")]]
 [[Variants("HEAD_K_DIM", "128")]]
-[[Public]] [[Kernel]] func DeltaNetPrefill<T, let HEAD_K_DIM: uint32_t>(
+[[Public]] [[Kernel]] func DeltaNetPrefill<T, OutT, let HEAD_K_DIM: uint32_t>(
   StructuredBuffer<float> q_norm,
   StructuredBuffer<float> k_norm,
   StructuredBuffer<float> beta_buf,
   StructuredBuffer<float> decay_buf,
   StructuredBuffer<T> in_proj,
   RWStructuredBuffer<float> state,
-  RWStructuredBuffer<T> out,
+  RWStructuredBuffer<OutT> out,
   uint32_t num_v_heads,
   uint32_t num_k_heads,
   uint32_t head_v_dim,

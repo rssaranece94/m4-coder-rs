@@ -15,8 +15,9 @@ using namespace metal;
 #define HEADS_PER_GROUP 4
 
 template <typename T>
-VARIANTS(T, bfloat)
+VARIANTS(T, float, bfloat)
 PUBLIC KERNEL(DeltaNetNormGate)(
+    device const float* raw_in OPTIONAL(has_raw_in),
     device T* in_out,
     device const T* in_proj,
     device const float* norm_weight,
@@ -29,6 +30,7 @@ PUBLIC KERNEL(DeltaNetNormGate)(
     constant const float& activation_alpha,
     constant const uint& suffix_len,
     const ActivationType act_type SPECIALIZE,
+    const bool has_raw_in SPECIALIZE,
     const ThreadContext thread_context,
     const uint token_idx GROUPS(suffix_len),
     const uint head_group GROUPS(num_v_heads.div_ceil(HEADS_PER_GROUP)),
@@ -41,9 +43,10 @@ PUBLIC KERNEL(DeltaNetNormGate)(
   }
   const uint channel = thread_context.simd_lane_id * hadamard::VECTOR_SIZE;
   const uint column = hv_idx * HEAD_V_DIM + channel;
+  const uint out_offset = token_idx * value_dim + column;
 
-  device T* out = in_out + token_idx * value_dim + column;
-  const float4 values = float4(load_vec4(out));
+  device T* out = in_out + out_offset;
+  const float4 values = has_raw_in ? load_vec4(raw_in + out_offset) : float4(load_vec4(out));
   const float inv_rms = rsqrt(simd_sum(dot(values, values)) / float(head_v_dim) + norm_epsilon);
   const float4 weights = load_vec4(norm_weight + channel);
   const float4 gates = float4(load_vec4(in_proj + token_idx * total_proj_dim + conv_dim + column));

@@ -2,8 +2,12 @@
 use std::path::PathBuf;
 use std::{
     collections::HashMap,
+    os::unix::fs::FileExt as StdFileExt,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use derive_more::Debug;
@@ -13,6 +17,7 @@ use thiserror::Error;
 use crate::{
     backends::common::{Backend, Context, CpuBuffer, GlobalBufferCpuGpu},
     data_type::{DataType, DataTypeRepr},
+    safetensors_ollama::{OllamaManifest, OllamaShardedPleTable},
     utils::{file::File, size_for_shape::size_for_shape, strict_serde::DeserializeStrictOwned},
 };
 
@@ -115,7 +120,7 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
 
     pub fn tree(&self) -> ParameterTree<'_, B> {
         ParameterTree {
-            loader: self,
+            source: ParameterSourceRef::File(self),
             prefix: String::new(),
         }
     }
@@ -137,8 +142,305 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum VirtualTensorSource {
+    OllamaBlob {
+        blob_key: String,
+        subtensor_name: String,
+        dtype: DataType,
+        shape: Box<[u32]>,
+        bf16_to_f32: bool,
+    },
+    /// Reads `(num_chunks * 2)` row-blocks from an Ollama BF16 matrix, keeping either even (`part = 0`: Q)
+    /// or odd (`part = 1`: Gate) chunks.
+    OllamaDeinterleavedChunks {
+        blob_key: String,
+        subtensor_name: String,
+        dtype: DataType,
+        shape: Box<[u32]>,
+        num_chunks: u32,
+        chunk_rows: u32,
+        part: u32,
+    },
+    /// Reads `[experts, 2 * half_rows, ...]` and swaps the two `half_rows` halves per expert (`[gate, up]` -> `[up, gate]`).
+    OllamaExpertHalfSwapped {
+        blob_key: String,
+        subtensor_name: String,
+        dtype: DataType,
+        shape: Box<[u32]>,
+        experts: u32,
+    },
+    ShardedPle {
+        table: Arc<OllamaShardedPleTable>,
+        dtype: DataType,
+        shape: Box<[u32]>,
+    },
+    #[allow(dead_code)]
+    InMemory {
+        dtype: DataType,
+        shape: Box<[u32]>,
+        bytes: Arc<[u8]>,
+    },
+}
+
+struct VirtualTensorEntry {
+    source: VirtualTensorSource,
+    read: AtomicBool,
+}
+
+pub(crate) struct VirtualParameterProvider<'a, B: Backend> {
+    manifest: Arc<OllamaManifest>,
+    context: &'a B::Context,
+    metadata: HashMap<String, String>,
+    tensors: HashMap<String, VirtualTensorEntry>,
+}
+
+impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
+    pub fn new(
+        manifest: Arc<OllamaManifest>,
+        context: &'a B::Context,
+    ) -> Self {
+        Self {
+            manifest,
+            context,
+            metadata: HashMap::new(),
+            tensors: HashMap::new(),
+        }
+    }
+
+    pub fn insert_metadata(
+        &mut self,
+        key: impl Into<String>,
+        json: impl Into<String>,
+    ) {
+        self.metadata.insert(key.into(), json.into());
+    }
+
+    pub fn insert_tensor(
+        &mut self,
+        key: impl Into<String>,
+        source: VirtualTensorSource,
+    ) {
+        self.tensors.insert(
+            key.into(),
+            VirtualTensorEntry {
+                source,
+                read: AtomicBool::new(false),
+            },
+        );
+    }
+
+    pub fn tree(&self) -> ParameterTree<'_, B> {
+        ParameterTree {
+            source: ParameterSourceRef::Virtual(self),
+            prefix: String::new(),
+        }
+    }
+
+    pub fn assert_all_tensors_read(&self) -> Result<(), ParameterLoaderError<B>> {
+        let mut unread = self
+            .tensors
+            .iter()
+            .filter(|(_, entry)| !entry.read.load(Ordering::Relaxed))
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        if unread.is_empty() {
+            Ok(())
+        } else {
+            unread.sort();
+            Err(ParameterLoaderError::UnreadTensors(unread))
+        }
+    }
+
+    fn read_virtual_bytes(
+        &self,
+        key: &str,
+        expected_shape: &[u32],
+        expected_dtype: DataType,
+        dst: &mut [u8],
+    ) -> Result<(), ParameterLoaderError<B>> {
+        let entry = self.tensors.get(key).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+        let (actual_shape, actual_dtype) = match &entry.source {
+            VirtualTensorSource::OllamaBlob {
+                shape,
+                dtype,
+                ..
+            }
+            | VirtualTensorSource::OllamaDeinterleavedChunks {
+                shape,
+                dtype,
+                ..
+            }
+            | VirtualTensorSource::OllamaExpertHalfSwapped {
+                shape,
+                dtype,
+                ..
+            }
+            | VirtualTensorSource::ShardedPle {
+                shape,
+                dtype,
+                ..
+            }
+            | VirtualTensorSource::InMemory {
+                shape,
+                dtype,
+                ..
+            } => (shape.as_ref(), *dtype),
+        };
+        if (actual_shape, actual_dtype) != (expected_shape, expected_dtype) {
+            return Err(ParameterLoaderError::InvalidTensor {
+                key: key.to_owned(),
+                shape: actual_shape.into(),
+                data_type: actual_dtype,
+                expected_shape: expected_shape.into(),
+                expected_data_type: expected_dtype,
+            });
+        }
+        let expected_size = size_for_shape(expected_shape, expected_dtype);
+        if dst.len() != expected_size {
+            return Err(ParameterLoaderError::InvalidTensorRepresentation {
+                key: key.to_owned(),
+                shape: actual_shape.into(),
+                data_type: actual_dtype,
+                expected_size,
+                global_offset: 0,
+                begin: 0,
+                end: dst.len() as u64,
+            });
+        }
+        match &entry.source {
+            VirtualTensorSource::OllamaBlob {
+                blob_key,
+                subtensor_name,
+                bf16_to_f32,
+                ..
+            } => {
+                let (path, data_off, _meta, hdr) = self.manifest.read_tensor_header(blob_key)?;
+                let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+                let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
+                let file = std::fs::File::open(path)?;
+                if *bf16_to_f32 {
+                    if raw_len * 2 != expected_size {
+                        return Err(ParameterLoaderError::InvalidTensorRepresentation {
+                            key: key.to_owned(),
+                            shape: actual_shape.into(),
+                            data_type: actual_dtype,
+                            expected_size,
+                            global_offset: data_off,
+                            begin: meta.data_offsets.0,
+                            end: meta.data_offsets.1,
+                        });
+                    }
+                    let mut tmp = vec![0u8; raw_len];
+                    StdFileExt::read_exact_at(&file, &mut tmp, data_off + meta.data_offsets.0)?;
+                    for (idx, chunk) in tmp.chunks_exact(2).enumerate() {
+                        let bf_bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        let f32_bits = (u32::from(bf_bits) << 16).to_le_bytes();
+                        dst[idx * 4..idx * 4 + 4].copy_from_slice(&f32_bits);
+                    }
+                } else {
+                    if raw_len != expected_size {
+                        return Err(ParameterLoaderError::InvalidTensorRepresentation {
+                            key: key.to_owned(),
+                            shape: actual_shape.into(),
+                            data_type: actual_dtype,
+                            expected_size,
+                            global_offset: data_off,
+                            begin: meta.data_offsets.0,
+                            end: meta.data_offsets.1,
+                        });
+                    }
+                    StdFileExt::read_exact_at(&file, dst, data_off + meta.data_offsets.0)?;
+                }
+            },
+            VirtualTensorSource::OllamaDeinterleavedChunks {
+                blob_key,
+                subtensor_name,
+                num_chunks,
+                chunk_rows,
+                part,
+                ..
+            } => {
+                let (path, data_off, _meta, hdr) = self.manifest.read_tensor_header(blob_key)?;
+                let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+                let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
+                assert_eq!(raw_len, expected_size * 2);
+                let chunk_bytes = expected_size / *num_chunks as usize;
+                let file = std::fs::File::open(path)?;
+                let _ = chunk_rows;
+                for c in 0..*num_chunks as usize {
+                    let src_idx = c * 2 + *part as usize;
+                    StdFileExt::read_exact_at(
+                        &file,
+                        &mut dst[c * chunk_bytes..(c + 1) * chunk_bytes],
+                        data_off + meta.data_offsets.0 + (src_idx * chunk_bytes) as u64,
+                    )?;
+                }
+            },
+            VirtualTensorSource::OllamaExpertHalfSwapped {
+                blob_key,
+                subtensor_name,
+                experts,
+                ..
+            } => {
+                let (path, data_off, _meta, hdr) = self.manifest.read_tensor_header(blob_key)?;
+                let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+                let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
+                assert_eq!(raw_len, expected_size);
+                let expert_bytes = expected_size / *experts as usize;
+                let half_bytes = expert_bytes / 2;
+                let file = std::fs::File::open(path)?;
+                let base_off = data_off + meta.data_offsets.0;
+                for e in 0..*experts as usize {
+                    let src_e = base_off + (e * expert_bytes) as u64;
+                    let dst_e = e * expert_bytes;
+                    // Source layout is [gate (0..half), up (half..2*half)]; target MoE expects [up, gate].
+                    StdFileExt::read_exact_at(&file, &mut dst[dst_e..dst_e + half_bytes], src_e + half_bytes as u64)?;
+                    StdFileExt::read_exact_at(&file, &mut dst[dst_e + half_bytes..dst_e + expert_bytes], src_e)?;
+                }
+            },
+            VirtualTensorSource::ShardedPle {
+                ..
+            } => {
+                return Err(ParameterLoaderError::KeyNotFound(key.to_owned()));
+            },
+            VirtualTensorSource::InMemory {
+                bytes,
+                ..
+            } => {
+                if bytes.len() != expected_size {
+                    return Err(ParameterLoaderError::InvalidTensorRepresentation {
+                        key: key.to_owned(),
+                        shape: actual_shape.into(),
+                        data_type: actual_dtype,
+                        expected_size,
+                        global_offset: 0,
+                        begin: 0,
+                        end: bytes.len() as u64,
+                    });
+                }
+                dst.copy_from_slice(bytes);
+            },
+        }
+        entry.read.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+enum ParameterSourceRef<'a, B: Backend> {
+    File(&'a ParameterLoader<'a, B>),
+    Virtual(&'a VirtualParameterProvider<'a, B>),
+}
+
+impl<B: Backend> Clone for ParameterSourceRef<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B: Backend> Copy for ParameterSourceRef<'_, B> {}
+
 pub struct ParameterTree<'a, B: Backend> {
-    loader: &'a ParameterLoader<'a, B>,
+    source: ParameterSourceRef<'a, B>,
     prefix: String,
 }
 
@@ -148,7 +450,7 @@ impl<B: Backend> ParameterTree<'_, B> {
         name: &str,
     ) -> Self {
         Self {
-            loader: self.loader,
+            source: self.source,
             prefix: format!("{}{name}.", self.prefix),
         }
     }
@@ -158,23 +460,24 @@ impl<B: Backend> ParameterTree<'_, B> {
         name: &str,
     ) -> Result<T, ParameterLoaderError<B>> {
         let key = format!("{}{name}", self.prefix);
-        let json =
-            self.loader.header.metadata.get(&key).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
+        let json = match self.source {
+            ParameterSourceRef::File(loader) => loader.header.metadata.get(&key),
+            ParameterSourceRef::Virtual(provider) => provider.metadata.get(&key),
+        }
+        .ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
         serde_json::from_str(json).map_err(|source| ParameterLoaderError::MetadataDeserializationError {
             key,
             source,
         })
     }
 
-    fn tensor(
-        &self,
-        name: &str,
+    fn file_tensor<'a>(
+        loader: &'a ParameterLoader<'a, B>,
+        key: String,
         shape: &[u32],
         dtype: DataType,
-    ) -> Result<&TensorInfo, ParameterLoaderError<B>> {
-        let key = format!("{}{name}", self.prefix);
-        let tensor =
-            self.loader.header.tensors.get(&key).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
+    ) -> Result<&'a TensorInfo, ParameterLoaderError<B>> {
+        let tensor = loader.header.tensors.get(&key).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
         if (tensor.shape.as_ref(), tensor.dtype) != (shape, dtype) {
             return Err(ParameterLoaderError::InvalidTensor {
                 key,
@@ -186,13 +489,13 @@ impl<B: Backend> ParameterTree<'_, B> {
         }
         let (start, end) = tensor.data_offsets;
         let expected_size = size_for_shape(shape, dtype);
-        if end.checked_sub(start) != Some(expected_size as u64) || self.loader.data_offset.checked_add(end).is_none() {
+        if end.checked_sub(start) != Some(expected_size as u64) || loader.data_offset.checked_add(end).is_none() {
             return Err(ParameterLoaderError::InvalidTensorRepresentation {
                 key,
                 shape: tensor.shape.clone(),
                 data_type: tensor.dtype,
                 expected_size,
-                global_offset: self.loader.data_offset,
+                global_offset: loader.data_offset,
                 begin: start,
                 end,
             });
@@ -206,9 +509,19 @@ impl<B: Backend> ParameterTree<'_, B> {
         shape: &[u32],
         dtype: DataType,
     ) -> Result<(), ParameterLoaderError<B>> {
-        let tensor = self.tensor(name, shape, dtype)?;
-        tensor.read.store(true, Ordering::Relaxed);
-        Ok(())
+        let key = format!("{}{name}", self.prefix);
+        match self.source {
+            ParameterSourceRef::File(loader) => {
+                let tensor = Self::file_tensor(loader, key, shape, dtype)?;
+                tensor.read.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+            ParameterSourceRef::Virtual(provider) => {
+                let entry = provider.tensors.get(&key).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
+                entry.read.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        }
     }
 
     pub async fn read_buffer(
@@ -217,16 +530,27 @@ impl<B: Backend> ParameterTree<'_, B> {
         shape: &[u32],
         dtype: DataType,
     ) -> Result<B::GlobalGpuBuffer, ParameterLoaderError<B>> {
-        let tensor = self.tensor(name, shape, dtype)?;
-        let (start, end) = tensor.data_offsets;
-        let mut buffer = self
-            .loader
-            .context
-            .create_buffer_cpu_gpu((end - start) as usize)
-            .map_err(ParameterLoaderError::BackendError)?;
-        self.loader.file.read_exact_at(buffer.as_slice_mut::<u8>(), self.loader.data_offset + start).await?;
-        tensor.read.store(true, Ordering::Relaxed);
-        buffer.handoff().map_err(ParameterLoaderError::BackendError)
+        let key = format!("{}{name}", self.prefix);
+        match self.source {
+            ParameterSourceRef::File(loader) => {
+                let tensor = Self::file_tensor(loader, key, shape, dtype)?;
+                let (start, end) = tensor.data_offsets;
+                let mut buffer = loader
+                    .context
+                    .create_buffer_cpu_gpu((end - start) as usize)
+                    .map_err(ParameterLoaderError::BackendError)?;
+                loader.file.read_exact_at(buffer.as_slice_mut::<u8>(), loader.data_offset + start).await?;
+                tensor.read.store(true, Ordering::Relaxed);
+                buffer.handoff().map_err(ParameterLoaderError::BackendError)
+            },
+            ParameterSourceRef::Virtual(provider) => {
+                let expected_size = size_for_shape(shape, dtype);
+                let mut buffer =
+                    provider.context.create_buffer_cpu_gpu(expected_size).map_err(ParameterLoaderError::BackendError)?;
+                provider.read_virtual_bytes(&key, shape, dtype, buffer.as_slice_mut::<u8>())?;
+                buffer.handoff().map_err(ParameterLoaderError::BackendError)
+            },
+        }
     }
 
     pub async fn read_slice<T: DataTypeRepr>(
@@ -234,12 +558,21 @@ impl<B: Backend> ParameterTree<'_, B> {
         name: &str,
         shape: &[u32],
     ) -> Result<Box<[T]>, ParameterLoaderError<B>> {
-        let tensor = self.tensor(name, shape, T::data_type())?;
-        let (start, end) = tensor.data_offsets;
-        let size = (end - start) as usize;
-        let mut data = vec![T::zeroed(); size / size_of::<T>()];
-        self.loader.file.read_exact_at(bytemuck::cast_slice_mut(&mut data), self.loader.data_offset + start).await?;
-        tensor.read.store(true, Ordering::Relaxed);
+        let key = format!("{}{name}", self.prefix);
+        let expected_size = size_for_shape(shape, T::data_type());
+        let mut data = vec![T::zeroed(); expected_size / size_of::<T>()];
+        match self.source {
+            ParameterSourceRef::File(loader) => {
+                let tensor = Self::file_tensor(loader, key, shape, T::data_type())?;
+                let (start, end) = tensor.data_offsets;
+                debug_assert_eq!((end - start) as usize, expected_size);
+                loader.file.read_exact_at(bytemuck::cast_slice_mut(&mut data), loader.data_offset + start).await?;
+                tensor.read.store(true, Ordering::Relaxed);
+            },
+            ParameterSourceRef::Virtual(provider) => {
+                provider.read_virtual_bytes(&key, shape, T::data_type(), bytemuck::cast_slice_mut(&mut data))?;
+            },
+        }
         Ok(data.into_boxed_slice())
     }
 
@@ -253,12 +586,81 @@ impl<B: Backend> ParameterTree<'_, B> {
         shape: &[u32],
         dtype: DataType,
     ) -> Result<TensorRegion, ParameterLoaderError<B>> {
-        let tensor = self.tensor(name, shape, dtype)?;
-        let (start, end) = tensor.data_offsets;
-        tensor.read.store(true, Ordering::Relaxed);
-        Ok(TensorRegion {
-            path: self.loader.path.clone(),
-            range: (self.loader.data_offset + start..self.loader.data_offset + end).into(),
-        })
+        let key = format!("{}{name}", self.prefix);
+        match self.source {
+            ParameterSourceRef::File(loader) => {
+                let tensor = Self::file_tensor(loader, key, shape, dtype)?;
+                let (start, end) = tensor.data_offsets;
+                tensor.read.store(true, Ordering::Relaxed);
+                Ok(TensorRegion {
+                    path: loader.path.clone(),
+                    range: (loader.data_offset + start..loader.data_offset + end).into(),
+                })
+            },
+            ParameterSourceRef::Virtual(provider) => {
+                let entry = provider.tensors.get(&key).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
+                let VirtualTensorSource::OllamaBlob {
+                    blob_key,
+                    subtensor_name,
+                    shape: actual_shape,
+                    dtype: actual_dtype,
+                    ..
+                } = &entry.source
+                else {
+                    return Err(ParameterLoaderError::KeyNotFound(key));
+                };
+                if (actual_shape.as_ref(), *actual_dtype) != (shape, dtype) {
+                    return Err(ParameterLoaderError::InvalidTensor {
+                        key,
+                        shape: actual_shape.clone(),
+                        data_type: *actual_dtype,
+                        expected_shape: shape.into(),
+                        expected_data_type: dtype,
+                    });
+                }
+                let (path, data_off, _meta, hdr) = provider.manifest.read_tensor_header(blob_key)?;
+                let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
+                entry.read.store(true, Ordering::Relaxed);
+                Ok(TensorRegion {
+                    path,
+                    range: (data_off + meta.data_offsets.0..data_off + meta.data_offsets.1).into(),
+                })
+            },
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn claim_sharded_ple(
+        &self,
+        name: &str,
+        shape: &[u32],
+        dtype: DataType,
+    ) -> Result<Option<Arc<OllamaShardedPleTable>>, ParameterLoaderError<B>> {
+        let key = format!("{}{name}", self.prefix);
+        match self.source {
+            ParameterSourceRef::File(_) => Ok(None),
+            ParameterSourceRef::Virtual(provider) => {
+                let entry = provider.tensors.get(&key).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
+                let VirtualTensorSource::ShardedPle {
+                    table,
+                    shape: actual_shape,
+                    dtype: actual_dtype,
+                } = &entry.source
+                else {
+                    return Ok(None);
+                };
+                if (actual_shape.as_ref(), *actual_dtype) != (shape, dtype) {
+                    return Err(ParameterLoaderError::InvalidTensor {
+                        key,
+                        shape: actual_shape.clone(),
+                        data_type: *actual_dtype,
+                        expected_shape: shape.into(),
+                        expected_data_type: dtype,
+                    });
+                }
+                entry.read.store(true, Ordering::Relaxed);
+                Ok(Some(table.clone()))
+            },
+        }
     }
 }

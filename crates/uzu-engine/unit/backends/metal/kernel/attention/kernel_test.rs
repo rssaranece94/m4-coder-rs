@@ -136,6 +136,7 @@ fn attention_matches_cpu() {
                 num_q_heads: q_heads as u32,
                 has_sinks: false,
                 gate_row_stride: gates.as_ref().map(|_| gate_stride as u32),
+                per_head_gate: false,
                 is_kv_cache_ring: false,
                 is_causal: true,
                 sliding_window_size: None,

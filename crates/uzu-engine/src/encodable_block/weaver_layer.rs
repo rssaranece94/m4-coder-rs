@@ -85,6 +85,7 @@ impl<B: Backend> WeaverLayer<B> {
                 num_q_heads: num_heads,
                 has_sinks: false,
                 gate_row_stride: None,
+                per_head_gate: false,
                 is_kv_cache_ring: false,
                 is_causal: true,
                 sliding_window_size: None,

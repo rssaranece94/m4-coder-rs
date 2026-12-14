@@ -394,11 +394,16 @@ fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
         false,
     )
     .unwrap();
-    let prefill_k =
-        <<B as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(&context, T::data_type(), head_k_dim as u32)
-            .unwrap();
+    let prefill_k = <<B as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(
+        &context,
+        T::data_type(),
+        T::data_type(),
+        head_k_dim as u32,
+    )
+    .unwrap();
     let norm_k =
-        <<B as Backend>::Kernels as Kernels>::DeltaNetNormGateKernel::new(&context, T::data_type(), act_type).unwrap();
+        <<B as Backend>::Kernels as Kernels>::DeltaNetNormGateKernel::new(&context, T::data_type(), act_type, false)
+            .unwrap();
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("Failed to create command buffer");
     prep_k.encode(
@@ -434,6 +439,7 @@ fn run_prefill_with_norm_gate_typed<B: Backend, T: DataTypeRepr>(
         &mut command_buffer,
     );
     norm_k.encode(
+        None::<&B::GlobalGpuBuffer>,
         &mut out_array,
         &in_proj_array,
         &norm_weight_array,
@@ -735,6 +741,7 @@ fn bench_delta_net_prefill() {
     let prefill_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(
         &context,
         DataType::BF16,
+        DataType::BF16,
         head_k_dim as u32,
     )
     .unwrap();
@@ -742,6 +749,7 @@ fn bench_delta_net_prefill() {
         &context,
         DataType::BF16,
         ActivationType::SILU,
+        false,
     )
     .unwrap();
 
@@ -811,6 +819,7 @@ fn bench_delta_net_prefill() {
             &mut command_buffer,
         );
         norm_k.encode(
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
             &mut out_array,
             &in_proj_array,
             &norm_weight_array,
@@ -827,4 +836,101 @@ fn bench_delta_net_prefill() {
         block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
     });
     prefill_result.print();
+}
+
+#[cfg(backend = "metal")]
+#[uzu_test]
+fn test_delta_net_prefill_f32_raw_in_matches_update() {
+    let suffix_len = 49usize;
+    let num_v_heads = 32usize;
+    let num_k_heads = 16usize;
+    let head_k_dim = 128usize;
+    let head_v_dim = 128usize;
+    let kernel_size = 4usize;
+    let key_dim = num_k_heads * head_k_dim;
+    let value_dim = num_v_heads * head_v_dim;
+    let conv_dim = 2 * key_dim + value_dim;
+    let total_proj_dim = conv_dim + value_dim + num_v_heads + num_v_heads;
+    let conv_tile_tokens = 16usize;
+    let conv_tiles = suffix_len.div_ceil(conv_tile_tokens);
+    let num_dv_groups = head_v_dim.div_ceil(16) as u32;
+
+    let mut state_seed = 0x9e3779b97f4a7c15u64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        state_seed ^= state_seed << 13;
+        state_seed ^= state_seed >> 7;
+        state_seed ^= state_seed << 17;
+        let u = ((state_seed >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+
+    let in_proj_host: Vec<bf16> = (0..suffix_len * total_proj_dim).map(|_| bf16::from_f32(next_f32(0.5))).collect();
+    let a_log_host: Vec<f32> = (0..num_v_heads).map(|_| next_f32(0.2) - 0.5).collect();
+    let dt_bias_host: Vec<f32> = (0..num_v_heads).map(|_| next_f32(0.2)).collect();
+    let norm_weight_host: Vec<f32> = (0..head_v_dim).map(|_| 1.0 + next_f32(0.2)).collect();
+    let conv_weight_host: Vec<f32> = (0..conv_dim * kernel_size).map(|_| next_f32(0.25)).collect();
+    let init_conv_state: Vec<f32> = (0..conv_dim * (kernel_size - 1)).map(|_| next_f32(0.1)).collect();
+    let init_ssm_state: Vec<f32> = (0..num_v_heads * head_v_dim * head_k_dim).map(|_| next_f32(0.05)).collect();
+
+    let context = block_on(<Metal as Backend>::Context::new()).expect("metal context");
+
+    // Path A: ConvPack -> ConvScan -> PrefillPrep -> Prefill (F32 out) -> NormGate (has_raw_in=true, BF16 out)
+    let in_proj_a = create_buffer_with_data::<Metal, bf16>(&context, &in_proj_host);
+    let mut in_proj_a_mut = create_buffer_with_data::<Metal, bf16>(&context, &in_proj_host);
+    drop(in_proj_a);
+    let a_log_buf = create_buffer_with_data::<Metal, f32>(&context, &a_log_host);
+    let dt_bias_buf = create_buffer_with_data::<Metal, f32>(&context, &dt_bias_host);
+    let norm_w_buf = create_buffer_with_data::<Metal, f32>(&context, &norm_weight_host);
+    let conv_w_buf = create_buffer_with_data::<Metal, f32>(&context, &conv_weight_host);
+    let mut conv_state_a = create_buffer_with_data::<Metal, f32>(&context, &init_conv_state);
+    let mut ssm_state_a = create_buffer_with_data::<Metal, f32>(&context, &init_ssm_state);
+    let mut packed_buf = create_buffer::<Metal, f32>(&context, conv_tiles * (kernel_size - 1) * conv_dim);
+    let mut q_norm_buf = create_buffer::<Metal, f32>(&context, suffix_len * key_dim);
+    let mut k_norm_buf = create_buffer::<Metal, f32>(&context, suffix_len * key_dim);
+    let mut beta_buf = create_buffer::<Metal, f32>(&context, suffix_len * num_v_heads);
+    let mut decay_buf = create_buffer::<Metal, f32>(&context, suffix_len * num_v_heads);
+    let mut raw_out_f32 = create_buffer::<Metal, f32>(&context, suffix_len * value_dim);
+    let mut out_a = create_buffer::<Metal, bf16>(&context, suffix_len * value_dim);
+
+    let pack_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvPackKernel::new(&context, DataType::BF16, kernel_size as u32).unwrap();
+    let scan_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvScanKernel::new(&context, DataType::BF16, kernel_size as u32, false).unwrap();
+    let prep_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(&context, DataType::BF16, DataType::F32, head_k_dim as u32, false).unwrap();
+    let prefill_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(&context, DataType::BF16, DataType::F32, head_k_dim as u32).unwrap();
+    let norm_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetNormGateKernel::new(&context, DataType::BF16, ActivationType::SILU, true).unwrap();
+
+    let mut cb = context.create_command_buffer(None, None).expect("command buffer");
+    pack_k.encode(&conv_state_a, &in_proj_a_mut, &mut packed_buf, suffix_len as u32, conv_tile_tokens as u32, total_proj_dim as u32, conv_dim as u32, &mut cb);
+    scan_k.encode(&packed_buf, &conv_w_buf, None::<&<Metal as Backend>::GlobalGpuBuffer>, &mut in_proj_a_mut, &mut conv_state_a, suffix_len as u32, conv_tile_tokens as u32, conv_dim as u32, total_proj_dim as u32, &mut cb);
+    prep_k.encode(&in_proj_a_mut, &a_log_buf, &dt_bias_buf, &mut q_norm_buf, &mut k_norm_buf, &mut beta_buf, &mut decay_buf, num_v_heads as u32, num_k_heads as u32, key_dim as u32, value_dim as u32, suffix_len as u32, &mut cb);
+    prefill_k.encode(&q_norm_buf, &k_norm_buf, &beta_buf, &decay_buf, &in_proj_a_mut, &mut ssm_state_a, &mut raw_out_f32, num_v_heads as u32, num_k_heads as u32, head_v_dim as u32, key_dim as u32, value_dim as u32, suffix_len as u32, num_dv_groups, &mut cb);
+    norm_k.encode(Some(&raw_out_f32), &mut out_a, &in_proj_a_mut, &norm_w_buf, num_v_heads as u32, head_v_dim as u32, value_dim as u32, conv_dim as u32, total_proj_dim as u32, 1e-6f32, 1.0, suffix_len as u32, &mut cb);
+    block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
+
+    // Path B: 1-by-1 ConvUpdate + DeltaNetUpdate
+    let conv_upd_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvUpdateKernel::new(&context, DataType::BF16, false).unwrap();
+    let upd_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetUpdateKernel::new(&context, DataType::BF16, head_k_dim as u32, ActivationType::SILU).unwrap();
+    let mut conv_state_b = create_buffer_with_data::<Metal, f32>(&context, &init_conv_state);
+    let mut ssm_state_b = create_buffer_with_data::<Metal, f32>(&context, &init_ssm_state);
+    let mut out_b_host = Vec::with_capacity(suffix_len * value_dim);
+    for t in 0..suffix_len {
+        let mut tok_in = create_buffer_with_data::<Metal, bf16>(&context, &in_proj_host[t * total_proj_dim..(t + 1) * total_proj_dim]);
+        let mut tok_out = create_buffer::<Metal, bf16>(&context, value_dim);
+        let mut cb_b = context.create_command_buffer(None, None).expect("command buffer");
+        conv_upd_k.encode(&conv_w_buf, None::<&<Metal as Backend>::GlobalGpuBuffer>, &mut tok_in, &mut conv_state_b, kernel_size as u32, conv_dim as u32, (kernel_size - 1) as u32, &mut cb_b);
+        upd_k.encode(&tok_in, &a_log_buf, &dt_bias_buf, &norm_w_buf, &mut ssm_state_b, &mut tok_out, num_v_heads as u32, num_k_heads as u32, head_v_dim as u32, key_dim as u32, value_dim as u32, 1e-6f32, 1.0, &mut cb_b);
+        block_on(cb_b.end_encoding().submit().wait_until_completed()).unwrap();
+        let tok_vec: Vec<bf16> = buffer_to_vec(&*context, &tok_out);
+        out_b_host.extend(tok_vec);
+    }
+
+    let out_a_host: Vec<bf16> = buffer_to_vec(&*context, &out_a);
+    let state_a_host: Vec<f32> = buffer_to_vec(&*context, &ssm_state_a);
+    let state_b_host: Vec<f32> = buffer_to_vec(&*context, &ssm_state_b);
+    let out_a_f32: Vec<f32> = out_a_host.iter().map(|v| v.to_f32()).collect();
+    let out_b_f32: Vec<f32> = out_b_host.iter().map(|v| v.to_f32()).collect();
+    let max_out_diff = out_a_f32.iter().zip(out_b_f32.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_state_diff = state_a_host.iter().zip(state_b_host.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!("[delta_net F32 raw_in vs 1-by-1 (B=49)] max_out_diff={max_out_diff:.6} max_state_diff={max_state_diff:.6}");
+    assert_close(&out_b_f32, &out_a_f32, 1e-3, 1e-2, "Prefill F32 raw_in vs 1-by-1 output");
+    assert_close(&state_b_host, &state_a_host, 1e-4, 1e-3, "Prefill F32 raw_in vs 1-by-1 state");
 }

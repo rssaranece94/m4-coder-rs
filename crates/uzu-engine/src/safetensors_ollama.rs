@@ -414,6 +414,49 @@ impl OllamaShardedPleTable {
         self.hot_cache.insert(cache_key, &row);
         Ok((row, shard.global_scale))
     }
+
+    pub fn num_rows(&self) -> usize {
+        self.shards.iter().map(|s| s.num_rows).sum()
+    }
+
+    pub fn hot_cache(&self) -> &Arc<HotRowLruCache> {
+        &self.hot_cache
+    }
+
+    /// Reads, caches, and dequantizes a global row index into `row_elems` BF16 values (`dst.len() == row_elems * 2`).
+    pub fn lookup_global_bf16_row(
+        &self,
+        global_row: u32,
+        row_elems: usize,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        assert_eq!(dst.len(), row_elems * 2, "BF16 output slice length mismatch");
+        let rows_per_shard = self.shards[0].num_rows;
+        let shard_idx = (global_row as usize) / rows_per_shard;
+        let row_idx = (global_row as usize) % rows_per_shard;
+        let shard = &self.shards[shard_idx];
+        assert!(row_idx < shard.num_rows, "PLE shard row out of range");
+        assert_eq!(shard.code_row_bytes * 2, row_elems, "NVFP4 code row width mismatch");
+        assert_eq!(shard.scale_row_bytes * 16, row_elems, "NVFP4 scale row width mismatch");
+
+        let (packed, global_scale) = self.lookup_packed_row(shard_idx, row_idx)?;
+        let codes = &packed[..shard.code_row_bytes];
+        let scales = &packed[shard.code_row_bytes..];
+
+        for g in 0..shard.scale_row_bytes {
+            let s = cpu_e4m3_to_f32(scales[g]) * global_scale;
+            let c_base = g * 8;
+            for b in 0..8 {
+                let byte = codes[c_base + b];
+                let e0 = half::bf16::from_f32(cpu_fp4_to_f32(byte & 0xF) * s);
+                let e1 = half::bf16::from_f32(cpu_fp4_to_f32(byte >> 4) * s);
+                let idx0 = g * 16 + b * 2;
+                dst[idx0 * 2..idx0 * 2 + 2].copy_from_slice(&e0.to_le_bytes());
+                dst[(idx0 + 1) * 2..(idx0 + 1) * 2 + 2].copy_from_slice(&e1.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// CPU exact reference for F8E4M3 (OCP FP8) -> f32.

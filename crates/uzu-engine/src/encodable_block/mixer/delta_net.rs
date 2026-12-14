@@ -232,6 +232,7 @@ pub struct DeltaNet<B: Backend> {
     delta_net_prefill_prep: <B::Kernels as Kernels>::DeltaNetPrefillPrepKernel,
     delta_net_prefill: <B::Kernels as Kernels>::DeltaNetPrefillKernel,
     delta_net_norm_gate: <B::Kernels as Kernels>::DeltaNetNormGateKernel,
+    delta_net_norm_gate_inplace: Option<<B::Kernels as Kernels>::DeltaNetNormGateKernel>,
     tree_verify: Option<<B::Kernels as Kernels>::DeltaNetTreeVerify>,
     chunked: Option<<B::Kernels as Kernels>::DeltaNetChunkedPrefill>,
     out_projection: Box<dyn Linear<B>>,
@@ -343,13 +344,18 @@ impl<B: Backend> DeltaNet<B> {
             false,
         )
         .map_err(DeltaNetNewError::Backend)?;
-        let delta_net_prefill =
-            <B::Kernels as Kernels>::DeltaNetPrefillKernel::new(context, outer_data_type, config.head_dim)
-                .map_err(DeltaNetNewError::Backend)?;
+        let delta_net_prefill = <B::Kernels as Kernels>::DeltaNetPrefillKernel::new(
+            context,
+            outer_data_type,
+            INNER_DATA_TYPE,
+            config.head_dim,
+        )
+        .map_err(DeltaNetNewError::Backend)?;
         let delta_net_norm_gate = <B::Kernels as Kernels>::DeltaNetNormGateKernel::new(
             context,
             outer_data_type,
             config.output_gate.act_type(),
+            true,
         )
         .map_err(DeltaNetNewError::Backend)?;
         let (out_projection, out_input) = <dyn Linear<B>>::new_with_input_preparation(
@@ -436,6 +442,7 @@ impl<B: Backend> DeltaNet<B> {
                 delta_net_prefill_prep,
                 delta_net_prefill,
                 delta_net_norm_gate,
+                delta_net_norm_gate_inplace: None,
                 tree_verify,
                 chunked,
                 out_projection,
@@ -644,6 +651,24 @@ impl<B: Backend> DeltaNet<B> {
                         command_buffer,
                     )
                     .map_err(MixerEncodeError::Backend)?;
+                self.delta_net_norm_gate_inplace
+                    .as_ref()
+                    .expect("chunked prefill requires in-place norm gate")
+                    .encode(
+                        None::<&B::ScratchBuffer>,
+                        &mut delta_output,
+                        &in_projected,
+                        &self.norm_weight,
+                        self.num_heads,
+                        self.value_head_dim,
+                        self.value_dim,
+                        self.conv_dim,
+                        self.total_proj_dim,
+                        self.norm_epsilon,
+                        self.output_gate_alpha,
+                        suffix_length,
+                        command_buffer,
+                    );
             } else {
                 let mut prep_q_norm = command_buffer
                     .allocate_scratch_for_shape(&[suffix_length, self.key_dim], INNER_DATA_TYPE)
@@ -656,6 +681,9 @@ impl<B: Backend> DeltaNet<B> {
                     .map_err(MixerEncodeError::Backend)?;
                 let mut prep_decay = command_buffer
                     .allocate_scratch_for_shape(&[suffix_length, self.num_heads], INNER_DATA_TYPE)
+                    .map_err(MixerEncodeError::Backend)?;
+                let mut delta_output_f32 = command_buffer
+                    .allocate_scratch_for_shape(&[suffix_length, self.value_dim], INNER_DATA_TYPE)
                     .map_err(MixerEncodeError::Backend)?;
                 self.delta_net_prefill_prep.encode(
                     &in_projected,
@@ -679,7 +707,7 @@ impl<B: Backend> DeltaNet<B> {
                     &prep_decay,
                     &in_projected,
                     &mut *ssm_state,
-                    &mut delta_output,
+                    &mut delta_output_f32,
                     self.num_heads,
                     self.num_groups,
                     self.value_head_dim,
@@ -689,21 +717,22 @@ impl<B: Backend> DeltaNet<B> {
                     self.value_head_dim.div_ceil(16),
                     command_buffer,
                 );
+                self.delta_net_norm_gate.encode(
+                    Some(&delta_output_f32),
+                    &mut delta_output,
+                    &in_projected,
+                    &self.norm_weight,
+                    self.num_heads,
+                    self.value_head_dim,
+                    self.value_dim,
+                    self.conv_dim,
+                    self.total_proj_dim,
+                    self.norm_epsilon,
+                    self.output_gate_alpha,
+                    suffix_length,
+                    command_buffer,
+                );
             }
-            self.delta_net_norm_gate.encode(
-                &mut delta_output,
-                &in_projected,
-                &self.norm_weight,
-                self.num_heads,
-                self.value_head_dim,
-                self.value_dim,
-                self.conv_dim,
-                self.total_proj_dim,
-                self.norm_epsilon,
-                self.output_gate_alpha,
-                suffix_length,
-                command_buffer,
-            );
         }
 
         Ok(self.out_projection.encode(delta_output, suffix_length, command_buffer)?)

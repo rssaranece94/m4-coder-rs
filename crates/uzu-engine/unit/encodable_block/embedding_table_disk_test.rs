@@ -76,8 +76,14 @@ fn load_shares_file_handles() {
     });
     std::fs::remove_file(&path).expect("remove safetensors");
 
-    assert!(Arc::ptr_eq(&first.file, &second.file), "tables loaded with the same `SharedFiles` share a handle");
-    assert!(!Arc::ptr_eq(&first.file, &separate.file), "tables loaded with different `SharedFiles` don't");
+    assert!(
+        Arc::ptr_eq(first.file.as_ref().unwrap(), second.file.as_ref().unwrap()),
+        "tables loaded with the same `SharedFiles` share a handle"
+    );
+    assert!(
+        !Arc::ptr_eq(first.file.as_ref().unwrap(), separate.file.as_ref().unwrap()),
+        "tables loaded with different `SharedFiles` don't"
+    );
 }
 
 fn lookup(query: &[(&EmbeddingTableDisk, impl AsRef<[u32]>)]) -> std::io::Result<Vec<Vec<u8>>> {

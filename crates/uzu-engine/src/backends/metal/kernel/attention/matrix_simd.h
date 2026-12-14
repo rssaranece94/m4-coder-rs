@@ -101,6 +101,7 @@ METAL_FUNC void attention_matrix_simd(
     bool is_trie,
     bool is_split,
     bool has_gate,
+    bool per_head_gate,
     bool has_sinks,
     const device int* selected_blocks,
     uint blocks_per_query,
@@ -372,7 +373,8 @@ METAL_FUNC void attention_matrix_simd(
             kv_head_index,
             grouped_row,
             gate_row_stride,
-            has_gate
+            has_gate,
+            per_head_gate
         );
       }
       return;

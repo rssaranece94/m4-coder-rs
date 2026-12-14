@@ -50,6 +50,7 @@ pub struct Attention<B: Backend> {
     rope: Option<RoPE<B>>,
     data_type: DataType,
     has_gate: bool,
+    has_per_head_gate: bool,
     projection_dim: u32,
     projection: Box<dyn Linear<B>>,
     qkv_norm_params: QKVNormParams,
@@ -126,7 +127,7 @@ impl<B: Backend> Attention<B> {
         let parameter_tree = attention_tree.as_ref().unwrap_or(parameter_tree);
         let (projection, in_projection_input_hadamard_factors) = <dyn Linear<B>>::new_with_input_rht(
             hidden_dim,
-            config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim),
+            config.qkvg_projection_dim() + indexer.as_ref().map_or(0, Indexer::projection_dim),
             data_type,
             config.has_qkvg_biases,
             &parameter_tree.subtree("qkvg_projection"),
@@ -233,7 +234,7 @@ impl<B: Backend> Attention<B> {
         let is_kv_cache_ring = ring_capacity.is_some();
 
         let projection_dim =
-            config.qkvg_head_count() * config.head_dim + indexer.as_ref().map_or(0, Indexer::projection_dim);
+            config.qkvg_projection_dim() + indexer.as_ref().map_or(0, Indexer::projection_dim);
         let kernel = <B::Kernels as Kernels>::AttentionKernel::new(
             context,
             AttentionKernelConfig {
@@ -241,7 +242,8 @@ impl<B: Backend> Attention<B> {
                 num_groups,
                 num_q_heads,
                 has_sinks: sinks.is_some(),
-                gate_row_stride: config.has_gate.then_some(projection_dim),
+                gate_row_stride: (config.has_gate || config.has_per_head_gate).then_some(projection_dim),
+                per_head_gate: config.has_per_head_gate && !config.has_gate,
                 is_kv_cache_ring,
                 is_causal,
                 sliding_window_size,
@@ -286,6 +288,7 @@ impl<B: Backend> Attention<B> {
             rope,
             data_type,
             has_gate: config.has_gate,
+            has_per_head_gate: config.has_per_head_gate && !config.has_gate,
             projection_dim,
             projection,
             qkv_norm_params,
@@ -316,11 +319,17 @@ impl<B: Backend> Attention<B> {
             } => todo!("separate QKV projections"),
         };
 
-        let gate = self.has_gate.then(|| {
-            qkvg.subrange(
+        let gate = if self.has_gate {
+            Some(qkvg.subrange(
                 (self.projection_dim - self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes()..,
-            )
-        });
+            ))
+        } else if self.has_per_head_gate {
+            Some(qkvg.subrange(
+                (self.projection_dim - self.num_q_heads) as usize * self.data_type.size_in_bytes()..,
+            ))
+        } else {
+            None
+        };
 
         let attention_output = {
             // Allocated before the indexer so they can't alias the block scores RadixTopK still reads (a false barrier).

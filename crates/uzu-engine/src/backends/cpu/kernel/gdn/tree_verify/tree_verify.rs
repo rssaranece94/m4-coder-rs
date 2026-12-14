@@ -151,6 +151,7 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
         }
     }
     delta_net_norm_gate::<T>(
+        None,
         o,
         in_proj,
         norm_weight,
@@ -163,5 +164,6 @@ pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
         activation_alpha,
         tree_size as u32,
         act_type,
+        false,
     );
 }

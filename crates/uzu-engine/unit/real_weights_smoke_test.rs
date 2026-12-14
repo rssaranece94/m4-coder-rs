@@ -12,7 +12,6 @@ use crate::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding, Context, CpuBuffer,
             gpu_types::{gemm::GemmDTransform, microfloat::MicrofloatFormat},
         },
-        cpu::Cpu,
         metal::Metal,
     },
     data_type::DataType,
@@ -579,11 +578,232 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
         "Co-resident budget ({}) exceeded 38.5 GiB watermark!",
         snap.effective_used_bytes
     );
-    let _ = (Cpu::new_context_unused_marker(), bf16::ZERO, nvfp4_stream_bytes);
+    let _ = (bf16::ZERO, nvfp4_stream_bytes);
 }
 
-#[allow(dead_code)]
-trait CpuContextMarker {
-    fn new_context_unused_marker() {}
+#[uzu_test]
+fn real_weights_lfm3_64_token_ollama_parity() {
+    if !have_local_ollama_models() {
+        eprintln!("[lfm3_parity] skipped: local /Users/Shared/ollama manifests not present");
+        return;
+    }
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Recorded from `lfm3:1.7b-mxfp8` on local Ollama (`temperature=0, repeat_penalty=1.0, top_k=1, num_predict=64`).
+    const PROMPT_TOKENS: [u64; 35] = [
+        124894, 124899, 5922, 207, 22497, 267, 47300, 1446, 3570, 20459, 116773, 7946, 34, 331, 2251, 17, 9495, 331,
+        2251, 72, 1492, 40238, 20, 415, 267, 8771, 2982, 6581, 22, 124900, 207, 124899, 63514, 207, 124901,
+    ];
+    const EXPECTED_TOKENS: [u64; 64] = [
+        2083, 1094, 310, 5272, 267, 47300, 1446, 3570, 20459, 116773, 7946, 34, 331, 2251, 17, 9495, 331, 2251, 72,
+        1492, 40238, 20, 415, 267, 8771, 2982, 6581, 22, 440, 1446, 1252, 1288, 278, 92189, 91230, 1579, 39, 30628,
+        91230, 8055, 34, 410, 16, 24, 10463, 24, 20, 410, 16, 25, 10463, 25, 20, 410, 16, 26, 10463, 25, 20, 4222, 22,
+        1938, 1094, 310,
+    ];
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let generated: Vec<u64> = runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let load_t0 = Instant::now();
+        let model = engine
+            .load_language_model(Path::new(LFM3_MANIFEST))
+            .await
+            .expect("load real lfm3:1.7b-mxfp8 from Ollama manifest");
+        eprintln!("[lfm3_parity] loaded LFM3 in {:?}", load_t0.elapsed());
+
+        let mut state = model.create_empty_state(Some(512), 42).expect("create LFM3 state");
+        let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            timestamps: None,
+            grammar: None,
+        };
+        let mut stream = model
+            .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT_TOKENS)], &mut state, options)
+            .expect("start LFM3 stream");
+
+        let mut out = Vec::with_capacity(64);
+        let gen_t0 = Instant::now();
+        for _ in 0..64 {
+            match stream.generate().await.expect("generate token") {
+                Some(tok) => out.push(tok),
+                None => break,
+            }
+        }
+        let elapsed = gen_t0.elapsed();
+        let _ = stream.close().await;
+        eprintln!(
+            "[lfm3_parity] generated {} tokens in {:?} ({:.1} tok/s)",
+            out.len(),
+            elapsed,
+            out.len() as f64 / elapsed.as_secs_f64()
+        );
+
+        out
+    });
+
+    let matched = generated
+        .iter()
+        .zip(EXPECTED_TOKENS.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    eprintln!("[lfm3_parity] matched_prefix={matched}/64\n  got:      {generated:?}\n  expected: {EXPECTED_TOKENS:?}");
+    assert!(
+        matched >= 62,
+        "LFM3 Ollama parity regression (prefix matched {matched}/64, expected >= 62)"
+    );
 }
-impl CpuContextMarker for Cpu {}
+
+#[uzu_test]
+fn real_weights_qwen4_64_token_ollama_parity() {
+    if !have_local_ollama_models() {
+        eprintln!("[qwen4_parity] skipped: local /Users/Shared/ollama manifests not present");
+        return;
+    }
+
+    // Recorded from `qwen4:35b-a3b-nvfp4` on local Ollama (`temperature=0, repeat_penalty=1.0, top_k=1, num_predict=64`).
+    const CONTEXT: [u64; 113] = [
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
+        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522,
+        4479, 3847, 13, 248046, 198, 248045, 74455, 198, 248068,
+        // 64 expected generated tokens:
+        760, 1156, 6587, 264, 32671, 709, 1510, 72758, 38044, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608,
+        18971, 11, 440, 264, 9522, 4479, 3847, 13, 6558, 728, 3165, 4101, 11, 39318, 13099, 1970, 13, 271, 35944, 778,
+        25, 16000, 7465, 13, 560, 21, 19, 73111, 888, 36879, 506, 15336, 7, 24, 18, 553, 353, 1220, 6088, 421, 303,
+        279, 4479,
+    ];
+    let prompt_tokens = &CONTEXT[..49];
+    let expected_tokens = &CONTEXT[49..];
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let generated = runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let load_t0 = Instant::now();
+        let model = engine
+            .load_language_model(Path::new(QWEN4_MANIFEST))
+            .await
+            .expect("load real qwen4:35b-a3b-nvfp4 from Ollama manifest");
+        let gov_snap = engine.governor().snapshot();
+        eprintln!(
+            "[qwen4_parity] loaded Qwen4 in {:?} (wired_used={:.2} GiB)",
+            load_t0.elapsed(),
+            gov_snap.effective_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+
+        let mut state = model.create_empty_state(Some(512), 42).expect("create Qwen4 state");
+        let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            timestamps: None,
+            grammar: None,
+        };
+        let mut stream = model
+            .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_tokens)], &mut state, options)
+            .expect("start Qwen4 stream");
+
+        let mut out = Vec::with_capacity(64);
+        let gen_t0 = Instant::now();
+        for _ in 0..64 {
+            match stream.generate().await.expect("generate Qwen4 token") {
+                Some(tok) => out.push(tok),
+                None => break,
+            }
+        }
+        let elapsed = gen_t0.elapsed();
+        let _ = stream.close().await;
+        eprintln!(
+            "[qwen4_parity] generated {} tokens in {:?} ({:.1} tok/s)",
+            out.len(),
+            elapsed,
+            out.len() as f64 / elapsed.as_secs_f64()
+        );
+        out
+    });
+
+    let matched_prefix = generated
+        .iter()
+        .zip(expected_tokens.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let total_pos_eq = generated.iter().zip(expected_tokens.iter()).filter(|(a, b)| a == b).count();
+    let mut dp = vec![vec![0usize; expected_tokens.len() + 1]; generated.len() + 1];
+    for i in 0..generated.len() {
+        for j in 0..expected_tokens.len() {
+            dp[i + 1][j + 1] = if generated[i] == expected_tokens[j] {
+                dp[i][j] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let lcs = dp[generated.len()][expected_tokens.len()];
+    eprintln!(
+        "[qwen4_parity] matched_prefix={matched_prefix}/64 total_pos_eq={total_pos_eq}/64 lcs={lcs}/64\n  got:      {generated:?}\n  expected: {expected_tokens:?}"
+    );
+    assert!(
+        matched_prefix >= 32 && lcs >= 50,
+        "Qwen4 Ollama parity below threshold (matched_prefix={matched_prefix}/64, lcs={lcs}/64)"
+    );
+}
+
+#[uzu_test]
+fn real_weights_qwen4_tg128_speed() {
+    if !have_local_ollama_models() {
+        eprintln!("[qwen4_tg128] skipped: local /Users/Shared/ollama manifests not present");
+        return;
+    }
+
+    const PROMPT: [u64; 49] = [
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
+        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522,
+        4479, 3847, 13, 248046, 198, 248045, 74455, 198, 248068,
+    ];
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let load_t0 = Instant::now();
+        let model = engine
+            .load_language_model(Path::new(QWEN4_MANIFEST))
+            .await
+            .expect("load real qwen4:35b-a3b-nvfp4");
+        let load_elapsed = load_t0.elapsed();
+
+        let mut state = model.create_empty_state(Some(512), 42).expect("create Qwen4 state");
+        let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            timestamps: None,
+            grammar: None,
+        };
+        let mut stream = model
+            .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)], &mut state, options)
+            .expect("start Qwen4 stream");
+
+        let prefill_t0 = Instant::now();
+        let first_tok = stream.generate().await.expect("first token");
+        let prefill_elapsed = prefill_t0.elapsed();
+        assert!(first_tok.is_some());
+
+        let tg_t0 = Instant::now();
+        let mut count = 0usize;
+        for _ in 0..128 {
+            match stream.generate().await.expect("generate Qwen4 token") {
+                Some(_) => count += 1,
+                None => break,
+            }
+        }
+        let tg_elapsed = tg_t0.elapsed();
+        let _ = stream.close().await;
+        let gov = engine.governor().snapshot();
+        let tok_s = count as f64 / tg_elapsed.as_secs_f64();
+        eprintln!(
+            "[qwen4_tg128] load={:?} pp49+first={:?} tg{}={:?} ({:.2} tok/s) wired={:.2} GiB (MTP=off; blk.40 not in Ollama safetensors)",
+            load_elapsed,
+            prefill_elapsed,
+            count,
+            tg_elapsed,
+            tok_s,
+            gov.effective_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        assert_eq!(count, 128);
+        assert!(tok_s >= 15.0, "expected >= 15 tok/s on Qwen4 decode, got {tok_s:.2}");
+    });
+}

@@ -601,6 +601,7 @@ fn build_synthetic_qwen4_transformer(tag: &str) -> (TransformerConfig, PathBuf) 
                         has_qkvg_biases: false,
                         has_out_biases: false,
                         has_gate: true,
+                        has_per_head_gate: false,
                         normalize_values: false,
                         is_kv_sharing: false,
                         log_scaling_config: None,

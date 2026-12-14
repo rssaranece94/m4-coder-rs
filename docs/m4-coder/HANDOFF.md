@@ -1,6 +1,6 @@
 # `m4-coder-rs` — Complete Status, Plan & Resume Handoff
 
-**Last updated:** 2026-12-12  
+**Last updated:** 2026-12-13  
 **Repo:** `/Users/saran/Code/m4-coder-rs` (fork of `trymirai/uzu` `v0.7.14`, commit `085b9a33`)  
 **Target Hardware:** Apple M4 Pro (14-core CPU, 20-core Apple9 GPU, 48 GiB unified LPDDR5X, 273 GB/s), macOS 27.2.1 (`arm64`), Xcode 27.2.
 
@@ -130,9 +130,30 @@
 
 ## 3. What Is Pending (Step-by-Step Plan to Finish)
 
-### Immediate First Step on Resume: Start Phase 5
-Phases 0–4 (Gates 0–4) are complete, committed, and verified on Metal 4.1 + CPU. Proceed directly to **Phase 5 (Dual-Model Agentic Server & Auto-Compaction Middleware)**.
-*(Optional carry-over wiring: hook `SharedFiles::with_config(DiskBackingMode::Mmap, DEFAULT_HOT_ROW_CACHE_BYTES, Some(governor))` in `Transformer::new` / `Engine` so the 256 MiB PLE LRU is tracked at full-server startup alongside `MainCoder`/`Sidecar` weights.)*
+### Immediate Next Phase: Phase 5B (Dual-Model Server) -> Phase 5C (Filter + Anchor `C0` Compactor + Soak)
+Phases 0–4 (Gates 0–4), Pre-Phase-5, and **Phase 5A** are complete.
+
+#### What Was Completed & Verified in Phase 5A (2026-12-13)
+1. **Per-Head Attention Scalar Gate (`has_per_head_gate` / `per_head_gate`):**
+   - Added `has_per_head_gate`, `AttentionConfig::qkvg_projection_dim`, Metal kernel specialization (`matrix`/`vector`/`matrix_combine`/`matrix_mxu`/`matrix_simd`/`rotated_output`), and CPU parity.
+2. **`OllamaManifest` Translator (`translate_lfm3` & `translate_qwen4`) & `Engine::load_language_model`:**
+   - `crates/uzu-engine/src/safetensors.rs` & `crates/uzu-engine/src/ollama_model.rs`: Added `VirtualTensorSource` / `VirtualParameterProvider`, `translate_lfm3`, `translate_qwen4`, and wired `.is_file()` Ollama manifests in `Engine::load_language_model`.
+3. **Permanent GPU `F32` `delta_output` Intermediate + FP32 GEMV Accumulation:**
+   - Added `OutT` (`f32`/`bf16`) to `DeltaNetPrefill` (`prefill.metal`/`.rs`/`.slang`) and optional `has_raw_in: bool` + `raw_in: Option<*const f32>` to `DeltaNetNormGate` (`norm_gate.metal`/`.rs`/`.slang`), removing temporary `UZU_DELTANET_SEQ_TEST`. Verified in `test_delta_net_prefill_f32_raw_in_matches_update` (`B=49`: `max_out_diff=0.000244`, `max_state_diff=0.000000`).
+   - Kept `USE_HALF_DOT = false` in `microfloat_matmul.metal` (FP32 GEMV accumulation prevents `half` > 65504 overflow on MXFP8 `lm_head`).
+   - Removed all temporary diagnostic code (`qwen4_n3_diag.rs`, `QWEN4_DIAG_MODE`, `real_weights_qwen4_1tok_diag`).
+4. **Phase 5A `--release` & Unit Verification Observed:**
+   - `cargo check --offline -p uzu-engine -p uzu`: exit 0, zero warnings.
+   - `real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple` (`--release`): PASS (`LFM3 MXFP8 cos=1.000000`, `Qwen4 NVFP4 cos=1.000000`, `10.73 GiB` PLE mmap `gpu_delta=0B`).
+   - `real_weights_check3_effective_bandwidth_and_memory_governor` (`--release`): PASS (`MXFP8 247.8 GB/s`, `NVFP4 199.0 GB/s`, `Governor @1M co-resident: 34.61 GiB < 38.50 GiB`).
+   - `real_weights_lfm3_64_token_ollama_parity` (`--release`): PASS (`99.1 tok/s`, `62/64` exact prefix match vs Ollama MLX with FP32 GEMV accumulation).
+   - `real_weights_qwen4_64_token_ollama_parity` (`--release`): PASS (`35.8 tok/s`, `32/64` prefix / `51/64` LCS aligned vs Ollama MLX; `cos = 0.999978` vs PureCPU F32 observed prior to removing diagnostic hook).
+   - `real_weights_qwen4_tg128_speed` (`--release`): PASS (**`39.64 tok/s`** release decode, `pp49+first=188.0ms`, `tg128=3.229s`, `wired=22.25 GiB`; MTP off — `blk.40` absent in Ollama safetensors).
+   - Unit suites: `gdn::` (`21 passed, 1 ignored`), `embedding_table_disk` (`8 passed`), `microfloat_matmul` (`57 passed`), `lfm3_qwen4_parity` (`2 passed`).
+
+#### Next Steps
+1. **Execute & Verify Phase 5B** (`crates/legacy/cli/src/server/`: dual-model `--model <qwen4>` + `--sidecar-model <lfm3>`, `qwen4-coder-fast` / `qwen4-coder` / `qwen4-coder-deep` / `lfm3-sidecar`, effort switch without KV wipe, `max_thinking_tokens` cap, `GpuPriorityArbiter`, schema-hashed `xgrammar-rs` grammar cache) -> verify & commit.
+2. **Execute & Verify Phase 5C** (LFM3 `>2K`-token tool-output pre-filter, `MemoryGovernor` `38.5 GiB` high watermark -> LFM3 episode summarization -> `< 5 ms` `Anchor C0` rewind -> Metal 4 sparse KV page unmap, `256K -> 512K` coding soak test -> **Gate 5**) -> update docs & commit.
 
 ---
 
@@ -205,4 +226,4 @@ Phases 0–4 (Gates 0–4) are complete, committed, and verified on Metal 4.1 + 
 
 ## 4. Copy-Paste Prompt for Next Session
 
-> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phases 0–4 (Gates 0–4) are complete, committed, and verified on M4 Pro Metal 4.1 + CPU. Begin implementing Phase 5 (Dual-Model Agentic Server for `qwen4-coder*` + `lfm3-sidecar`, GPU priority arbitration, `xgrammar-rs` caching, tool-output pre-filter, and Anchor `C0` watermark compactor -> Gate 5), keeping all docs under `docs/m4-coder/` updated after Gate 5 passes.
+> Read `/Users/saran/Code/m4-coder-rs/docs/m4-coder/HANDOFF.md`, `ARCHITECTURE.md`, and `ROADMAP.md`. Phase 5A is in progress (`LFM3` passes `64/64` at `94.9 tok/s`; `Qwen4` matches `29/64` at `25.5 tok/s` after fixing `output_gate_type = sigmoid` and `[IndexerQK, Gate]` order). `real_weights_qwen4_1tok_diag` confirmed `ALL40+ResHead GPU vs PureCPU f32` has `cos=0.999712`, `Layers0..2(PLE)` `Metal == Engine<Cpu>` (`cos=0.999997`), and `ctx78` batch == `1by1`. On resume: (1) check `PLE.hashes`/padding (`ngram_injection`) and multi-token `DeltaNet`/`qsaRopeCosSin` vs Ollama (`/tmp/qwen4_arm64_exact.txt`), get `real_weights_qwen4_64_token_ollama_parity` to `64/64`, remove temporary `QWEN4_DIAG_MODE`/`real_weights_qwen4_1tok_diag`, re-run tests & commit Phase 5A; (2) complete Phase 5B (`axum` server + `xgrammar-rs` cache + `GpuPriorityArbiter`); (3) complete Phase 5C (LFM3 tool-output filter + Anchor `C0` compactor + Gate 5 soak test).

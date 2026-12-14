@@ -22,6 +22,7 @@ KERNEL(AttentionMatrixCombine)(
     const constant uint& num_splits,
     const constant uint& gate_row_stride OPTIONAL(has_gate),
     const bool has_gate SPECIALIZE,
+    const bool per_head_gate SPECIALIZE_IF(has_gate),
     const bool has_sinks SPECIALIZE,
     threadgroup float rotation[2 * BD],
     const uint grouped_row_idx GROUPS(grouped_rows),
@@ -102,6 +103,7 @@ KERNEL(AttentionMatrixCombine)(
       kv_head_idx,
       grouped_row_idx,
       gate_row_stride,
-      has_gate
+      has_gate,
+      per_head_gate
   );
 }

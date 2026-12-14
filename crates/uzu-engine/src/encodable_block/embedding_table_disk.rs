@@ -21,6 +21,7 @@ use crate::{
 use crate::{
     data_type::DataType,
     engine::governor::{MemoryGovernor, ModelRole},
+    safetensors_ollama::OllamaShardedPleTable,
     utils::file::{self, ReadTarget, open_random_access},
 };
 #[cfg(all(not(target_arch = "wasm32"), unix))]
@@ -340,10 +341,11 @@ impl Drop for HotRowLruCache {
 /// Like [`EmbeddingTable`](super::embedding_table::EmbeddingTable), but stored on disk (used for ngram embeddings).
 #[cfg(not(target_arch = "wasm32"))]
 pub struct EmbeddingTableDisk {
-    file: Arc<std::fs::File>,
+    file: Option<Arc<std::fs::File>>,
     file_id: u64,
     #[cfg(unix)]
     mmap: Option<Arc<MmapRegion>>,
+    sharded_ple: Option<Arc<OllamaShardedPleTable>>,
     hot_cache: Arc<HotRowLruCache>,
     range: std::range::Range<u64>,
     num_rows: u32,
@@ -466,6 +468,20 @@ impl EmbeddingTableDisk {
         tree: &ParameterTree<'_, B>,
         files: &mut SharedFiles,
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
+        if let Some(sharded_ple) = tree.claim_sharded_ple("records", &[num_rows, row_size as u32], DataType::U8)? {
+            let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+            return Ok(Self {
+                file: None,
+                file_id,
+                #[cfg(unix)]
+                mmap: None,
+                hot_cache: sharded_ple.hot_cache().clone(),
+                sharded_ple: Some(sharded_ple),
+                range: (0..0).into(),
+                num_rows,
+                row_size,
+            });
+        }
         let region = tree.claim("records", &[num_rows, row_size as u32], DataType::U8)?;
         let (file_id, file) = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
         #[cfg(unix)]
@@ -481,10 +497,11 @@ impl EmbeddingTableDisk {
             None
         };
         Ok(Self {
-            file,
+            file: Some(file),
             file_id,
             #[cfg(unix)]
             mmap,
+            sharded_ple: None,
             hot_cache: files.hot_cache.clone(),
             range: region.range,
             num_rows,
@@ -547,21 +564,29 @@ pub fn start_lookup<'a>(
                     }
                     let slot_idx = slots.len();
                     unique_index.insert(cache_key, slot_idx);
-                    if let Some(cached) = table.hot_cache.get(cache_key) {
+                    if let Some(ple) = &table.sharded_ple {
+                        let mut row_bytes = vec![0u8; table.row_size];
+                        if let Err(err) = ple.lookup_global_bf16_row(id, table.row_size / 2, &mut row_bytes) {
+                            slots.push(UniqueSlot::Error(err));
+                        } else {
+                            slots.push(UniqueSlot::Cached(Arc::from(row_bytes)));
+                        }
+                    } else if let Some(cached) = table.hot_cache.get(cache_key) {
                         slots.push(UniqueSlot::Cached(cached));
                     } else {
                         let miss_idx = pending_count + new_reads.len();
                         slots.push(UniqueSlot::Pending(miss_idx));
                         let (target, read_offset) = {
+                            let file = table.file.as_ref().expect("file handle required when not sharded PLE");
                             #[cfg(unix)]
                             if let Some(mmap) = &table.mmap {
                                 (ReadTarget::Mmap(mmap.clone()), id as u64 * table.row_size as u64)
                             } else {
-                                (ReadTarget::File(table.file.clone()), file_offset)
+                                (ReadTarget::File(file.clone()), file_offset)
                             }
                             #[cfg(not(unix))]
                             {
-                                (ReadTarget::File(table.file.clone()), file_offset)
+                                (ReadTarget::File(file.clone()), file_offset)
                             }
                         };
                         new_reads.push((target, read_offset, vec![0u8; table.row_size]));
@@ -594,6 +619,7 @@ pub fn start_lookup<'a>(
 enum UniqueSlot {
     Cached(Arc<[u8]>),
     Pending(usize),
+    Error(io::Error),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -626,20 +652,18 @@ impl PendingLookup<'_> {
         for ((cache, key), row_bytes) in self.miss_targets.into_iter().zip(&fetched_rows) {
             cache.insert(key, row_bytes);
         }
-        let outputs = self
-            .tables
-            .into_iter()
-            .map(|lookup| {
-                let mut rows = Vec::with_capacity(lookup.unique_indices.len() * lookup.table.row_size);
-                for &slot_idx in &lookup.unique_indices {
-                    match &self.slots[slot_idx] {
-                        UniqueSlot::Cached(bytes) => rows.extend_from_slice(bytes),
-                        UniqueSlot::Pending(miss_idx) => rows.extend_from_slice(&fetched_rows[*miss_idx]),
-                    }
+        let mut outputs = Vec::with_capacity(self.tables.len());
+        for lookup in self.tables {
+            let mut rows = Vec::with_capacity(lookup.unique_indices.len() * lookup.table.row_size);
+            for &slot_idx in &lookup.unique_indices {
+                match &self.slots[slot_idx] {
+                    UniqueSlot::Cached(bytes) => rows.extend_from_slice(bytes),
+                    UniqueSlot::Pending(miss_idx) => rows.extend_from_slice(&fetched_rows[*miss_idx]),
+                    UniqueSlot::Error(err) => return Err(io::Error::new(err.kind(), err.to_string())),
                 }
-                rows
-            })
-            .collect();
+            }
+            outputs.push(rows);
+        }
         Ok(outputs)
     }
 }

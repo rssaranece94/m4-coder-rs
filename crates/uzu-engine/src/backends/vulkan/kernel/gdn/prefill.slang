@@ -7,20 +7,21 @@ static const uint DELTA_NET_PREFILL_DV_PER_SIMDGROUP = 4;
 static const uint DELTA_NET_PREFILL_SIMDGROUPS = DELTA_NET_PREFILL_THREADS / SIMD_SIZE;
 
 [[Variants("T", "float, bf16")]]
+[[Variants("OutT", "float, bf16")]]
 [[Kernel]] [[Public]]
 [[Precondition("new", "HEAD_K_DIM == crate::backends::vulkan::gpu_types::constants::DELTA_NET_HEAD_K_DIM")]]
 [[Precondition("encode", "num_k_heads > 0")]]
 [[Precondition("encode", "num_v_heads >= num_k_heads")]]
 [[Precondition("encode", "num_v_heads * head_v_dim <= value_dim")]]
 [[Precondition("encode", "key_dim.is_multiple_of(4)")]]
-func DeltaNetPrefill<T: IStorageFloat>(
+func DeltaNetPrefill<T: IStorageFloat, OutT: IStorageFloat>(
   Ptr<float, Access.Read> q_norm,
   Ptr<float, Access.Read> k_norm,
   Ptr<float, Access.Read> beta_buf,
   Ptr<float, Access.Read> decay_buf,
   Ptr<T, Access.Read> in_proj,
   Ptr<float, Access.ReadWrite> state,
-  Ptr<T, Access.ReadWrite> out,
+  Ptr<OutT, Access.ReadWrite> out,
   uint num_v_heads,
   uint num_k_heads,
   uint head_v_dim,
@@ -88,7 +89,7 @@ func DeltaNetPrefill<T: IStorageFloat>(
     [ForceUnroll]
     for (uint r = 0; r < DELTA_NET_PREFILL_DV_PER_SIMDGROUP; r++) {
       if (lane == 0 && r < rows) {
-        out[out_row + r] = T.fromFloat(o[r]);
+        out[out_row + r] = OutT.fromFloat(o[r]);
       }
     }
 

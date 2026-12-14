@@ -71,32 +71,14 @@ impl MoeShape {
         }
     }
 
-    /// The matrix router splits K into this many parts, so that a router of few tiles still occupies the cores.
+    /// Keep router_parts == 1 so logit accumulation is deterministic (avoids cross-part atomic float adds).
     fn router_parts(
         &self,
-        context: &MetalContext,
-        batch_dim: u32,
-        matmul: MoeMatmul,
+        _context: &MetalContext,
+        _batch_dim: u32,
+        _matmul: MoeMatmul,
     ) -> u32 {
-        if batch_dim == 1 || (batch_dim <= 4 && matmul != MoeMatmul::Mxu8x16x16) {
-            return 1;
-        }
-        let side = if context.supports_mxu {
-            16
-        } else {
-            8
-        };
-        let row_tiles = self.num_routed_total_experts.div_ceil(side);
-        let token_panels = if batch_dim > side {
-            2
-        } else {
-            1
-        };
-        let tiles = row_tiles.div_ceil(4) * batch_dim.div_ceil(side * token_panels);
-        let blocks = self.model_dim.div_ceil(4 * side);
-        let max_parts = (context.gpu_core_count / tiles).clamp(1, blocks);
-        let blocks_per_part = blocks.div_ceil(max_parts);
-        blocks.div_ceil(blocks_per_part)
+        1
     }
 }
 
@@ -227,12 +209,9 @@ impl MoeMega {
             group_routes.then(|| command_buffer.allocate_scratch(routed.min(pairs) * size_of::<u32>())).transpose()?;
         let mut logits =
             (router_parts == 1).then(|| command_buffer.allocate_scratch(logit_words * size_of::<f32>())).transpose()?;
-        // A single token keeps one row per active expert, a batch one accumulator row per token.
-        let down_rows = if batch_dim == 1 {
-            num_active_experts
-        } else {
-            batch_dim
-        };
+        // Keep one accumulator row per (token, active_expert_slot) so down accumulation is slot-ordered and
+        // deterministic for every batch size.
+        let down_rows = batch_dim * num_active_experts;
         let mut down_accum = command_buffer.allocate_scratch_for_shape(&[down_rows, shape.model_dim], DataType::F32)?;
         let mut grouped_pairs = group_routes
             .then(|| {

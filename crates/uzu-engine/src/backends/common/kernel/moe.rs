@@ -65,4 +65,15 @@ pub trait MoeKernel: Sized + Send + Sync {
         batch_dim: u32,
         command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), <Self::Backend as Backend>::Error>;
+
+    fn encode_add_gated_shared(
+        &self,
+        _routed_output: &mut <Self::Backend as Backend>::ScratchBuffer,
+        _shared_output: &<Self::Backend as Backend>::ScratchBuffer,
+        _gate_logits: Option<&<Self::Backend as Backend>::ScratchBuffer>,
+        _batch_dim: u32,
+        _command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        unimplemented!("encode_add_gated_shared is not implemented for this backend")
+    }
 }

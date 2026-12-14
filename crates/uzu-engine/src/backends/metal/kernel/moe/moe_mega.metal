@@ -1047,8 +1047,8 @@ struct DownBlock {
     for (uint t = 0; t < M; ++t)
       scores[t] = ctx.expert_scores[size_t(pairs[t].x) * ctx.sh.num_active() + pairs[t].y];
     auto emit = [&](uint t, uint row, float v) {
-      auto out = ctx.down_accum + size_t(pairs[t].x) * ctx.sh.model_dim + row;
-      atomic_fetch_add_explicit(out, v * scores[t], memory_order_relaxed);
+      auto out = ctx.down_accum + size_t(pairs[t].x * ctx.sh.num_active() + pairs[t].y) * ctx.sh.model_dim + row;
+      atomic_store_explicit(out, v * scores[t], memory_order_relaxed);
     };
     auto hidden_row = [&](uint2 pair) { return pair.x * ctx.sh.num_active() + pair.y; };
     if constexpr (TRELLIS) {
@@ -1073,10 +1073,10 @@ struct DownBlock {
     auto store = [&](uint i, uint col, float4 vals) {
       uint2 pair = w.token_slot(ctx.grouped_pairs, i);
       vals *= ctx.expert_scores[hidden_row(pair)];
-      auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
+      auto dst = ctx.down_accum + size_t(hidden_row(pair)) * ctx.sh.model_dim + row_start + col;
       UZU_UNROLL(full)
       for (uint j = 0; j < 4; ++j)
-        atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
+        atomic_store_explicit(dst + j, vals[j], memory_order_relaxed);
     };
     if constexpr (TRELLIS) {
       project_nax<PANELS>(
@@ -1102,10 +1102,10 @@ struct DownBlock {
     auto store = [&](uint i, uint col, float4 vals) {
       uint2 pair = w.token_slot(ctx.grouped_pairs, i);
       vals *= ctx.expert_scores[hidden_row(pair)];
-      auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
+      auto dst = ctx.down_accum + size_t(hidden_row(pair)) * ctx.sh.model_dim + row_start + col;
       UZU_UNROLL(full)
       for (uint j = 0; j < 4; ++j)
-        atomic_fetch_add_explicit(dst + j, vals[j], memory_order_relaxed);
+        atomic_store_explicit(dst + j, vals[j], memory_order_relaxed);
     };
     if constexpr (TRELLIS) {
       project_nax_narrow(
@@ -1132,9 +1132,9 @@ struct DownBlock {
       auto store = [&](uint t_rel, uint col, float2 vals) {
         uint2 pair = w.token_slot(ctx.grouped_pairs, tok0 + t_rel);
         vals *= ctx.expert_scores[hidden_row(pair)];
-        auto dst = ctx.down_accum + size_t(pair.x) * ctx.sh.model_dim + row_start + col;
-        atomic_fetch_add_explicit(dst, vals[0], memory_order_relaxed);
-        atomic_fetch_add_explicit(dst + 1, vals[1], memory_order_relaxed);
+        auto dst = ctx.down_accum + size_t(hidden_row(pair)) * ctx.sh.model_dim + row_start + col;
+        atomic_store_explicit(dst, vals[0], memory_order_relaxed);
+        atomic_store_explicit(dst + 1, vals[1], memory_order_relaxed);
       };
       if constexpr (TRELLIS) {
         project_trellis_simd8(
@@ -1268,7 +1268,7 @@ METAL_FUNC void clear_down_accum(
     uint sg,
     uint lane
 ) {
-  uint blocks = ctx.sh.batch * (ctx.sh.model_dim / 32u);
+  uint blocks = ctx.sh.batch * ctx.sh.num_active() * (ctx.sh.model_dim / 32u);
   for (uint block = worker * simdgroups + sg; block < blocks; block += workers * simdgroups)
     atomic_store_explicit(ctx.down_accum + size_t(block) * 32 + lane, 0.0f, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_device);
@@ -1324,7 +1324,14 @@ METAL_FUNC void run_down_projection(
     uint token = blk / model_blocks;
     uint col = (blk % model_blocks) * 32u + lane;
     size_t idx = size_t(token) * sh.model_dim + col;
-    finish_down_output_block(ctx, atomic_load_explicit(ctx.down_accum + idx, memory_order_relaxed), idx, col, lane);
+    float sum = 0.0f;
+    for (uint s = 0; s < sh.num_active(); ++s) {
+      sum += atomic_load_explicit(
+          ctx.down_accum + (size_t(token) * sh.num_active() + s) * sh.model_dim + col,
+          memory_order_relaxed
+      );
+    }
+    finish_down_output_block(ctx, sum, idx, col, lane);
   }
 }
 

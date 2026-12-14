@@ -6,7 +6,7 @@ use crate::{
     backends::{
         Backend,
         common::{
-            CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
+            Buffer, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
             gpu_types::{
                 activation_type::ActivationType,
                 hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
@@ -38,8 +38,11 @@ use crate::{
     },
     data_type::DataType,
     encodable_block::{
-        linear::InputRhtParameters,
-        mlp::{Mlp, MlpEncodeError},
+        linear::{InputRhtParameters, Linear, LinearBlockError},
+        mlp::{
+            Mlp, MlpEncodeError,
+            dense::{DenseMlp, DenseMlpNewError},
+        },
         weight_matrix::WeightMatrixError,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -58,6 +61,10 @@ pub enum MoeMlpNewError<B: Backend> {
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("Weight matrix error: {0}")]
     WeightMatrix(#[from] WeightMatrixError<B>),
+    #[error("Dense shared expert error: {0}")]
+    Dense(#[from] DenseMlpNewError<B>),
+    #[error("Linear error: {0}")]
+    Linear(#[from] LinearBlockError<B>),
 }
 
 fn h32_quantization(
@@ -380,6 +387,11 @@ async fn load_experts<B: Backend>(
     })
 }
 
+struct SharedDenseExpert<B: Backend> {
+    mlp: DenseMlp<B>,
+    gate: Option<Box<dyn Linear<B>>>,
+}
+
 pub struct MoeMlp<B: Backend> {
     model_dim: u32,
     kernel: <B::Kernels as Kernels>::MoeKernel,
@@ -389,6 +401,7 @@ pub struct MoeMlp<B: Backend> {
     gate_weights: Option<B::GlobalGpuBuffer>,
     routed: ExpertBuffers<B>,
     shared: Option<ExpertBuffers<B>>,
+    shared_dense: Option<SharedDenseExpert<B>>,
     up_output_signs: Option<B::GlobalGpuBuffer>,
     down_input_signs: Option<B::GlobalGpuBuffer>,
     down_output_signs: Option<B::GlobalGpuBuffer>,
@@ -459,21 +472,75 @@ impl<B: Backend> MoeMlp<B> {
             "routed_experts",
         )
         .await?;
-        let mut shared = if num_shared > 0 {
-            Some(
-                load_experts(
-                    &parameter_tree.subtree("shared_experts"),
-                    num_shared,
-                    model_dimension,
-                    hidden_dimension,
-                    &mut common_signs,
-                    context,
-                    "shared_experts",
+        let is_dense_shared_mxfp8 = num_shared == 1
+            && parameter_tree
+                .subtree("shared_experts")
+                .subtree("up_projection")
+                .subtree("weights")
+                .metadata::<AnyWeightMatrixSpec>("spec")
+                .is_ok_and(|spec| {
+                    matches!(
+                        spec,
+                        AnyWeightMatrixSpec::OutputStackSpec(_)
+                            | AnyWeightMatrixSpec::MicrofloatSpec(MicrofloatSpec {
+                                scale_mode: MicrofloatScaleMode::Mxfp8,
+                                ..
+                            })
+                    )
+                });
+        let (mut shared, shared_dense, kernel_num_shared, kernel_has_shared_gate) = if is_dense_shared_mxfp8 {
+            let (dense_mlp, shared_rht) = DenseMlp::new(
+                model_dimension,
+                hidden_dimension,
+                DataType::BF16,
+                &config.expert_config,
+                &parameter_tree.subtree("shared_experts"),
+                context,
+            )
+            .await?;
+            assert!(shared_rht.is_none(), "dense MXFP8 shared expert does not use RHT");
+            let gate = if has_shared_gate {
+                Some(
+                    <dyn Linear<B>>::new(
+                        model_dimension,
+                        1,
+                        DataType::BF16,
+                        false,
+                        &parameter_tree.subtree("gate"),
+                        context,
+                    )
+                    .await?,
                 )
-                .await?,
+            } else {
+                None
+            };
+            (
+                None,
+                Some(SharedDenseExpert {
+                    mlp: dense_mlp,
+                    gate,
+                }),
+                0u32,
+                false,
             )
         } else {
-            None
+            let shared = if num_shared > 0 {
+                Some(
+                    load_experts(
+                        &parameter_tree.subtree("shared_experts"),
+                        num_shared,
+                        model_dimension,
+                        hidden_dimension,
+                        &mut common_signs,
+                        context,
+                        "shared_experts",
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            (shared, None, num_shared, has_shared_gate)
         };
 
         if shared.as_ref().is_some_and(|s| s.format != routed.format) {
@@ -497,7 +564,7 @@ impl<B: Backend> MoeMlp<B> {
             None
         };
 
-        let gate_weights = if has_shared_gate {
+        let gate_weights = if kernel_has_shared_gate {
             // With trellis experts, router and gate read the unrotated input.
             let signs = if routed.format == MoeExpertFormat::MiraiS {
                 None
@@ -545,10 +612,10 @@ impl<B: Backend> MoeMlp<B> {
             context,
             model_dimension,
             hidden_dimension,
-            num_shared,
+            kernel_num_shared,
             num_routed,
             config.num_routed_active_experts,
-            has_shared_gate,
+            kernel_has_shared_gate,
             config.router_has_biases,
             routing_mode,
             weight_scale,
@@ -583,6 +650,7 @@ impl<B: Backend> MoeMlp<B> {
                 gate_weights,
                 routed,
                 shared,
+                shared_dense,
                 up_output_signs,
                 down_input_signs,
                 down_output_signs,
@@ -640,6 +708,20 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
                 command_buffer,
             )
             .map_err(MlpEncodeError::Backend)?;
+
+        if let Some(shared_dense) = &self.shared_dense {
+            let mut input_for_mlp = command_buffer.allocate_scratch(input.size()).map_err(MlpEncodeError::Backend)?;
+            command_buffer.encode_copy(&input, &mut input_for_mlp);
+            let shared_out = shared_dense.mlp.encode(input_for_mlp, batch_dim, command_buffer)?;
+            let gate_logits = if let Some(gate) = &shared_dense.gate {
+                Some(gate.encode(input, batch_dim, command_buffer)?)
+            } else {
+                None
+            };
+            self.kernel
+                .encode_add_gated_shared(&mut output, &shared_out, gate_logits.as_ref(), batch_dim, command_buffer)
+                .map_err(MlpEncodeError::Backend)?;
+        }
 
         Ok(output)
     }

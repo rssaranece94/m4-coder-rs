@@ -6,15 +6,16 @@ use crate::data_type::DataTypeRepr;
 
 #[kernel(DeltaNetPrefill)]
 #[variants(T, f32, bf16)]
+#[variants(OutT, f32, bf16)]
 #[variants(HEAD_K_DIM, 128)]
-pub fn delta_net_prefill<T: DataTypeRepr + Float, const HEAD_K_DIM: u32>(
+pub fn delta_net_prefill<T: DataTypeRepr + Float, OutT: DataTypeRepr + Float, const HEAD_K_DIM: u32>(
     q_norm: *const f32,
     k_norm: *const f32,
     beta_buf: *const f32,
     decay_buf: *const f32,
     in_proj: *const T,
     state: *mut f32,
-    out: *mut T,
+    out: *mut OutT,
     num_v_heads: u32,
     num_k_heads: u32,
     head_v_dim: u32,
@@ -66,7 +67,7 @@ pub fn delta_net_prefill<T: DataTypeRepr + Float, const HEAD_K_DIM: u32>(
                     o_val += new_s * unsafe { *q_norm.add(qk_off + j) };
                 }
 
-                unsafe { *out.add(token * value_dim + hv * head_v_dim + i) = T::from(o_val).unwrap() };
+                unsafe { *out.add(token * value_dim + hv * head_v_dim + i) = OutT::from(o_val).unwrap() };
             }
         }
     }

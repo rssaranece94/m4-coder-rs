@@ -38,6 +38,7 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
             num_q_heads: NUM_Q_HEADS,
             has_sinks: false,
             gate_row_stride: Some(PROJECTION_DIM),
+            per_head_gate: false,
             is_kv_cache_ring: false,
             is_causal: true,
             sliding_window_size: None,

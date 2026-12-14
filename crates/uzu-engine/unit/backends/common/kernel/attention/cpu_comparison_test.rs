@@ -255,6 +255,7 @@ fn attention_windows_sinks_and_head_dims() {
                 num_q_heads: 8,
                 has_sinks: window != Some(0),
                 gate_row_stride: Some(8 * dim + 7),
+                per_head_gate: false,
                 is_kv_cache_ring: ring,
                 is_causal: causal,
                 sliding_window_size: window,
@@ -294,6 +295,7 @@ fn attention_large_tree_and_f32() {
         num_q_heads: 8,
         has_sinks: false,
         gate_row_stride: None,
+        per_head_gate: false,
         is_kv_cache_ring: false,
         is_causal: true,
         sliding_window_size: None,
@@ -316,6 +318,7 @@ fn attention_large_tree_and_f32() {
             num_q_heads: 24,
             has_sinks: true,
             gate_row_stride: None,
+            per_head_gate: false,
             is_kv_cache_ring: ring,
             is_causal: causal,
             sliding_window_size: window,
@@ -349,6 +352,7 @@ fn attention_single_query() {
                         num_q_heads: q_heads,
                         has_sinks: true,
                         gate_row_stride: Some(q_heads * dim + 7),
+                        per_head_gate: false,
                         is_kv_cache_ring: ring,
                         is_causal: true,
                         sliding_window_size: ring.then_some(17),
@@ -387,6 +391,7 @@ fn attention_vector_partial_rows() {
                 num_q_heads: 6,
                 has_sinks: true,
                 gate_row_stride: Some(6 * 128 + 3),
+                per_head_gate: false,
                 is_kv_cache_ring: ring,
                 is_causal: true,
                 sliding_window_size: ring.then_some(19),
@@ -401,6 +406,54 @@ fn attention_vector_partial_rows() {
             };
             compare::<f32>(config, cache, nodes, true, "INT8 vector partial rows, tree, F32, sinks and gate");
         }
+    }
+}
+
+#[uzu_test]
+fn attention_per_head_gate_matches_cpu() {
+    let nodes: &[TrieNode] = bytemuck::cast_slice::<[u32; 4], TrieNode>(&[[0, 0, 0, u32::MAX]]);
+    for (suffix, prefix, ring, window) in [
+        (1usize, 37u32, false, None),
+        (1, 1025, false, None),
+        (1, 300, true, Some(256)),
+        (35, 0, false, None),
+        (35, 37, true, Some(256)),
+    ] {
+        let chain: Vec<TrieNode> = (0..suffix as u32)
+            .map(|i| TrieNode {
+                trie_start: i,
+                trie_end: suffix as u32 - 1,
+                height: i,
+                parent: i as i32 - 1,
+            })
+            .collect();
+        let use_nodes = if suffix == 1 { nodes } else { chain.as_slice() };
+        let config = AttentionKernelConfig {
+            head_dim: 128,
+            num_groups: 4,
+            num_q_heads: 16,
+            has_sinks: false,
+            gate_row_stride: Some(3088),
+            per_head_gate: true,
+            is_kv_cache_ring: ring,
+            is_causal: true,
+            sliding_window_size: window,
+            scale: Some(1.0 / 128.0_f32.sqrt()),
+            data_type: DataType::BF16,
+            sparse_compression_ratio: None,
+        };
+        let cache = if ring {
+            ring_cache(prefix, 256)
+        } else {
+            KVCacheState::new(prefix, None)
+        };
+        compare::<bf16>(
+            config,
+            cache,
+            use_nodes,
+            false,
+            &format!("LFM3 per_head_gate suffix={suffix} prefix={prefix} ring={ring}"),
+        );
     }
 }
 
@@ -778,6 +831,7 @@ fn qsa_sparse_attention_matches_reference() {
             num_q_heads: q_heads,
             has_sinks,
             gate_row_stride: has_gate.then_some(q_heads * head_dim + 5),
+            per_head_gate: false,
             is_kv_cache_ring: false,
             is_causal: true,
             sliding_window_size: None,

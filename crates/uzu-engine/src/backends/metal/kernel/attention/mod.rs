@@ -103,6 +103,7 @@ impl AttentionMetalKernel {
                     is_trie,
                     is_split,
                     !is_split && config.gate_row_stride.is_some(),
+                    (!is_split && config.gate_row_stride.is_some()).then_some(config.per_head_gate),
                     !is_split && config.has_sinks,
                     config.num_groups,
                     None,
@@ -145,6 +146,7 @@ impl AttentionMetalKernel {
                         config.sliding_window_size.is_some(),
                         is_trie,
                         !split_kv && config.gate_row_stride.is_some(),
+                        (!split_kv && config.gate_row_stride.is_some()).then_some(config.per_head_gate),
                         !split_kv && config.has_sinks,
                         config.num_groups,
                     )
@@ -162,6 +164,7 @@ impl AttentionMetalKernel {
                 config.data_type,
                 config.head_dim,
                 config.gate_row_stride.is_some(),
+                config.gate_row_stride.is_some().then_some(config.per_head_gate),
                 config.has_sinks,
             )?,
             sparse: config
@@ -207,6 +210,7 @@ impl AttentionMetalKernel {
                             is_trie,
                             true,
                             false,
+                            None,
                             false,
                             config.num_groups,
                             Some(compression_ratio),

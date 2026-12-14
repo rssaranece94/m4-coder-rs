@@ -29,7 +29,7 @@ impl DeltaNetUpdateKernel for VkDeltaNetUpdateKernel {
     ) -> Result<Self, Error> {
         Ok(Self {
             update: DeltaNetUpdateVulkanKernel::new(context, data_type, head_k_dim)?,
-            norm_gate: DeltaNetNormGateVulkanKernel::new(context, data_type, act_type)?,
+            norm_gate: DeltaNetNormGateVulkanKernel::new(context, data_type, act_type, false)?,
         })
     }
 
@@ -65,6 +65,7 @@ impl DeltaNetUpdateKernel for VkDeltaNetUpdateKernel {
         );
         let conv_dim = 2 * key_dim + value_dim;
         self.norm_gate.encode(
+            None::<&<Vulkan as Backend>::ScratchBuffer>,
             out,
             in_proj,
             norm_weight,

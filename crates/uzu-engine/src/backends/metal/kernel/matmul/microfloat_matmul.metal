@@ -193,7 +193,8 @@ METAL_FUNC void accumulate_microfloat_rows_tile1(
     bool bypass_l1_l2,
     thread float (&acc)[MICROFLOAT_GEMV_ROWS_PER_SG]
 ) {
-  constexpr bool USE_HALF_DOT = is_same_v<AT, bfloat> && is_same_v<DT, bfloat>;
+  // Keep BF16 GEMV dot products in FP32 (`half` overflows at 65504 on unscaled E4M3 weights x large BF16 activations).
+  constexpr bool USE_HALF_DOT = false;
   (void)bypass_l1_l2;
   if constexpr (FORMAT == MicrofloatFormat::Nvfp4) {
     const uint k_elem0 = vec_idx * 32u;

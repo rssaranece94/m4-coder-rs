@@ -147,6 +147,18 @@ impl MoeKernel for MetalMoeKernel {
             command_buffer.allocate_scratch_for_shape(&self.shape.routing_shape(batch_dim), DataType::U32)?;
         self.encode_inner(input, weights, output, batch_dim, &mut expert_ids, command_buffer)
     }
+
+    fn encode_add_gated_shared(
+        &self,
+        routed_output: &mut ScratchBuffer,
+        shared_output: &ScratchBuffer,
+        gate_logits: Option<&ScratchBuffer>,
+        batch_dim: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        self.staged.encode_add_gated_shared(routed_output, shared_output, gate_logits, batch_dim, command_buffer);
+        Ok(())
+    }
 }
 
 impl MetalMoeKernel {

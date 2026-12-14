@@ -12,8 +12,9 @@ using namespace metal;
 
 static_assert(PREFILL_THREADS % METAL_SIMD_SIZE == 0, "PREFILL_THREADS must be a multiple of METAL_SIMD_SIZE");
 
-template <typename T, uint HEAD_K_DIM>
+template <typename T, typename OutT, uint HEAD_K_DIM>
 VARIANTS(T, float, bfloat)
+VARIANTS(OutT, float, bfloat)
 VARIANTS(HEAD_K_DIM, 128)
 PUBLIC KERNEL(DeltaNetPrefill)(
     device const float* q_norm,
@@ -22,7 +23,7 @@ PUBLIC KERNEL(DeltaNetPrefill)(
     device const float* decay_buf,
     device const T* in_proj,
     device float* state,
-    device T* out,
+    device OutT* out,
     constant const uint& num_v_heads,
     constant const uint& num_k_heads,
     constant const uint& head_v_dim,
@@ -54,7 +55,7 @@ PUBLIC KERNEL(DeltaNetPrefill)(
   device const float* beta_ptr = beta_buf + hv_idx;
   device const float* decay_ptr = decay_buf + hv_idx;
   device const T* v_row = in_proj + 2 * key_dim + hv_idx * head_v_dim + dv_idx;
-  device T* out_row = out + hv_idx * head_v_dim + dv_idx;
+  device OutT* out_row = out + hv_idx * head_v_dim + dv_idx;
 
   // State layout: [Hv, Dv, Dk], contiguous along Dk (HEAD_K_DIM floats/row).
   // Unrolled by hand: METAL_PRAGMA_UNROLL is ignored under metal4.0 -O2, so a
@@ -89,10 +90,10 @@ PUBLIC KERNEL(DeltaNetPrefill)(
     o = simd_sum(o);
 
     if (lane == 0) {
-      out_row[0] = static_cast<T>(o[0]);
-      out_row[1] = static_cast<T>(o[1]);
-      out_row[2] = static_cast<T>(o[2]);
-      out_row[3] = static_cast<T>(o[3]);
+      out_row[0] = static_cast<OutT>(o[0]);
+      out_row[1] = static_cast<OutT>(o[1]);
+      out_row[2] = static_cast<OutT>(o[2]);
+      out_row[3] = static_cast<OutT>(o[3]);
     }
 
     q_ptr += key_dim;
