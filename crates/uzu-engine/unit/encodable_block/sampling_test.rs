@@ -170,3 +170,33 @@ fn test_sampling_prop() {
         });
     });
 }
+
+#[uzu_test]
+fn default_stochastic_sampling_selects_a_clear_peak_logit() {
+    check_default_stochastic_sampling_selects_a_clear_peak_logit().expect("sampler should select the peak token");
+}
+
+fn check_default_stochastic_sampling_selects_a_clear_peak_logit() -> Result<(), TestCaseError> {
+    let contextes = TestContextes::new();
+    let logits = [-1000.0f32, 1000.0, -1000.0];
+    let seeds = [42u64];
+    let method = SamplingMethod::Stochastic {
+        temperature: Some(0.7),
+        top_k: None,
+        top_p: Some(0.95),
+        min_p: None,
+        repetition_penalty: None,
+        suffix_repetition_length: None,
+    };
+
+    for_each_context!(contextes, |context: C| {
+        let result = do_sampling_backend::<<C as Context>::Backend, f32>(
+            context, &logits, Some(&seeds), None, logits.len(), &method, 1,
+        )
+        .unwrap_or_else(|error| panic!("sampling failed: {error}"));
+        assert_eq!(result.0, [1], "expected clear peak token 1");
+        Ok::<_, TestCaseError>(result)
+    })
+    .compare_results()?;
+    Ok(())
+}

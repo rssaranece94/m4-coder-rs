@@ -179,6 +179,33 @@ impl<B: Backend> Decoder<B> {
         self.transformer.create_empty_state(max_context_length, context)
     }
 
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    pub fn import_ane_lfm3_prefill_state(
+        &self,
+        state: &mut TransformerState<B>,
+        ane_layers: &[crate::backends::ane::AneLfm3LayerPrefillState],
+        sequence_length: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        self.transformer.import_ane_lfm3_prefill_state(state, ane_layers, sequence_length, command_buffer)
+    }
+
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    pub fn readout_ane_prefill_hidden(
+        &self,
+        hidden: impl BufferRef<Backend = B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, DecoderError<B>> {
+        Ok(self.embedding.encode_readout(
+            hidden,
+            1,
+            self.embedding.vocab_size(),
+            None::<&B::ScratchBuffer>,
+            true,
+            command_buffer,
+        )?)
+    }
+
     pub fn begin(
         &self,
         token_ids: impl BufferRef<Backend = B>,

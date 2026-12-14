@@ -86,8 +86,11 @@ impl<B: Backend> MixerState<B> for ShortConvState<B> {
                 conv_bytes: Vec::new(),
             });
         }
-        let conv_bytes =
-            self.conv_state.cpu_bytes().expect("ShortConvState conv_state must be CPU-accessible for snapshot_cpu").to_vec();
+        let conv_bytes = self
+            .conv_state
+            .cpu_bytes()
+            .expect("ShortConvState conv_state must be CPU-accessible for snapshot_cpu")
+            .to_vec();
         Ok(LayerStateSnapshot::ShortConv {
             is_empty: false,
             conv_bytes,
@@ -432,5 +435,38 @@ impl<B: Backend> Mixer<B> for ShortConv<B> {
         let output = self.out_projection.encode(conv_output, batch_dim.size(), command_buffer)?;
 
         Ok(output)
+    }
+
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    fn import_ane_prefill_state(
+        &self,
+        state: &mut dyn MixerState<B>,
+        ane_state: &crate::backends::ane::AneLfm3LayerPrefillState,
+        _sequence_length: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, B::Error> {
+        let crate::backends::ane::AneLfm3LayerPrefillState::ShortConv {
+            conv_state,
+        } = ane_state
+        else {
+            return Ok(false);
+        };
+        let state = MaybeMut::Mut(state).downcast::<ShortConvState<B>>().expect("incorrect short-conv state");
+        let MaybeMut::Mut(state) = state else {
+            unreachable!("ANE state import requires mutable short-conv state");
+        };
+        assert!(state.suffix_state.is_none(), "cannot import ANE state with unaccepted suffix");
+        assert_eq!(state.conv_state.size(), std::mem::size_of_val(conv_state.as_slice()));
+        let state_stride = (self.kernel_size - 1) as usize;
+        let mut channel_major = vec![half::bf16::ZERO; state_stride * self.hidden_dim as usize];
+        for channel in 0..self.hidden_dim as usize {
+            for tap in 0..state_stride {
+                channel_major[channel * state_stride + tap] = conv_state[tap * self.hidden_dim as usize + channel];
+            }
+        }
+        let conv_state = command_buffer.allocate_constant_from_slice(&channel_major)?;
+        command_buffer.encode_copy(&conv_state, &mut state.conv_state);
+        state.is_empty = false;
+        Ok(true)
     }
 }

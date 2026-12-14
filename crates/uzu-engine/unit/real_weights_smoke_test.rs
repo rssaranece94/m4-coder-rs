@@ -18,8 +18,7 @@ use crate::{
     encodable_block::embedding_table_disk::DEFAULT_HOT_ROW_CACHE_BYTES,
     engine::governor::{MemoryGovernor, MemoryGovernorConfig, ModelRole},
     safetensors_ollama::{
-        OllamaManifest, OllamaShardedPleTable, cpu_e4m3_to_f32, cpu_e8m0_to_f32, cpu_fp4_to_f32,
-        parse_blob_dtype,
+        OllamaManifest, OllamaShardedPleTable, cpu_e4m3_to_f32, cpu_e8m0_to_f32, cpu_fp4_to_f32, parse_blob_dtype,
     },
     tests::{
         helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, submit_command_buffer},
@@ -29,7 +28,8 @@ use crate::{
 
 const LFM3_MANIFEST: &str = "/Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8";
 const QWEN4_MANIFEST: &str = "/Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-nvfp4";
-const QWEN4_DFLASH2_MANIFEST: &str = "/Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4";
+const QWEN4_DFLASH2_MANIFEST: &str =
+    "/Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4";
 
 fn have_local_ollama_models() -> bool {
     Path::new(LFM3_MANIFEST).exists() && Path::new(QWEN4_MANIFEST).exists()
@@ -164,8 +164,10 @@ fn real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple() {
 
     let expert_code_bytes = 2048usize * 256usize;
     let expert_scale_bytes = 2048usize * 32usize;
-    let q_codes_bytes = unsafe { std::slice::from_raw_parts(q_dn.codes.cpu_ptr().as_ptr().cast::<u8>(), expert_code_bytes) };
-    let q_scales_bytes = unsafe { std::slice::from_raw_parts(q_dn.scales.cpu_ptr().as_ptr().cast::<u8>(), expert_scale_bytes) };
+    let q_codes_bytes =
+        unsafe { std::slice::from_raw_parts(q_dn.codes.cpu_ptr().as_ptr().cast::<u8>(), expert_code_bytes) };
+    let q_scales_bytes =
+        unsafe { std::slice::from_raw_parts(q_dn.scales.cpu_ptr().as_ptr().cast::<u8>(), expert_scale_bytes) };
     let q_gs_val = unsafe { *q_dn.global_scale.as_ref().unwrap().cpu_ptr().as_ptr().cast::<f32>() };
 
     let x_moe: Vec<f32> = (0..512).map(|_| rng.random_range(-0.5..0.5)).collect();
@@ -176,7 +178,11 @@ fn real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple() {
         let mut acc = 0.0f32;
         for col in 0..512 {
             let byte = rc[col >> 1];
-            let nib = if (col & 1) == 1 { byte >> 4 } else { byte & 0x0F };
+            let nib = if (col & 1) == 1 {
+                byte >> 4
+            } else {
+                byte & 0x0F
+            };
             let s = cpu_e4m3_to_f32(rs[col / 16]);
             acc += x_moe[col] * (cpu_fp4_to_f32(nib) * s);
         }
@@ -353,15 +359,12 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
     submit_command_buffer(blit_warm);
     let mut blit_cb = context.create_command_buffer(Some("blit_bw"), None).unwrap();
     blit_cb.encode_copy(&blit_src, &mut blit_dst);
-    let blit_done = futures::executor::block_on(
-        crate::backends::common::CommandBufferPending::wait_until_completed(
-            crate::backends::common::CommandBufferExecutable::submit(blit_cb.end_encoding()),
-        ),
-    )
+    let blit_done = futures::executor::block_on(crate::backends::common::CommandBufferPending::wait_until_completed(
+        crate::backends::common::CommandBufferExecutable::submit(blit_cb.end_encoding()),
+    ))
     .unwrap();
-    let dt_blit = crate::backends::common::CommandBufferCompleted::gpu_execution_time(&blit_done)
-        .unwrap()
-        .as_secs_f64();
+    let dt_blit =
+        crate::backends::common::CommandBufferCompleted::gpu_execution_time(&blit_done).unwrap().as_secs_f64();
     let gbs_blit = ((2 * blit_bytes) as f64 / 1e9) / dt_blit;
     eprintln!("[real_weights_check3] M4 Pro BlitCopy R+W baseline: {:.1} GB/s ({:.3}ms)", gbs_blit, dt_blit * 1e3);
 
@@ -403,12 +406,11 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
             }
         }
         let t0 = Instant::now();
-        let mxfp8_done = futures::executor::block_on(
-            crate::backends::common::CommandBufferPending::wait_until_completed(
+        let mxfp8_done =
+            futures::executor::block_on(crate::backends::common::CommandBufferPending::wait_until_completed(
                 crate::backends::common::CommandBufferExecutable::submit(bench_cb.end_encoding()),
-            ),
-        )
-        .unwrap();
+            ))
+            .unwrap();
         let dt_w = t0.elapsed().as_secs_f64();
         let dt_g = crate::backends::common::CommandBufferCompleted::gpu_execution_time(&mxfp8_done)
             .map(|d| d.as_secs_f64())
@@ -525,12 +527,11 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
         }
         nvfp4_bytes = iter_bytes;
         let t1 = Instant::now();
-        let nvfp4_done = futures::executor::block_on(
-            crate::backends::common::CommandBufferPending::wait_until_completed(
+        let nvfp4_done =
+            futures::executor::block_on(crate::backends::common::CommandBufferPending::wait_until_completed(
                 crate::backends::common::CommandBufferExecutable::submit(nvfp4_cb.end_encoding()),
-            ),
-        )
-        .unwrap();
+            ))
+            .unwrap();
         let dt_w = t1.elapsed().as_secs_f64();
         let dt_g = crate::backends::common::CommandBufferCompleted::gpu_execution_time(&nvfp4_done)
             .map(|d| d.as_secs_f64())
@@ -628,7 +629,11 @@ fn real_weights_lfm3_64_token_ollama_parity() {
             max_thinking_tokens: None,
         };
         let mut stream = model
-            .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT_TOKENS)], &mut state, options)
+            .stream(
+                &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT_TOKENS)],
+                &mut state,
+                options,
+            )
             .expect("start LFM3 stream");
 
         let mut out = Vec::with_capacity(64);
@@ -651,16 +656,9 @@ fn real_weights_lfm3_64_token_ollama_parity() {
         out
     });
 
-    let matched = generated
-        .iter()
-        .zip(EXPECTED_TOKENS.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let matched = generated.iter().zip(EXPECTED_TOKENS.iter()).take_while(|(a, b)| a == b).count();
     eprintln!("[lfm3_parity] matched_prefix={matched}/64\n  got:      {generated:?}\n  expected: {EXPECTED_TOKENS:?}");
-    assert!(
-        matched >= 62,
-        "LFM3 Ollama parity regression (prefix matched {matched}/64, expected >= 62)"
-    );
+    assert!(matched >= 62, "LFM3 Ollama parity regression (prefix matched {matched}/64, expected >= 62)");
 }
 
 #[uzu_test]
@@ -673,9 +671,8 @@ fn real_weights_qwen4_64_token_ollama_parity() {
     // Recorded from `qwen4:35b-a3b-nvfp4` on local Ollama (`temperature=0, repeat_penalty=1.0, top_k=1, num_predict=64`).
     const CONTEXT: [u64; 113] = [
         248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
-        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522,
-        4479, 3847, 13, 248046, 198, 248045, 74455, 198, 248068,
-        // 64 expected generated tokens:
+        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522, 4479,
+        3847, 13, 248046, 198, 248045, 74455, 198, 248068, // 64 expected generated tokens:
         760, 1156, 6587, 264, 32671, 709, 1510, 72758, 38044, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608,
         18971, 11, 440, 264, 9522, 4479, 3847, 13, 6558, 728, 3165, 4101, 11, 39318, 13099, 1970, 13, 271, 35944, 778,
         25, 16000, 7465, 13, 560, 21, 19, 73111, 888, 36879, 506, 15336, 7, 24, 18, 553, 353, 1220, 6088, 421, 303,
@@ -707,7 +704,11 @@ fn real_weights_qwen4_64_token_ollama_parity() {
             max_thinking_tokens: None,
         };
         let mut stream = model
-            .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_tokens)], &mut state, options)
+            .stream(
+                &[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_tokens)],
+                &mut state,
+                options,
+            )
             .expect("start Qwen4 stream");
 
         let mut out = Vec::with_capacity(64);
@@ -729,11 +730,7 @@ fn real_weights_qwen4_64_token_ollama_parity() {
         out
     });
 
-    let matched_prefix = generated
-        .iter()
-        .zip(expected_tokens.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let matched_prefix = generated.iter().zip(expected_tokens.iter()).take_while(|(a, b)| a == b).count();
     let total_pos_eq = generated.iter().zip(expected_tokens.iter()).filter(|(a, b)| a == b).count();
     let mut dp = vec![vec![0usize; expected_tokens.len() + 1]; generated.len() + 1];
     for i in 0..generated.len() {
@@ -764,8 +761,8 @@ fn real_weights_qwen4_tg128_speed() {
 
     const PROMPT: [u64; 49] = [
         248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
-        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522,
-        4479, 3847, 13, 248046, 198, 248045, 74455, 198, 248068,
+        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522, 4479,
+        3847, 13, 248046, 198, 248045, 74455, 198, 248068,
     ];
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -837,8 +834,8 @@ fn gate5_dual_model_coresident_soak_test() {
 
     const SYSTEM_ANCHOR_C0: [u64; 49] = [
         248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
-        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522,
-        4479, 3847, 13, 248046, 198, 248045, 74455, 198, 248068,
+        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522, 4479,
+        3847, 13, 248046, 198, 248045, 74455, 198, 248068,
     ];
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -1108,25 +1105,19 @@ fn real_weights_qwen4_profile_1tok() {
         return;
     }
 
+    use crate::{backends::common::TimestampSource, utils::timestamps::TimestampSender};
     use std::collections::BTreeMap;
-    use crate::{
-        backends::common::TimestampSource,
-        utils::timestamps::TimestampSender,
-    };
 
     const PROMPT: [u64; 49] = [
         248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
-        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522,
-        4479, 3847, 13, 248046, 198, 248045, 74455, 198, 248068,
+        709, 1510, 8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 63, 1608, 18971, 11, 440, 264, 9522, 4479,
+        3847, 13, 248046, 198, 248045, 74455, 198, 248068,
     ];
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
         let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
-        let model = engine
-            .load_language_model(Path::new(QWEN4_MANIFEST))
-            .await
-            .expect("load real qwen4:35b-a3b-nvfp4");
+        let model = engine.load_language_model(Path::new(QWEN4_MANIFEST)).await.expect("load real qwen4:35b-a3b-nvfp4");
 
         // Warmup stream (4 decode tokens)
         let mut state = model.create_empty_state(Some(512), 42).expect("create Qwen4 state");
@@ -1138,7 +1129,11 @@ fn real_weights_qwen4_profile_1tok() {
                 max_thinking_tokens: None,
             };
             let mut stream = model
-                .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)], &mut state, options)
+                .stream(
+                    &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)],
+                    &mut state,
+                    options,
+                )
                 .expect("start warmup stream");
             for _ in 0..5 {
                 let _ = stream.generate().await.expect("warmup token");
@@ -1158,7 +1153,11 @@ fn real_weights_qwen4_profile_1tok() {
                 max_thinking_tokens: None,
             };
             let mut stream = model
-                .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)], &mut state2, options)
+                .stream(
+                    &[crate::engine::language_model::stream::LanguageModelInput::Tokens(&PROMPT)],
+                    &mut state2,
+                    options,
+                )
                 .expect("start profiled stream");
             // Prefill + first token + 3 warmup decode tokens
             for _ in 0..4 {
@@ -1210,13 +1209,20 @@ fn real_weights_qwen4_profile_1tok() {
 
         let num_tok = 4.0;
         let avg_wall = wall_per_tok.iter().sum::<f64>() / num_tok;
-        eprintln!("[qwen4_profile_1tok] Wall per B=1 decode token: {wall_per_tok:?} ms (avg={avg_wall:.3} ms => {:.2} tok/s)", 1000.0 / avg_wall);
+        eprintln!(
+            "[qwen4_profile_1tok] Wall per B=1 decode token: {wall_per_tok:?} ms (avg={avg_wall:.3} ms => {:.2} tok/s)",
+            1000.0 / avg_wall
+        );
         eprintln!("[qwen4_profile_1tok] --- Command Buffers (GPU total across 4 tokens) ---");
         let total_cb_gpu: f64 = cb_gpu_spans.iter().map(|(_, d)| *d).sum();
         for (name, dur) in &cb_gpu_spans {
             eprintln!("  CB {name:<36} {dur:.3} ms");
         }
-        eprintln!("  Total CB GPU / tok: {:.3} ms (CPU+wait overhead / tok: {:.3} ms)", total_cb_gpu / num_tok, avg_wall - total_cb_gpu / num_tok);
+        eprintln!(
+            "  Total CB GPU / tok: {:.3} ms (CPU+wait overhead / tok: {:.3} ms)",
+            total_cb_gpu / num_tok,
+            avg_wall - total_cb_gpu / num_tok
+        );
 
         eprintln!("[qwen4_profile_1tok] --- GPU Stage Breakdown (per 1-token average) ---");
         for (name, (tot, cnt)) in &gpu_totals {
@@ -1520,9 +1526,7 @@ fn gate6c_ane_linear_1x1_microtest() {
             }
         });
         let y_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, s).unwrap();
-        cache
-            .eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf)
-            .unwrap();
+        cache.eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf).unwrap();
         let mut y_ane = vec![0.0f32; s * out_c];
         y_surf.read_to_row_major_f32(&mut y_ane, out_c, s, s);
 
@@ -1559,9 +1563,7 @@ fn gate6c_ane_linear_1x1_microtest() {
             }
         });
         let y_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, s).unwrap();
-        cache
-            .eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf)
-            .unwrap();
+        cache.eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf).unwrap();
         let mut y_ane = vec![0.0f32; s * out_c];
         y_surf.read_to_row_major_f32(&mut y_ane, out_c, s, s);
         let mut y_ref0 = vec![0.0f32; out_c];
@@ -1586,10 +1588,7 @@ fn gate6c_ane_lfm3_parity_and_leak_test() {
         eprintln!("[gate6c] skipped: lfm3 manifest not present");
         return;
     }
-    assert!(
-        crate::backends::ane::is_available(),
-        "Gate 6C requires dynamic ANE availability on Apple Silicon"
-    );
+    assert!(crate::backends::ane::is_available(), "Gate 6C requires dynamic ANE availability on Apple Silicon");
 
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
@@ -1718,6 +1717,478 @@ fn gate6c_ane_lfm3_parity_and_leak_test() {
             rss_after_kb <= rss_before_kb + 128 * 1024,
             "RSS grew unexpectedly across 220 ANE calls: {rss_before_kb} KB -> {rss_after_kb} KB"
         );
+    });
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !Path::new(LFM3_MANIFEST).exists() {
+        eprintln!("[gate6c_stream] skipped: LFM3 manifest not present");
+        return;
+    }
+    assert!(crate::backends::ane::is_available(), "live ANE parity requires Apple Neural Engine");
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        use crate::engine::language_model::{LanguageModel, stream::{LanguageModelInput, LanguageModelStreamOptions}};
+
+        fn stream_options() -> LanguageModelStreamOptions {
+            LanguageModelStreamOptions {
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                timestamps: None,
+                grammar: None,
+                max_thinking_tokens: None,
+            }
+        }
+
+        async fn generate_16(
+            model: &LanguageModel<Metal>,
+            prompt: &[u64],
+        ) -> Vec<u64> {
+            let mut state = model.create_empty_state(Some(256), 42).expect("create stream state");
+            let mut stream = model
+                .stream(&[LanguageModelInput::Tokens(prompt)], &mut state, stream_options())
+                .expect("create generation stream");
+            let mut tokens = Vec::with_capacity(16);
+            for _ in 0..16 {
+                match stream.generate().await.expect("generate token") {
+                    Some(token) => tokens.push(token),
+                    None => break,
+                }
+            }
+            stream.close().await.expect("close generation stream");
+            tokens
+        }
+
+        async fn snapshot_metal_prefill(
+            model: &LanguageModel<Metal>,
+            prompt: &[u64],
+        ) -> (
+            crate::encodable_block::transformer::TransformerSnapshot,
+            crate::encodable_block::transformer::TransformerState<Metal>,
+            Vec<bf16>,
+        ) {
+            let context = model.engine().context();
+            let seq = prompt.len() as u32;
+            let mut state = model
+                .decoder()
+                .create_empty_state(Some(256), context.as_ref())
+                .expect("create snapshot state");
+            let attention_state = state.states_mut()[2]
+                .as_mut() as &mut dyn std::any::Any;
+            attention_state
+                .downcast_mut::<crate::encodable_block::mixer::attention::AttentionState<Metal>>()
+                .expect("first-attention state")
+                .capture_qkvg_for_test = true;
+            state.prepare(0, seq).expect("prepare pure-Metal state");
+            let mut cb = context.create_command_buffer(Some("gate6c_metal_state_snapshot"), None).expect("Metal snapshot CB");
+            let ids = cb.allocate_constant_from_slice(&prompt.iter().map(|&id| id as u32).collect::<Vec<_>>()).expect("Metal prompt IDs");
+            let batch = crate::encodable_block::batch_topology::BatchTopology::flat(seq);
+            let pass = model.decoder().begin(&ids, &batch, None, &mut cb).expect("Metal prefill begin");
+            let output = model.decoder().finish(pass, &batch, &mut state, &mut cb).expect("Metal prefill finish");
+            drop(output);
+            drop(ids);
+            state
+                .encode_accept(&batch, &(0..seq).collect::<Vec<_>>(), &mut cb)
+                .expect("accept pure-Metal prefill state");
+            cb.end_encoding().submit().wait_until_completed().await.expect("wait Metal state snapshot");
+            let snapshot = state.snapshot_cpu().expect("snapshot Metal prefill");
+            let attention_state = state.states()[2].as_ref() as &dyn std::any::Any;
+            let qkvg_bytes = attention_state
+                .downcast_ref::<crate::encodable_block::mixer::attention::AttentionState<Metal>>()
+                .and_then(|state| state.qkvg_readback_for_test.as_ref())
+                .and_then(crate::backends::common::GlobalGpuBuffer::cpu_bytes)
+                .expect("Metal QKVG readback");
+            let qkvg = qkvg_bytes
+                .chunks_exact(2)
+                .map(|bytes| bf16::from_le_bytes([bytes[0], bytes[1]]))
+                .collect::<Vec<_>>();
+            (snapshot, state, qkvg)
+        }
+
+        async fn snapshot_ane_import(
+            model: &LanguageModel<Metal>,
+            binding: &crate::engine::language_model::AneLfm3RuntimeBinding,
+            prompt: &[u64],
+        ) -> (
+            crate::encodable_block::transformer::TransformerSnapshot,
+            crate::encodable_block::transformer::TransformerState<Metal>,
+            Vec<bf16>,
+        ) {
+            let context = model.engine().context();
+            let prompt_ids = prompt.iter().map(|&id| id as u32).collect::<Vec<_>>();
+            let output = binding
+                .prefill_tokens(&prompt_ids, Some(model.engine().governor().arbiter()))
+                .expect("ANE prefill for state snapshot");
+            let qkvg = match &output.layer_states[2] {
+                crate::backends::ane::AneLfm3LayerPrefillState::Attention { qkvg_rows, .. } => qkvg_rows.to_vec(),
+                _ => panic!("first attention layer did not export QKVG"),
+            };
+            let mut state = model
+                .decoder()
+                .create_empty_state(Some(256), context.as_ref())
+                .expect("create ANE snapshot state");
+            let mut cb = context.create_command_buffer(Some("gate6c_ane_state_snapshot"), None).expect("ANE snapshot CB");
+            model
+                .decoder()
+                .import_ane_lfm3_prefill_state(
+                    &mut state,
+                    &output.layer_states,
+                    output.sequence_length as u32,
+                    &mut cb,
+                )
+                .expect("import ANE state into Metal");
+            cb.end_encoding().submit().wait_until_completed().await.expect("wait ANE import snapshot");
+            let snapshot = state.snapshot_cpu().expect("snapshot imported ANE state");
+            for (layer_idx, (exported, imported)) in output.layer_states.iter().zip(&snapshot.layers).enumerate() {
+                if let (
+                    crate::backends::ane::AneLfm3LayerPrefillState::ShortConv { conv_state },
+                    crate::encodable_block::mixer::LayerStateSnapshot::ShortConv { conv_bytes, .. },
+                ) = (exported, imported)
+                {
+                    let hidden_dim = binding.model_dim as usize;
+                    let state_stride = conv_state.len() / hidden_dim;
+                    let expected = (0..hidden_dim)
+                        .flat_map(|channel| (0..state_stride).map(move |tap| conv_state[tap * hidden_dim + channel]))
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect::<Vec<_>>();
+                    assert_eq!(conv_bytes, &expected, "ANE short-conv import layout mismatch at layer {layer_idx}");
+                }
+            }
+            (snapshot, state, qkvg)
+        }
+
+        fn encode_sparse_kv_readbacks(
+            state: &crate::encodable_block::transformer::TransformerState<Metal>,
+            sequence_length: u32,
+            cb: &mut <<Metal as crate::backends::common::Backend>::CommandBuffer as crate::backends::common::CommandBuffer>::Encoding,
+        ) -> Vec<Option<crate::encodable_block::mixer::attention::KVCacheReadback<Metal>>> {
+            state
+                .states()
+                .iter()
+                .map(|layer_state| {
+                    let any = layer_state.as_ref() as &dyn std::any::Any;
+                    any.downcast_ref::<crate::encodable_block::mixer::attention::AttentionState<Metal>>()
+                        .map(|attention| {
+                            attention
+                                .encode_kv_readback_for_test(sequence_length, cb)
+                                .expect("encode sparse KV readback")
+                        })
+                })
+                .collect()
+        }
+
+        fn logical_kv_code_index(
+            layout: crate::backends::common::kernel::kv_layout::KVLayout,
+            key: u32,
+            head: u32,
+            channel: u32,
+            is_value: bool,
+        ) -> usize {
+            const TILE_KEYS: u32 = 32;
+            const TILE_DIMS: u32 = 16;
+            const SLICE_DIMS: u32 = 64;
+            const GROUP_ROWS: u32 = 8;
+            const LANE_COLS: u32 = 4;
+            const LANE_KEYS: u32 = TILE_KEYS / GROUP_ROWS;
+            const LANE_BYTES: u32 = LANE_KEYS * LANE_COLS;
+            const PAIR_KEYS: u32 = 2;
+            const PANEL_TILES: u32 = 2;
+            const SLICE_PANELS: u32 = SLICE_DIMS / (PANEL_TILES * TILE_DIMS);
+            const TILE_LANE_BYTES: u32 = LANE_BYTES / PANEL_TILES;
+            const BLOCK_FRAGMENT_BYTES: u32 = TILE_DIMS / LANE_COLS * LANE_BYTES;
+            let hd = layout.head_dim;
+            let heads = layout.num_kv_heads;
+            let block_region = |block: u32| (block * heads + head) * (TILE_KEYS * hd);
+            if layout.backend_opaque_layout == 0 {
+                let scale_idx = (key / TILE_KEYS * heads + head) * TILE_KEYS + key % TILE_KEYS;
+                return (scale_idx * hd + channel) as usize;
+            }
+            let row = key % TILE_KEYS;
+            if !is_value {
+                return (block_region(key / TILE_KEYS)
+                    + row / LANE_KEYS * (LANE_KEYS * hd)
+                    + channel / TILE_DIMS * BLOCK_FRAGMENT_BYTES
+                    + channel % TILE_DIMS / LANE_COLS * LANE_BYTES
+                    + row % LANE_KEYS * LANE_COLS
+                    + channel % LANE_COLS) as usize;
+            }
+            let slice_channel = channel % SLICE_DIMS;
+            let tile = slice_channel / TILE_DIMS;
+            let key_in_block = row % LANE_KEYS;
+            (block_region(key / TILE_KEYS)
+                + row / LANE_KEYS * (LANE_KEYS * hd)
+                + channel / SLICE_DIMS * (LANE_KEYS * SLICE_DIMS)
+                + (key_in_block / PAIR_KEYS * SLICE_PANELS + tile / PANEL_TILES) * BLOCK_FRAGMENT_BYTES
+                + slice_channel % TILE_DIMS / LANE_COLS * LANE_BYTES
+                + tile % PANEL_TILES * TILE_LANE_BYTES
+                + key_in_block % PAIR_KEYS * LANE_COLS
+                + channel % LANE_COLS) as usize
+        }
+
+        fn logical_kv_scale_index(
+            layout: crate::backends::common::kernel::kv_layout::KVLayout,
+            key: u32,
+            head: u32,
+        ) -> usize {
+            const TILE_KEYS: u32 = 32;
+            const LANE_KEYS: u32 = 4;
+            const GROUP_ROWS: u32 = 8;
+            let heads = layout.num_kv_heads;
+            if layout.backend_opaque_layout == 1 {
+                ((key / TILE_KEYS * heads + head) * TILE_KEYS
+                    + GROUP_ROWS * (key % LANE_KEYS)
+                    + key % TILE_KEYS / LANE_KEYS) as usize
+            } else {
+                ((key / TILE_KEYS * heads + head) * TILE_KEYS + key % TILE_KEYS) as usize
+            }
+        }
+
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let metal = engine
+            .load_language_model_with_options(Path::new(LFM3_MANIFEST), None, false)
+            .await
+            .expect("load pure-Metal LFM3");
+        let ane = engine
+            .load_language_model_with_options(Path::new(LFM3_MANIFEST), None, true)
+            .await
+            .expect("load LFM3 with ANE enabled");
+        let binding = ane.ane_lfm3_binding().expect("ANE binding should be attached").clone();
+        let prompt_text = (0..12)
+            .map(|i| format!("fn helper_{i}(value: u64) -> u64 {{ value + {i} }}\n"))
+            .collect::<String>();
+        let encoded = ane.tokenizer().encode(prompt_text, false).expect("encode 64-token prompt");
+        assert!(encoded.get_ids().len() >= 64, "prompt must contain at least 64 tokens");
+        let prompt = encoded.get_ids()[..64].iter().map(|&id| id as u64).collect::<Vec<_>>();
+
+        let metal_tokens = generate_16(&metal, &prompt).await;
+        let ane_count_before = binding.prefill_count();
+        let ane_tokens = generate_16(&ane, &prompt).await;
+        let (metal_state, metal_transformer_state, metal_qkvg) = snapshot_metal_prefill(&metal, &prompt).await;
+        let (ane_state, ane_transformer_state, ane_qkvg) = snapshot_ane_import(&ane, &binding, &prompt).await;
+        let ane_count_after = binding.prefill_count();
+        assert_eq!(ane_count_after, ane_count_before + 2, "both live stream runs must invoke ANE exactly once");
+
+        let matched = metal_tokens.iter().zip(&ane_tokens).filter(|(a, b)| a == b).count();
+        eprintln!("[gate6c_stream] ANE invoked; greedy decode token match={matched}/16\n  metal={metal_tokens:?}\n  ane={ane_tokens:?}");
+        assert_eq!(metal_tokens.len(), 16, "Metal stream should emit all 16 tokens");
+        assert_eq!(ane_tokens.len(), 16, "ANE handoff stream should emit all 16 tokens");
+        assert_eq!(metal_state.context_length, prompt.len() as u32);
+        assert_eq!(ane_state.context_length, prompt.len() as u32);
+        assert_eq!(metal_state.layers.len(), ane_state.layers.len());
+        assert_eq!(metal_qkvg.len(), ane_qkvg.len(), "raw QKVG projection size mismatch");
+        let first_attn_row_stride = metal_qkvg.len() / prompt.len();
+        assert_eq!(first_attn_row_stride, 3088, "unexpected LFM3 first-attention QKVG stride");
+        let first_attn_k_offset = 16 * 128;
+        let first_attn_v_offset = first_attn_k_offset + 4 * 128;
+        let raw_projection_diff = |offset: usize| {
+            (0..16)
+                .map(|channel| {
+                    (metal_qkvg[offset + channel].to_f32() - ane_qkvg[offset + channel].to_f32()).abs()
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let raw_k_diff = raw_projection_diff(first_attn_k_offset);
+        let raw_v_diff = raw_projection_diff(first_attn_v_offset);
+        eprintln!(
+            "[gate6c_stream] raw first-attention token0/head0 QKVG inputs: K max_abs_diff={:.6}, V max_abs_diff={:.6}; Metal K={:?} ANE K={:?}; Metal V={:?} ANE V={:?}",
+            raw_k_diff,
+            raw_v_diff,
+            metal_qkvg[first_attn_k_offset..first_attn_k_offset + 16].iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
+            ane_qkvg[first_attn_k_offset..first_attn_k_offset + 16].iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
+            metal_qkvg[first_attn_v_offset..first_attn_v_offset + 16].iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
+            ane_qkvg[first_attn_v_offset..first_attn_v_offset + 16].iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
+        );
+        assert!(raw_k_diff < 5e-3, "ANE raw K projection differs from Metal before prepare: {raw_k_diff:.6}");
+        assert!(raw_v_diff < 5e-3, "ANE raw V projection differs from Metal before prepare: {raw_v_diff:.6}");
+        use crate::backends::common::{CommandBufferExecutable, CommandBufferPending, Context, GlobalGpuBuffer};
+        let context = metal.engine().context();
+        let mut metal_readback_cb = context
+            .create_command_buffer(Some("gate6c_metal_sparse_kv_readback"), None)
+            .expect("Metal KV readback command buffer");
+        let metal_kv = encode_sparse_kv_readbacks(&metal_transformer_state, prompt.len() as u32, &mut metal_readback_cb);
+        metal_readback_cb
+            .end_encoding()
+            .submit()
+            .wait_until_completed()
+            .await
+            .expect("wait Metal sparse KV readback");
+        let mut ane_readback_cb = context
+            .create_command_buffer(Some("gate6c_ane_sparse_kv_readback"), None)
+            .expect("ANE KV readback command buffer");
+        let ane_kv = encode_sparse_kv_readbacks(&ane_transformer_state, prompt.len() as u32, &mut ane_readback_cb);
+        ane_readback_cb
+            .end_encoding()
+            .submit()
+            .wait_until_completed()
+            .await
+            .expect("wait ANE sparse KV readback");
+        let mut compared_kv_layers = 0usize;
+        for (layer_idx, (metal_read, ane_read)) in metal_kv.iter().zip(&ane_kv).enumerate() {
+            let (Some(metal_read), Some(ane_read)) = (metal_read, ane_read) else {
+                assert_eq!(metal_read.is_some(), ane_read.is_some(), "attention layer classification mismatch");
+                continue;
+            };
+            compared_kv_layers += 1;
+            let metal_codes = metal_read.k_codes.cpu_bytes().expect("shared Metal K readback");
+            let ane_codes = ane_read.k_codes.cpu_bytes().expect("shared ANE K readback");
+            let metal_values = metal_read.v_codes.cpu_bytes().expect("shared Metal V readback");
+            let ane_values = ane_read.v_codes.cpu_bytes().expect("shared ANE V readback");
+            let metal_k_scales = metal_read.k_scales.cpu_bytes().expect("shared Metal K scales");
+            let ane_k_scales = ane_read.k_scales.cpu_bytes().expect("shared ANE K scales");
+            let metal_v_scales = metal_read.v_scales.cpu_bytes().expect("shared Metal V scales");
+            let ane_v_scales = ane_read.v_scales.cpu_bytes().expect("shared ANE V scales");
+            assert_eq!(metal_codes.len(), ane_codes.len());
+            assert_eq!(metal_values.len(), ane_values.len());
+            assert_eq!(metal_k_scales.len(), ane_k_scales.len());
+            assert_eq!(metal_v_scales.len(), ane_v_scales.len());
+            assert_eq!(metal_read.code_bytes, metal_codes.len());
+            assert_eq!(metal_read.scale_bytes, metal_k_scales.len());
+            let k_max_code_delta = metal_codes
+                .iter()
+                .zip(ane_codes)
+                .map(|(&a, &b)| (a as i8).abs_diff(b as i8))
+                .max()
+                .unwrap_or(0);
+            let v_max_code_delta = metal_values
+                .iter()
+                .zip(ane_values)
+                .map(|(&a, &b)| (a as i8).abs_diff(b as i8))
+                .max()
+                .unwrap_or(0);
+            let scale_max_diff = |a: &[u8], b: &[u8]| {
+                a.chunks_exact(2)
+                    .zip(b.chunks_exact(2))
+                    .map(|(a, b)| {
+                        let a = bf16::from_le_bytes([a[0], a[1]]).to_f32();
+                        let b = bf16::from_le_bytes([b[0], b[1]]).to_f32();
+                        (a - b).abs()
+                    })
+                    .fold(0.0f32, f32::max)
+            };
+            let k_code_diff_count = metal_codes.iter().zip(ane_codes).filter(|(a, b)| a != b).count();
+            let v_code_diff_count = metal_values.iter().zip(ane_values).filter(|(a, b)| a != b).count();
+            assert_eq!(metal_read.layout, ane_read.layout, "KV layout mismatch at layer {layer_idx}");
+            let layout = metal_read.layout;
+            let max_dequant_diff = |metal_codes: &[u8], ane_codes: &[u8], metal_scales: &[u8], ane_scales: &[u8], is_value: bool| {
+                let mut max_diff = 0.0f32;
+                for key in 0..prompt.len() as u32 {
+                    for head in 0..layout.num_kv_heads {
+                        let scale_index = logical_kv_scale_index(layout, key, head) * 2;
+                        let metal_scale = bf16::from_le_bytes([metal_scales[scale_index], metal_scales[scale_index + 1]]).to_f32();
+                        let ane_scale = bf16::from_le_bytes([ane_scales[scale_index], ane_scales[scale_index + 1]]).to_f32();
+                        for channel in 0..layout.head_dim {
+                            let code_index = logical_kv_code_index(layout, key, head, channel, is_value);
+                            let metal_code = if is_value { metal_codes[code_index] as i16 - 128 } else { metal_codes[code_index] as i8 as i16 };
+                            let ane_code = if is_value { ane_codes[code_index] as i16 - 128 } else { ane_codes[code_index] as i8 as i16 };
+                            let metal_value = metal_code as f32 * metal_scale;
+                            let ane_value = ane_code as f32 * ane_scale;
+                            max_diff = max_diff.max((metal_value - ane_value).abs());
+                        }
+                    }
+                }
+                max_diff
+            };
+            let k_dequant_diff = max_dequant_diff(metal_codes, ane_codes, metal_k_scales, ane_k_scales, false);
+            let v_dequant_diff = max_dequant_diff(metal_values, ane_values, metal_v_scales, ane_v_scales, true);
+            eprintln!("[gate6c_stream] layer {layer_idx} sparse KV max_abs_diff K={k_dequant_diff:.6} V={v_dequant_diff:.6}; raw code deltas K={k_max_code_delta} ({k_code_diff_count}/{} bytes) V={v_max_code_delta} ({v_code_diff_count}/{} bytes); scale max diff K={:.6} V={:.6}", metal_codes.len(), metal_values.len(), scale_max_diff(metal_k_scales, ane_k_scales), scale_max_diff(metal_v_scales, ane_v_scales));
+            if layer_idx == 2 {
+                let first_k = (0..16)
+                    .map(|channel| metal_codes[logical_kv_code_index(layout, 0, 0, channel, false)])
+                    .collect::<Vec<_>>();
+                let imported_k = (0..16)
+                    .map(|channel| ane_codes[logical_kv_code_index(layout, 0, 0, channel, false)])
+                    .collect::<Vec<_>>();
+                let first_v = (0..16)
+                    .map(|channel| metal_values[logical_kv_code_index(layout, 0, 0, channel, true)])
+                    .collect::<Vec<_>>();
+                let imported_v = (0..16)
+                    .map(|channel| ane_values[logical_kv_code_index(layout, 0, 0, channel, true)])
+                    .collect::<Vec<_>>();
+                eprintln!("[gate6c_stream] layer2 token0/head0 codes K metal={first_k:02x?} ANE={imported_k:02x?}; V metal={first_v:02x?} ANE={imported_v:02x?}");
+            }
+        }
+        assert_eq!(compared_kv_layers, 11, "expected six global and five SWA attention layers");
+        let mut max_short_conv_diff = 0.0f32;
+        for (layer_idx, (metal_layer, ane_layer)) in metal_state.layers.iter().zip(&ane_state.layers).enumerate() {
+            match (metal_layer, ane_layer) {
+                (
+                    crate::encodable_block::mixer::LayerStateSnapshot::ShortConv { conv_bytes: metal, .. },
+                    crate::encodable_block::mixer::LayerStateSnapshot::ShortConv { conv_bytes: ane, .. },
+                ) => {
+                    assert_eq!(metal.len(), ane.len(), "short-conv state size mismatch at layer {layer_idx}");
+                    let max_diff = metal
+                        .chunks_exact(2)
+                        .zip(ane.chunks_exact(2))
+                        .map(|(a, b)| {
+                            let a = bf16::from_le_bytes([a[0], a[1]]).to_f32();
+                            let b = bf16::from_le_bytes([b[0], b[1]]).to_f32();
+                            (a - b).abs()
+                        })
+                        .fold(0.0f32, f32::max);
+                    eprintln!("[gate6c_stream] layer {layer_idx} short-conv max_abs_diff={max_diff:.6}");
+                    max_short_conv_diff = max_short_conv_diff.max(max_diff);
+                },
+                (
+                    crate::encodable_block::mixer::LayerStateSnapshot::Attention { context_length: ml, rope_position: mr, .. },
+                    crate::encodable_block::mixer::LayerStateSnapshot::Attention { context_length: al, rope_position: ar, .. },
+                ) => {
+                    assert_eq!((ml, mr), (al, ar), "attention offset mismatch at layer {layer_idx}");
+                    eprintln!("[gate6c_stream] layer {layer_idx} attention positions={ml}, rope_position={mr}");
+                },
+                _ => panic!("mixer type mismatch at layer {layer_idx}"),
+            }
+        }
+        eprintln!("[gate6c_stream] max short-conv state abs diff={max_short_conv_diff:.6} (diagnostic; ANE FP16 path drifts from Metal prefill)");
+        assert!(matched >= 14, "ANE/Metal greedy decode matched only {matched}/16 tokens");
+
+        // Compare prefill logits directly. Greedy token sequences can diverge after a tiny
+        // logit perturbation, so this checks numerical parity independently of argmax ties.
+        let prompt_u32 = prompt.iter().map(|&id| id as u32).collect::<Vec<_>>();
+        let seq = prompt.len() as u32;
+        let context = metal.engine().context();
+        let mut metal_state = metal.decoder().create_empty_state(Some(256), context.as_ref()).expect("create Metal decoder state");
+        metal_state.prepare(0, seq).expect("prepare Metal decoder state");
+        let mut metal_cb = context.create_command_buffer(Some("gate6c_stream_metal_logits"), None).expect("Metal logits command buffer");
+        let metal_ids = metal_cb.allocate_constant_from_slice(&prompt_u32).expect("Metal prompt IDs");
+        let batch_dim = crate::encodable_block::batch_topology::BatchTopology::flat(seq);
+        let metal_pass = metal
+            .decoder()
+            .begin(&metal_ids, &batch_dim, Some((seq - 1..seq).into()), &mut metal_cb)
+            .expect("Metal decoder begin");
+        let metal_logits = metal
+            .decoder()
+            .finish(metal_pass, &batch_dim, &mut metal_state, &mut metal_cb)
+            .expect("Metal decoder finish")
+            .logits
+            .expect("Metal logits");
+        drop(metal_ids);
+        metal_cb.end_encoding().submit().wait_until_completed().await.expect("wait Metal logits");
+        let metal_logits = context.copyout::<bf16>(metal_logits.page()).await.expect("copy Metal logits");
+
+        let ane_output = binding
+            .prefill_tokens(&prompt_u32, Some(engine.governor().arbiter()))
+            .expect("direct ANE prefill for logit parity");
+        let last_hidden = ane_output.final_hidden[(seq as usize - 1) * binding.model_dim..seq as usize * binding.model_dim]
+            .iter()
+            .map(|&value| bf16::from_f32(value))
+            .collect::<Vec<_>>();
+        let mut ane_cb = context.create_command_buffer(Some("gate6c_stream_ane_logits"), None).expect("ANE logits command buffer");
+        let ane_hidden = ane_cb.allocate_constant_from_slice(&last_hidden).expect("ANE final hidden");
+        let ane_logits = ane
+            .decoder()
+            .readout_ane_prefill_hidden(&ane_hidden, &mut ane_cb)
+            .expect("ANE readout");
+        drop(ane_hidden);
+        ane_cb.end_encoding().submit().wait_until_completed().await.expect("wait ANE logits");
+        let ane_logits = context.copyout::<bf16>(ane_logits.page()).await.expect("copy ANE logits");
+        let metal_logits = metal_logits.iter().map(|value| value.to_f32()).collect::<Vec<_>>();
+        let ane_logits = ane_logits.iter().map(|value| value.to_f32()).collect::<Vec<_>>();
+        let logit_cosine = cosine_similarity(&metal_logits, &ane_logits);
+        eprintln!("[gate6c_stream] prefill logit cosine={logit_cosine:.6}; exact decode token match={matched}/16");
+        assert!(logit_cosine >= 0.995, "ANE/Metal prefill logit cosine too low: {logit_cosine:.6}");
     });
 }
 

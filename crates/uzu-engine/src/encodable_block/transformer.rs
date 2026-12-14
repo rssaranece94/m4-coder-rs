@@ -605,6 +605,32 @@ impl<B: Backend> Transformer<B> {
         })
     }
 
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    pub fn import_ane_lfm3_prefill_state(
+        &self,
+        state: &mut TransformerState<B>,
+        ane_layers: &[crate::backends::ane::AneLfm3LayerPrefillState],
+        sequence_length: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        assert_eq!(ane_layers.len(), self.layers.len(), "ANE/Metal layer count mismatch");
+        state.prepare(0, sequence_length)?;
+        for step in &self.schedule.cache_steps {
+            let StepState::Owned(state_id) = step.state else {
+                panic!("LFM3 ANE handoff requires independently owned mixer states");
+            };
+            let imported = self.layers[step.layer.0 as usize].mixer.import_ane_prefill_state(
+                state.states[state_id.0 as usize].as_mut(),
+                &ane_layers[step.layer.0 as usize],
+                sequence_length,
+                command_buffer,
+            )?;
+            assert!(imported, "unsupported LFM3 mixer in ANE state handoff");
+        }
+        state.set_context_length(sequence_length);
+        Ok(())
+    }
+
     /// Encodes a full pass. Needs `state` to have been populated by [`Self::prepare_ngram_rows`].
     pub fn encode(
         &self,

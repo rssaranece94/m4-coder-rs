@@ -16,6 +16,9 @@ use crate::{
     },
 };
 
+#[cfg(all(test, feature = "ane", target_os = "macos"))]
+use crate::backends::common::{BufferRef, GlobalBufferCpuGpu};
+
 pub const ATTENTION_SUFFIX_CAPACITY: u32 = 4096; // TODO: remove hardcoded suffix capacity
 
 #[derive(Clone, Copy)]
@@ -104,6 +107,17 @@ pub struct KVCache<B: Backend> {
     pub v_scales: Box<dyn GpuBuffer<Backend = B>>,
 }
 
+#[cfg(all(test, feature = "ane", target_os = "macos"))]
+pub struct KVCacheReadback<B: Backend> {
+    pub k_codes: B::GlobalGpuBuffer,
+    pub v_codes: B::GlobalGpuBuffer,
+    pub k_scales: B::GlobalGpuBuffer,
+    pub v_scales: B::GlobalGpuBuffer,
+    pub code_bytes: usize,
+    pub scale_bytes: usize,
+    pub layout: KVLayout,
+}
+
 impl<B: Backend> KVCache<B> {
     pub fn allocate_scratch(
         layout: KVLayout,
@@ -125,11 +139,43 @@ pub struct AttentionState<B: Backend> {
     cache: KVCacheState,
     pub kv: KVCache<B>,
     kv_cache_update: <B::Kernels as Kernels>::KVCacheUpdateKernel,
+    #[cfg(all(test, feature = "ane", target_os = "macos"))]
+    pub(crate) capture_qkvg_for_test: bool,
+    #[cfg(all(test, feature = "ane", target_os = "macos"))]
+    pub(crate) qkvg_readback_for_test: Option<B::GlobalGpuBuffer>,
 }
 
 impl<B: Backend> AttentionState<B> {
     pub fn cache(&self) -> KVCacheState {
         self.cache
+    }
+
+    #[cfg(all(test, feature = "ane", target_os = "macos"))]
+    pub fn encode_kv_readback_for_test(
+        &self,
+        sequence_length: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<KVCacheReadback<B>, B::Error> {
+        let code_bytes = self.kv.layout.code_bytes(sequence_length);
+        let scale_bytes = self.kv.layout.scale_bytes(sequence_length);
+        let context = command_buffer.context();
+        let mut k_codes = context.create_buffer_cpu_gpu(code_bytes)?.handoff()?;
+        let mut v_codes = context.create_buffer_cpu_gpu(code_bytes)?.handoff()?;
+        let mut k_scales = context.create_buffer_cpu_gpu(scale_bytes)?.handoff()?;
+        let mut v_scales = context.create_buffer_cpu_gpu(scale_bytes)?.handoff()?;
+        command_buffer.encode_copy(self.kv.k_codes.as_ref().subrange(..code_bytes), &mut k_codes);
+        command_buffer.encode_copy(self.kv.v_codes.as_ref().subrange(..code_bytes), &mut v_codes);
+        command_buffer.encode_copy(self.kv.k_scales.as_ref().subrange(..scale_bytes), &mut k_scales);
+        command_buffer.encode_copy(self.kv.v_scales.as_ref().subrange(..scale_bytes), &mut v_scales);
+        Ok(KVCacheReadback {
+            k_codes,
+            v_codes,
+            k_scales,
+            v_scales,
+            code_bytes,
+            scale_bytes,
+            layout: self.kv.layout,
+        })
     }
 
     /// Advances past `length` positions that are never read, leaving their keys and values unwritten.
@@ -236,6 +282,10 @@ impl<B: Backend> AttentionState<B> {
             cache,
             kv,
             kv_cache_update,
+            #[cfg(all(test, feature = "ane", target_os = "macos"))]
+            capture_qkvg_for_test: false,
+            #[cfg(all(test, feature = "ane", target_os = "macos"))]
+            qkvg_readback_for_test: None,
         })
     }
 }

@@ -35,10 +35,19 @@ fn seed_maps_to_reply_sampling_seed() {
             seed: -7
         }
     );
-    // A seed alone leaves the model's default sampling in place.
+    // A seed alone gets the same explicit API sampling defaults as an unseeded request.
     assert_eq!(
         reply_config(r#"{"messages":[],"seed":42}"#).sampling_policy,
-        uzu::types::basic::SamplingPolicy::Default {}
+        uzu::types::basic::SamplingPolicy::Custom {
+            method: SamplingMethod::Stochastic {
+                temperature: Some(0.7),
+                top_k: None,
+                top_p: Some(0.95),
+                min_p: None,
+                repetition_penalty: None,
+                suffix_repetition_length: None,
+            },
+        }
     );
 }
 
@@ -390,6 +399,59 @@ fn response_format_composes_with_sampling_options() {
     assert_eq!(greedy.grammar, Some(Grammar::JsonAny {}));
     assert_eq!(
         greedy.sampling_policy,
+        uzu::types::basic::SamplingPolicy::Custom {
+            method: SamplingMethod::Greedy {},
+        }
+    );
+}
+
+#[test]
+fn sampling_temperature_modes_cover_default_stochastic_and_greedy() {
+    // Missing fields resolve to explicit, non-degenerate API defaults.
+    assert_eq!(
+        reply_config(r#"{"messages":[]}"#).sampling_policy,
+        uzu::types::basic::SamplingPolicy::Custom {
+            method: SamplingMethod::Stochastic {
+                temperature: Some(0.7),
+                top_k: None,
+                top_p: Some(0.95),
+                min_p: None,
+                repetition_penalty: None,
+                suffix_repetition_length: None,
+            },
+        }
+    );
+
+    assert_eq!(
+        reply_config(r#"{"messages":[],"temperature":0.7}"#).sampling_policy,
+        uzu::types::basic::SamplingPolicy::Custom {
+            method: SamplingMethod::Stochastic {
+                temperature: Some(0.7),
+                top_k: None,
+                top_p: Some(0.95),
+                min_p: None,
+                repetition_penalty: None,
+                suffix_repetition_length: None,
+            },
+        }
+    );
+
+    assert_eq!(
+        reply_config(r#"{"messages":[],"top_p":0.9}"#).sampling_policy,
+        uzu::types::basic::SamplingPolicy::Custom {
+            method: SamplingMethod::Stochastic {
+                temperature: Some(0.7),
+                top_k: None,
+                top_p: Some(0.9),
+                min_p: None,
+                repetition_penalty: None,
+                suffix_repetition_length: None,
+            },
+        }
+    );
+
+    assert_eq!(
+        reply_config(r#"{"messages":[],"temperature":0.0}"#).sampling_policy,
         uzu::types::basic::SamplingPolicy::Custom {
             method: SamplingMethod::Greedy {},
         }

@@ -43,7 +43,7 @@ pub enum AneError {
 }
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
-pub use lfm3_prefill::{AneLfm3Coprocessor, AneLfm3LayerWeights, AneLfm3PrefillOutput};
+pub use lfm3_prefill::{AneLfm3Coprocessor, AneLfm3LayerPrefillState, AneLfm3LayerWeights, AneLfm3PrefillOutput};
 #[cfg(all(feature = "ane", target_os = "macos"))]
 pub use runtime::{AneDeviceInfo, device_info, is_available};
 

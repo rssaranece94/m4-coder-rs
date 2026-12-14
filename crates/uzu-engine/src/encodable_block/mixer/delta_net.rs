@@ -122,10 +122,16 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
                 ssm_bytes: Vec::new(),
             });
         }
-        let conv_bytes =
-            self.conv_state.cpu_bytes().expect("DeltaNetState conv_state must be CPU-accessible for snapshot_cpu").to_vec();
-        let ssm_bytes =
-            self.ssm_state.cpu_bytes().expect("DeltaNetState ssm_state must be CPU-accessible for snapshot_cpu").to_vec();
+        let conv_bytes = self
+            .conv_state
+            .cpu_bytes()
+            .expect("DeltaNetState conv_state must be CPU-accessible for snapshot_cpu")
+            .to_vec();
+        let ssm_bytes = self
+            .ssm_state
+            .cpu_bytes()
+            .expect("DeltaNetState ssm_state must be CPU-accessible for snapshot_cpu")
+            .to_vec();
         Ok(LayerStateSnapshot::DeltaNet {
             is_empty: false,
             conv_bytes,
@@ -655,24 +661,21 @@ impl<B: Backend> DeltaNet<B> {
                         command_buffer,
                     )
                     .map_err(MixerEncodeError::Backend)?;
-                self.delta_net_norm_gate_inplace
-                    .as_ref()
-                    .expect("chunked prefill requires in-place norm gate")
-                    .encode(
-                        None::<&B::ScratchBuffer>,
-                        &mut delta_output,
-                        &in_projected,
-                        &self.norm_weight,
-                        self.num_heads,
-                        self.value_head_dim,
-                        self.value_dim,
-                        self.conv_dim,
-                        self.total_proj_dim,
-                        self.norm_epsilon,
-                        self.output_gate_alpha,
-                        suffix_length,
-                        command_buffer,
-                    );
+                self.delta_net_norm_gate_inplace.as_ref().expect("chunked prefill requires in-place norm gate").encode(
+                    None::<&B::ScratchBuffer>,
+                    &mut delta_output,
+                    &in_projected,
+                    &self.norm_weight,
+                    self.num_heads,
+                    self.value_head_dim,
+                    self.value_dim,
+                    self.conv_dim,
+                    self.total_proj_dim,
+                    self.norm_epsilon,
+                    self.output_gate_alpha,
+                    suffix_length,
+                    command_buffer,
+                );
             } else {
                 let mut prep_q_norm = command_buffer
                     .allocate_scratch_for_shape(&[suffix_length, self.key_dim], INNER_DATA_TYPE)

@@ -44,6 +44,7 @@ pub struct AneLfm3RuntimeBinding {
     pub embed_path: std::path::PathBuf,
     pub embed_offset: u64,
     pub model_dim: usize,
+    pub(crate) prefill_count: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
@@ -68,7 +69,13 @@ impl AneLfm3RuntimeBinding {
                 *dst = half::bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
             }
         }
-        self.coprocessor.prefill_embeddings(&embeddings, token_ids.len() as u32, arbiter)
+        let output = self.coprocessor.prefill_embeddings(&embeddings, token_ids.len() as u32, arbiter)?;
+        self.prefill_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(output)
+    }
+
+    pub fn prefill_count(&self) -> usize {
+        self.prefill_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -121,7 +128,9 @@ impl<B: Backend> Engine<B> {
                 .await;
         }
         if enable_ane_lfm3 {
-            eprintln!("[ane] --enable-ane-lfm3 is currently supported for Ollama LFM3 manifests; falling back to Metal");
+            eprintln!(
+                "[ane] --enable-ane-lfm3 is currently supported for Ollama LFM3 manifests; falling back to Metal"
+            );
         }
         let config: LanguageModelConfig = serde_json::from_slice(&file::read(model_path.join("config.json")).await?)?;
         if config.vision_config.is_some() && config.decoder_config.ple_model_config.is_some() {

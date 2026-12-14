@@ -32,10 +32,15 @@ use crate::{
     utils::maybe_mut::MaybeMut,
 };
 
+#[cfg(all(test, feature = "ane", target_os = "macos"))]
+use crate::backends::common::{Buffer, Context, GlobalBufferCpuGpu};
+
 mod indexer;
 mod state;
 
 use indexer::Indexer;
+#[cfg(all(test, feature = "ane", target_os = "macos"))]
+pub use state::KVCacheReadback;
 pub use state::{ATTENTION_SUFFIX_CAPACITY, AttentionState, KVCache, KVCacheState};
 
 pub mod rope;
@@ -233,8 +238,7 @@ impl<B: Backend> Attention<B> {
         let ring_capacity = sliding_window_size;
         let is_kv_cache_ring = ring_capacity.is_some();
 
-        let projection_dim =
-            config.qkvg_projection_dim() + indexer.as_ref().map_or(0, Indexer::projection_dim);
+        let projection_dim = config.qkvg_projection_dim() + indexer.as_ref().map_or(0, Indexer::projection_dim);
         let kernel = <B::Kernels as Kernels>::AttentionKernel::new(
             context,
             AttentionKernelConfig {
@@ -322,14 +326,26 @@ impl<B: Backend> Attention<B> {
             }
         };
 
+        #[cfg(all(test, feature = "ane", target_os = "macos"))]
+        if let Some(MaybeMut::Mut(state)) = state.as_mut()
+            && state.capture_qkvg_for_test
+        {
+            let mut qkvg_readback = command_buffer
+                .context()
+                .create_buffer_cpu_gpu(qkvg.size())
+                .map_err(AttentionEncodeError::Backend)?
+                .handoff()
+                .map_err(AttentionEncodeError::Backend)?;
+            command_buffer.encode_copy(&qkvg, &mut qkvg_readback);
+            state.qkvg_readback_for_test = Some(qkvg_readback);
+        }
+
         let gate = if self.has_gate {
             Some(qkvg.subrange(
                 (self.projection_dim - self.num_q_heads * self.head_dim) as usize * self.data_type.size_in_bytes()..,
             ))
         } else if self.has_per_head_gate {
-            Some(qkvg.subrange(
-                (self.projection_dim - self.num_q_heads) as usize * self.data_type.size_in_bytes()..,
-            ))
+            Some(qkvg.subrange((self.projection_dim - self.num_q_heads) as usize * self.data_type.size_in_bytes()..))
         } else {
             None
         };
@@ -545,5 +561,41 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         let output = self.attend(hidden, batch_dim, state, command_buffer)?;
 
         Ok(output)
+    }
+
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    fn import_ane_prefill_state(
+        &self,
+        state: &mut dyn MixerState<B>,
+        ane_state: &crate::backends::ane::AneLfm3LayerPrefillState,
+        sequence_length: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, B::Error> {
+        let crate::backends::ane::AneLfm3LayerPrefillState::Attention {
+            qkvg_rows,
+            row_stride,
+        } = ane_state
+        else {
+            return Ok(false);
+        };
+        let state = MaybeMut::Mut(state).downcast::<AttentionState<B>>().expect("incorrect attention state");
+        let MaybeMut::Mut(state) = state else {
+            unreachable!("ANE state import requires mutable attention state");
+        };
+        let query_dim = (self.num_q_heads * self.head_dim) as usize;
+        let kv_dim = (self.num_groups * self.head_dim) as usize;
+        let kv_row_stride = 2 * kv_dim;
+        assert!(*row_stride >= query_dim + kv_row_stride, "ANE QKVG row is too short for K/V projections");
+        assert_eq!(qkvg_rows.len(), *row_stride * sequence_length as usize, "ANE QKVG rows/stride mismatch");
+        // `prepare_kv_only` specializes `num_q_heads = 0`, so its input layout starts
+        // with K then V. ANE exports the full Q,K,V,gate row; strip Q and gate here.
+        let mut kv_rows = vec![half::bf16::ZERO; sequence_length as usize * kv_row_stride];
+        for token in 0..sequence_length as usize {
+            let source = &qkvg_rows[token * *row_stride + query_dim..token * *row_stride + query_dim + kv_row_stride];
+            kv_rows[token * kv_row_stride..(token + 1) * kv_row_stride].copy_from_slice(source);
+        }
+        let kv_rows = command_buffer.allocate_constant_from_slice(&kv_rows)?;
+        self.append_projected_kv(&kv_rows, kv_row_stride as u32, sequence_length, state, command_buffer)?;
+        Ok(true)
     }
 }

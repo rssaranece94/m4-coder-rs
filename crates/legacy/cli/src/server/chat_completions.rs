@@ -48,6 +48,8 @@ pub(crate) const CODER_FAST_MODEL: &str = "qwen4-coder-fast";
 pub(crate) const CODER_DEFAULT_MODEL: &str = "qwen4-coder";
 pub(crate) const CODER_DEEP_MODEL: &str = "qwen4-coder-deep";
 pub(crate) const SIDECAR_MODEL_ALIAS: &str = "lfm3-sidecar";
+const DEFAULT_TEMPERATURE: f64 = 0.7;
+const DEFAULT_TOP_P: f64 = 0.95;
 
 pub struct ChatModelSession {
     pub model_name: String,
@@ -701,11 +703,16 @@ fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig
 
     if request.temperature.is_some_and(|temperature| temperature <= 0.0) {
         config = config.with_sampling_method(SamplingMethod::Greedy {});
-    } else if request.temperature.is_some() || request.top_p.is_some() || request.top_k.is_some() {
+    } else {
+        // The model configuration can leave every sampler field unset. In that
+        // case stochastic sampling reaches the engine with no temperature or
+        // filters, which some model paths handle as degenerate defaults. Give
+        // OpenAI requests explicit, non-degenerate defaults, including when
+        // only one of temperature/top_p was supplied.
         config = config.with_sampling_method(SamplingMethod::Stochastic {
-            temperature: request.temperature,
+            temperature: Some(request.temperature.unwrap_or(DEFAULT_TEMPERATURE)),
             top_k: request.top_k,
-            top_p: request.top_p,
+            top_p: Some(request.top_p.unwrap_or(DEFAULT_TOP_P)),
             min_p: None,
             repetition_penalty: None,
             suffix_repetition_length: None,

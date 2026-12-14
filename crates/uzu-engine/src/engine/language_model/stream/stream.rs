@@ -6,6 +6,8 @@ use std::{
 };
 
 use futures::executor::block_on;
+#[cfg(all(feature = "ane", target_os = "macos"))]
+use half::bf16;
 use shoji::{traits::backend::chat_token::TokenStreamMetrics, types::session::vision::VisionImage};
 
 use crate::{
@@ -368,9 +370,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         let metrics = TokenStreamMetrics::default();
-        let thinking_guard = options
-            .max_thinking_tokens
-            .and_then(|limit| ThinkingGuard::new(limit, model.tokenizer()));
+        let thinking_guard = options.max_thinking_tokens.and_then(|limit| ThinkingGuard::new(limit, model.tokenizer()));
 
         Ok(StreamEnqueuer {
             model,
@@ -395,6 +395,199 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .create_command_buffer(Some(name), Some(self.allocation_pool.clone()))
             .map_err(LanguageModelStreamError::Backend)?;
         Ok(record(command_buffer, self.options.timestamps.as_ref()))
+    }
+
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    fn try_ane_lfm3_prefill(
+        &mut self,
+        input: &[LanguageModelInput<'_>],
+    ) -> Result<Option<GenerationJob<B>>, LanguageModelStreamError<B>> {
+        let Some(binding) = self.model.ane_lfm3_binding().cloned() else {
+            return Ok(None);
+        };
+        let context_length = self.model_state.transformer_state.context_length();
+        let tokens = match input {
+            [LanguageModelInput::Tokens(tokens)] => *tokens,
+            _ => {
+                eprintln!("[ane] lfm3 prefill fallback: mixed text/image input is not supported by the ANE handoff");
+                return Ok(None);
+            },
+        };
+        if context_length != 0 {
+            eprintln!("[ane] lfm3 prefill fallback: non-zero prefix context ({context_length} tokens)");
+            return Ok(None);
+        }
+        if tokens.len() < crate::backends::ane::ANE_PREFILL_MIN_BATCH as usize {
+            eprintln!(
+                "[ane] lfm3 prefill fallback: {} tokens is below the ANE minimum of {}",
+                tokens.len(),
+                crate::backends::ane::ANE_PREFILL_MIN_BATCH
+            );
+            return Ok(None);
+        }
+        if tokens.len() > ATTENTION_SUFFIX_CAPACITY as usize {
+            eprintln!(
+                "[ane] lfm3 prefill fallback: {} tokens exceed the Metal handoff capacity of {}",
+                tokens.len(),
+                ATTENTION_SUFFIX_CAPACITY
+            );
+            return Ok(None);
+        }
+        if self.model.speculator.is_some() {
+            eprintln!("[ane] lfm3 prefill fallback: attached speculator requires Metal hidden features");
+            return Ok(None);
+        }
+        if self.model.decoder.has_ngram_embeddings() || self.model.decoder.has_pre_ngram_steps() {
+            eprintln!("[ane] lfm3 prefill fallback: per-layer n-gram inputs are not supported by the ANE handoff");
+            return Ok(None);
+        }
+
+        let token_ids = tokens.iter().map(|&token| token as u32).collect::<Vec<_>>();
+        if tokens.iter().zip(&token_ids).any(|(&source, &narrowed)| source != narrowed as u64) {
+            eprintln!("[ane] lfm3 prefill fallback: prompt contains token IDs outside the ANE u32 range");
+            return Ok(None);
+        }
+
+        let started = std::time::Instant::now();
+        let ane_output = match binding.prefill_tokens(&token_ids, Some(self.model.engine.governor().arbiter())) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("[ane] lfm3 prefill fallback: ANE evaluation failed ({error})");
+                return Ok(None);
+            },
+        };
+        let sequence_length = ane_output.sequence_length;
+        if sequence_length != tokens.len() {
+            eprintln!(
+                "[ane] lfm3 prefill fallback: ANE returned {sequence_length} tokens for {} input tokens",
+                tokens.len()
+            );
+            return Ok(None);
+        }
+
+        let mut command_buffer = self.start_recording("ANE LFM3 state handoff")?;
+        self.model
+            .decoder
+            .import_ane_lfm3_prefill_state(
+                &mut self.model_state.transformer_state,
+                &ane_output.layer_states,
+                sequence_length as u32,
+                &mut command_buffer,
+            )
+            .map_err(LanguageModelStreamError::Backend)?;
+        self.model_state.tokens.extend_from_slice(tokens);
+
+        let last_hidden = ane_output.final_hidden
+            [(sequence_length - 1) * binding.model_dim..sequence_length * binding.model_dim]
+            .iter()
+            .map(|&value| bf16::from_f32(value))
+            .collect::<Vec<_>>();
+        let hidden_input =
+            command_buffer.allocate_constant_from_slice(&last_hidden).map_err(LanguageModelStreamError::Backend)?;
+        let mut final_hidden = command_buffer
+            .allocate_scratch(size_for_shape(&[1, binding.model_dim as u32], DataType::BF16))
+            .map_err(LanguageModelStreamError::Backend)?;
+        command_buffer.encode_copy(&hidden_input, &mut final_hidden);
+        let logits = self
+            .model
+            .decoder
+            .readout_ane_prefill_hidden(&final_hidden, &mut command_buffer)
+            .map_err(LanguageModelStreamError::Decoder)?;
+
+        let prompt_ids =
+            command_buffer.allocate_constant_from_slice(&token_ids).map_err(LanguageModelStreamError::Backend)?;
+        let last_id = *token_ids.last().expect("ANE prompt is non-empty");
+        let sample_token_ids =
+            command_buffer.allocate_constant_from_slice(&[last_id]).map_err(LanguageModelStreamError::Backend)?;
+
+        let batch_dim = BatchTopology::flat(1);
+        let seeds = if matches!(self.options.sampling_method, SamplingMethod::Stochastic { .. }) {
+            Some(
+                command_buffer
+                    .allocate_constant_from_slice(&[self
+                        .model_state
+                        .prng
+                        .derive(self.model_state.tokens.len() as u64 - 1)])
+                    .map_err(LanguageModelStreamError::Backend)?,
+            )
+        } else {
+            None
+        };
+        let force_think_close = self.thinking_guard.as_ref().is_some_and(ThinkingGuard::should_force_close);
+        let bitmask = if self.options.grammar.is_some() || force_think_close {
+            let mut bitmask = command_buffer
+                .allocate_constant(
+                    self.model.vocab_size.div_ceil(DataType::U32.size_in_bits()) * DataType::U32.size_in_bytes(),
+                )
+                .map_err(LanguageModelStreamError::Backend)?;
+            if force_think_close {
+                self.thinking_guard
+                    .as_ref()
+                    .unwrap()
+                    .fill_force_close_bitmask(bitmask.as_slice_mut(), self.model.vocab_size);
+                Some(bitmask)
+            } else if let Some(grammar) = self.options.grammar.as_mut()
+                && grammar.next_bitmask(bitmask.as_slice_mut())
+            {
+                Some(bitmask)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let output_tokens = self
+            .model
+            .sampling
+            .encode(
+                &logits,
+                seeds.as_ref(),
+                bitmask.as_ref(),
+                self.context_ring.as_ref(),
+                Some(&sample_token_ids),
+                &batch_dim,
+                (0..1).into(),
+                &self.options.sampling_method,
+                &mut command_buffer,
+            )
+            .map_err(LanguageModelStreamError::Backend)?;
+        if let Some(length) = self.options.sampling_method.suffix_repetition_length() {
+            self.model.context_ring_update.encode(
+                &prompt_ids,
+                self.context_ring.as_mut().unwrap(),
+                length,
+                sequence_length as u32,
+                &mut command_buffer,
+            );
+        }
+        drop(prompt_ids);
+        drop(sample_token_ids);
+        drop(hidden_input);
+        drop(seeds);
+        drop(bitmask);
+
+        self.metrics.num_prefill_forward_passes += 1;
+        self.metrics.num_tokens_prefilled += sequence_length;
+        self.metrics.num_tokens_proposed += 1;
+        let pending = command_buffer.end_encoding().submit();
+        eprintln!(
+            "[ane] lfm3 prefill: {} tokens on ANE ({:.1} ms)",
+            sequence_length,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+
+        Ok(Some(GenerationJob::Pending {
+            output_norm: None,
+            output_tokens,
+            batch_dim,
+            input_token_ids: None,
+            trie_cpu: None,
+            tree_draft: None,
+            trie_seeds: None,
+            hidden_features: Box::new([]),
+            capture_span: None,
+            pendings: vec![pending].into_boxed_slice(),
+        }))
     }
 
     async fn resolve_take(
@@ -427,7 +620,6 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             guard.thinking_tokens_used = 0;
         }
         let _capture_span = CAPTURE_MATCHER.capture::<B>(&self.model.engine.context, "prefill")?;
-        let _span = CpuSpan::start(self.options.timestamps.as_ref(), "prefill");
 
         // NOTE: this is required for attention correctness (hardcoded suffix
         // capacity). This is really bad design, attention should be rewritten to
@@ -469,6 +661,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }) {
             return Err(LanguageModelStreamError::ContextOverflow);
         }
+
+        #[cfg(all(feature = "ane", target_os = "macos"))]
+        if let Some(job) = self.try_ane_lfm3_prefill(input)? {
+            return Ok(job);
+        }
+
+        let _span = CpuSpan::start(self.options.timestamps.as_ref(), "prefill");
 
         let mut prefill_parts = input.iter().copied().filter(|part| !matches!(part, LanguageModelInput::Tokens([])));
         let Some(LanguageModelInput::Tokens(last_tokens)) = prefill_parts.next_back() else {
@@ -947,7 +1146,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     let (trie_nodes, trie_tokens) = trie_cpu.as_ref().unwrap();
                     let trie_tokens = trie_tokens.iter().map(|&t| t as u64).collect::<Box<[_]>>();
 
-                    trie::fill_bitmasks(trie_nodes, &trie_tokens, bitmask.as_slice_mut(), self.model.vocab_size, grammar)
+                    trie::fill_bitmasks(
+                        trie_nodes,
+                        &trie_tokens,
+                        bitmask.as_slice_mut(),
+                        self.model.vocab_size,
+                        grammar,
+                    )
                 } else {
                     grammar.next_bitmask(bitmask.as_slice_mut())
                 };

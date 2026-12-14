@@ -164,6 +164,17 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
         state: Option<MaybeMut<dyn MixerState<B>>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, MixerEncodeError<B>>;
+
+    #[cfg(all(feature = "ane", target_os = "macos"))]
+    fn import_ane_prefill_state(
+        &self,
+        _state: &mut dyn MixerState<B>,
+        _ane_state: &crate::backends::ane::AneLfm3LayerPrefillState,
+        _sequence_length: u32,
+        _command_buffer: &mut <<B as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<bool, B::Error> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Error)]

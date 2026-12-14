@@ -18,8 +18,7 @@ use objc2::{
 
 use super::{AneError, iosurface_bridge::AneIoSurface};
 
-const ANE_FRAMEWORK_PATH: &CStr =
-    c"/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine";
+const ANE_FRAMEWORK_PATH: &CStr = c"/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine";
 const DEFAULT_ANE_QOS: u32 = 21;
 
 #[link(name = "Foundation", kind = "framework")]
@@ -394,8 +393,7 @@ impl AneCompiledModel {
                     classes.io_surface_object,
                     objectWithIOSurface: surf.as_raw()
                 ];
-                let obj =
-                    obj.ok_or_else(|| AneError::EvalFailed("objectWithIOSurface(output) returned nil".into()))?;
+                let obj = obj.ok_or_else(|| AneError::EvalFailed("objectWithIOSurface(output) returned nil".into()))?;
                 out_ptrs.push(&*obj as *const AnyObject);
                 out_objs.push(obj);
                 let num = nsnumber_u32(idx as u32)?;

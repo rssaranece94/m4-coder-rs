@@ -84,10 +84,10 @@ impl<B: Backend> Indexer<B> {
                 )
                 .map_err(AttentionNewError::Backend)
             };
-            Some([[make_prepare(false, false)?, make_prepare(false, true)?], [
-                make_prepare(true, false)?,
-                make_prepare(true, true)?,
-            ]])
+            Some([
+                [make_prepare(false, false)?, make_prepare(false, true)?],
+                [make_prepare(true, false)?, make_prepare(true, true)?],
+            ])
         } else {
             None
         };
@@ -221,8 +221,8 @@ impl<B: Backend> Indexer<B> {
             (None, None)
         };
         let block_scales = keys.block_scales.as_mut().expect("Int8 indexer cache requires block_scales");
-        self.prepare.as_ref().expect("Int8 indexer requires AttentionPrepareKernel")[usize::from(requires_block_ranking)]
-            [usize::from(topology.nodes().is_some())]
+        self.prepare.as_ref().expect("Int8 indexer requires AttentionPrepareKernel")
+            [usize::from(requires_block_ranking)][usize::from(topology.nodes().is_some())]
         .encode(
             projected.subrange(skipped_query_bytes..),
             query_codes.as_mut(),
@@ -349,15 +349,14 @@ impl<B: Backend> IndexerCache<B> {
             return (Some(Vec::new()), self.unpooled_rope_coordinates.as_ref().map(|_| Vec::new()));
         }
         let key_bytes = unpooled_count * self.head_dim as usize * DataType::BF16.size_in_bytes();
-        let keys = self
-            .unpooled_keys
-            .cpu_bytes()
-            .expect("IndexerCache unpooled_keys must be CPU-accessible for snapshot_cpu")[..key_bytes]
-            .to_vec();
+        let keys =
+            self.unpooled_keys.cpu_bytes().expect("IndexerCache unpooled_keys must be CPU-accessible for snapshot_cpu")
+                [..key_bytes]
+                .to_vec();
         let rope = self.unpooled_rope_coordinates.as_ref().map(|buf| {
             let rope_bytes = unpooled_count * 3 * size_of::<u32>();
-            buf.cpu_bytes()
-                .expect("IndexerCache unpooled_rope_coordinates must be CPU-accessible for snapshot_cpu")[..rope_bytes]
+            buf.cpu_bytes().expect("IndexerCache unpooled_rope_coordinates must be CPU-accessible for snapshot_cpu")
+                [..rope_bytes]
                 .to_vec()
         });
         (Some(keys), rope)

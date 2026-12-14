@@ -11,9 +11,7 @@ use crate::{
         dflash::DFlashDraftConfig,
         embedding::{AnyEmbeddingConfig, tied_embedding::TiedEmbeddingConfig, untied_embedding::UntiedEmbeddingConfig},
         linear::LinearConfig,
-        mlp::{
-            AnyMLPConfig, dense_mlp::DenseMLPConfig, mixture_of_experts::MixtureOfExpertsConfig,
-        },
+        mlp::{AnyMLPConfig, dense_mlp::DenseMLPConfig, mixture_of_experts::MixtureOfExpertsConfig},
         model::{generation::GenerationConfig, language_model::LanguageModelConfig},
         normalization::{NormalizationConfig, UpcastMode},
         residual::{AnyResidualConfig, additive::AdditiveResidualConfig, gated::GatedResidualConfig},
@@ -281,10 +279,8 @@ fn register_linear_from<B: Backend>(
 ) -> std::io::Result<()> {
     let w_prefix = format!("{virtual_linear_prefix}.weights");
     let spec = register_weight_tensors_from(provider, manifest, ext_manifest, &w_prefix, blob_key)?;
-    provider.insert_metadata(
-        format!("{w_prefix}.spec"),
-        serde_json::to_string(&spec).expect("serialize WeightMatrixSpec"),
-    );
+    provider
+        .insert_metadata(format!("{w_prefix}.spec"), serde_json::to_string(&spec).expect("serialize WeightMatrixSpec"));
     Ok(())
 }
 
@@ -599,12 +595,8 @@ fn translate_qwen4<B: Backend>(
         1
     };
 
-    let expert_dense_cfg = DenseMLPConfig::unclipped(
-        LinearConfig {},
-        AnyActivation::SiLU(SiLU::default()),
-        false,
-        false,
-    );
+    let expert_dense_cfg =
+        DenseMLPConfig::unclipped(LinearConfig {}, AnyActivation::SiLU(SiLU::default()), false, false);
     let gated_residual_cfg = GatedResidualConfig {
         ty: Default::default(),
         stream_count: hf.hc_count,
@@ -673,10 +665,7 @@ fn translate_qwen4<B: Backend>(
                         bf16_to_f32: true,
                     },
                 );
-                for (dst_leaf, src_leaf) in [
-                    ("a_log", "linear_attn.A_log"),
-                    ("dt_bias", "linear_attn.dt_bias"),
-                ] {
+                for (dst_leaf, src_leaf) in [("a_log", "linear_attn.A_log"), ("dt_bias", "linear_attn.dt_bias")] {
                     let src_key = format!("{h_prefix}.{src_leaf}");
                     provider.insert_tensor(
                         format!("{l_prefix}.mixer.body.{dst_leaf}"),
@@ -780,11 +769,26 @@ fn translate_qwen4<B: Backend>(
                 let stack_spec = AnyWeightMatrixSpec::OutputStackSpec(OutputStackSpec {
                     ty: Default::default(),
                     parts: vec![
-                        OutputStackPart { rows: q_rows, spec: bf16_spec.clone() },
-                        OutputStackPart { rows: kv_rows, spec: spec_k },
-                        OutputStackPart { rows: kv_rows, spec: spec_v },
-                        OutputStackPart { rows: idx_rows, spec: spec_idx },
-                        OutputStackPart { rows: q_rows, spec: bf16_spec },
+                        OutputStackPart {
+                            rows: q_rows,
+                            spec: bf16_spec.clone(),
+                        },
+                        OutputStackPart {
+                            rows: kv_rows,
+                            spec: spec_k,
+                        },
+                        OutputStackPart {
+                            rows: kv_rows,
+                            spec: spec_v,
+                        },
+                        OutputStackPart {
+                            rows: idx_rows,
+                            spec: spec_idx,
+                        },
+                        OutputStackPart {
+                            rows: q_rows,
+                            spec: bf16_spec,
+                        },
                     ]
                     .into_boxed_slice(),
                     has_row_positions: false,
@@ -877,12 +881,7 @@ fn translate_qwen4<B: Backend>(
 
         // MoE MLP (`NVFP4` routed experts + `MXFP8` dense shared expert + `BF16` shared_expert_gate).
         let mlp_prefix = format!("{l_prefix}.mlp.body");
-        register_linear(
-            provider,
-            manifest,
-            &format!("{mlp_prefix}.router"),
-            &format!("{h_prefix}.mlp.gate.weight"),
-        )?;
+        register_linear(provider, manifest, &format!("{mlp_prefix}.router"), &format!("{h_prefix}.mlp.gate.weight"))?;
         register_qwen4_nvfp4_experts(
             provider,
             &format!("{mlp_prefix}.routed_experts.up_projection"),
@@ -937,11 +936,8 @@ fn translate_qwen4<B: Backend>(
                 .into_boxed_slice();
             let head_vocab_sizes_i64 =
                 read_i64_tensor(manifest, &format!("{ple_h}.ple_embedding.ngram_heads_vocab_sizes"))?;
-            let head_vocab_sizes = head_vocab_sizes_i64
-                .iter()
-                .map(|&v| v as u32)
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
+            let head_vocab_sizes =
+                head_vocab_sizes_i64.iter().map(|&v| v as u32).collect::<Vec<_>>().into_boxed_slice();
             let total_rows: u32 = head_vocab_sizes.iter().sum();
             let num_heads = (hf.ngram_size - 1) * hf.heads_per_ngram;
             let row_dim = hf.ple_embed_dim / num_heads;
@@ -1269,7 +1265,11 @@ fn translate_lfm3<B: Backend>(
                     &[hf.head_dim],
                 );
 
-                let rope_params = if is_sliding { swa_rope } else { full_rope };
+                let rope_params = if is_sliding {
+                    swa_rope
+                } else {
+                    full_rope
+                };
                 // Note: Ollama MLX LFM3 full_attention uses full head_dim (128) pairing across 0..128;
                 // 64/64 greedy parity vs Ollama is locked with head_dim = hf.head_dim.
                 let _ = rope_params.partial_rotary_factor;
@@ -1454,8 +1454,8 @@ fn translate_ollama_dflash2<B: Backend>(
     num_target_layers: u32,
 ) -> std::io::Result<(DFlashSpeculatorConfig, DFlashTfmTreeShape, usize)> {
     let cfg_bytes = dflash_manifest.read_json_bytes("draft/config.json")?;
-    let df: HfDFlash2Config = serde_json::from_slice(&cfg_bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let df: HfDFlash2Config =
+        serde_json::from_slice(&cfg_bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let inner = df.dflash_config.as_ref().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "draft/config.json missing dflash_config")
     })?;
@@ -1490,13 +1490,7 @@ fn translate_ollama_dflash2<B: Backend>(
         kv_parts.push((format!("draft.layers.{layer_idx}.self_attn.v_proj.weight"), kv_rows));
     }
     let kv_refs: Vec<(&str, u32)> = kv_parts.iter().map(|(k, r)| (k.as_str(), *r)).collect();
-    register_stacked_linear_from(
-        provider,
-        dflash_manifest,
-        ext,
-        &format!("{prefix}.state_kv_projection"),
-        &kv_refs,
-    )?;
+    register_stacked_linear_from(provider, dflash_manifest, ext, &format!("{prefix}.state_kv_projection"), &kv_refs)?;
 
     let rope_config = AnyRoPEConfig::UnscaledRoPEConfig(UnscaledRoPEConfig {
         ty: Default::default(),
@@ -1728,8 +1722,8 @@ fn translate_ollama_dflash2<B: Backend>(
         layer_configs: layer_configs.into_boxed_slice(),
         output_norm_config: norm_cfg,
     };
-    let use_selector = candidate_selector_config.is_some()
-        && std::env::var("UZU_DFLASH_SELECTOR").ok().as_deref() != Some("0");
+    let use_selector =
+        candidate_selector_config.is_some() && std::env::var("UZU_DFLASH_SELECTOR").ok().as_deref() != Some("0");
     let default_budget = if draft_config.layer_configs.iter().all(|l| match &l.mixer.body_config {
         AnyTokenMixerConfig::AttentionConfig(a) => a.is_causal,
         _ => false,
@@ -1891,7 +1885,11 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
                 let _ = loader;
                 engine
                     .governor()
-                    .try_reserve(&format!("safetensors:mtp:{}", dpath.display()), ModelRole::SpeculativeDrafter, file_bytes)
+                    .try_reserve(
+                        &format!("safetensors:mtp:{}", dpath.display()),
+                        ModelRole::SpeculativeDrafter,
+                        file_bytes,
+                    )
                     .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
                 DrafterSource::StandaloneMtpValidated {
                     tensor_count: 1,
@@ -1908,7 +1906,10 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         DrafterSource::DirectoryDFlash(resolved) => {
             (Some(resolved.tree_budget()), Some(resolved.hidden_feature_indices()))
         },
-        DrafterSource::None | DrafterSource::StandaloneMtpValidated { .. } => (None, None),
+        DrafterSource::None
+        | DrafterSource::StandaloneMtpValidated {
+            ..
+        } => (None, None),
     };
 
     let data_type = DataType::BF16;
@@ -1936,15 +1937,17 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         DrafterSource::DirectoryDFlash(resolved) => {
             Some(DFlashTfmSpeculator::load(resolved, decoder.embedding(), engine.context().clone()).await?)
         },
-        DrafterSource::None | DrafterSource::StandaloneMtpValidated { .. } => None,
+        DrafterSource::None
+        | DrafterSource::StandaloneMtpValidated {
+            ..
+        } => None,
     };
 
     provider.assert_all_tensors_read()?;
 
     let sampling = Sampling::new(config.decoder_config.vocab_size, data_type);
-    let context_ring_update =
-        <B::Kernels as Kernels>::ContextRingUpdateKernel::new(engine.context())
-            .map_err(EngineLoadLanguageModelError::Backend)?;
+    let context_ring_update = <B::Kernels as Kernels>::ContextRingUpdateKernel::new(engine.context())
+        .map_err(EngineLoadLanguageModelError::Backend)?;
     let vocab_size = config.decoder_config.vocab_size as usize;
 
     #[cfg(all(feature = "ane", target_os = "macos"))]
@@ -1952,7 +1955,9 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         if model_type == "lfm3" {
             build_ollama_ane_lfm3(&manifest, &cfg_bytes, engine.governor())
         } else {
-            eprintln!("[ane] --enable-ane-lfm3 is strictly scoped to LFM3 batched prefill; keeping {model_type} on Metal");
+            eprintln!(
+                "[ane] --enable-ane-lfm3 is strictly scoped to LFM3 batched prefill; keeping {model_type} on Metal"
+            );
             None
         }
     } else {
@@ -1992,18 +1997,9 @@ fn read_ollama_f32_vector(
     let mut bytes = vec![0u8; byte_len];
     std::fs::File::open(&path)?.read_exact_at(&mut bytes, data_offset + t.data_offsets.0)?;
     let out: Vec<f32> = match t.dtype.as_str() {
-        "F32" => bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        "BF16" => bytes
-            .chunks_exact(2)
-            .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
-            .collect(),
-        "F16" => bytes
-            .chunks_exact(2)
-            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
-            .collect(),
+        "F32" => bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+        "BF16" => bytes.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+        "F16" => bytes.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
         other => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -2059,10 +2055,7 @@ fn read_ollama_linear_parts_raw(
                 .chunks_exact(2)
                 .map(|c| half::f16::from_f32(half::bf16::from_le_bytes([c[0], c[1]]).to_f32()))
                 .collect(),
-            "F16" => bytes
-                .chunks_exact(2)
-                .map(|c| half::f16::from_le_bytes([c[0], c[1]]))
-                .collect(),
+            "F16" => bytes.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]])).collect(),
             "F32" => bytes
                 .chunks_exact(4)
                 .map(|c| half::f16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
@@ -2131,7 +2124,9 @@ fn build_ollama_ane_lfm3(
     };
     let full_rope = hf.rope_parameters.get("full_attention")?;
     let swa_rope = hf.rope_parameters.get("sliding_attention")?;
-    let Ok((embed_path, embed_data_offset, _, embed_tensors)) = manifest.read_tensor_header("model.embed_tokens.weight") else {
+    let Ok((embed_path, embed_data_offset, _, embed_tensors)) =
+        manifest.read_tensor_header("model.embed_tokens.weight")
+    else {
         eprintln!("[ane] LFM3 embed_tokens header missing; falling back to Metal");
         return None;
     };
@@ -2166,7 +2161,8 @@ fn build_ollama_ane_lfm3(
         let mixer = match layer_type.as_str() {
             "conv" => {
                 let in_proj_w = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.conv.in_proj.weight")]).ok()?;
-                let out_proj_w = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.conv.out_proj.weight")]).ok()?;
+                let out_proj_w =
+                    load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.conv.out_proj.weight")]).ok()?;
                 let conv_weights_raw = read_ollama_f32_vector(manifest, &format!("{hp}.conv.conv.weight")).ok()?;
                 // Transpose `[d, kernel_size]` -> `[kernel_size, d]` for contiguous SIMD tap sweeps.
                 let ksz = hf.conv_l_cache as usize;
@@ -2197,11 +2193,16 @@ fn build_ollama_ane_lfm3(
                     ],
                 )
                 .ok()?;
-                let out_proj_w = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.self_attn.o_proj.weight")]).ok()?;
+                let out_proj_w =
+                    load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.self_attn.o_proj.weight")]).ok()?;
                 let q_norm = read_ollama_f32_vector(manifest, &format!("{hp}.self_attn.q_norm.weight")).ok()?;
                 let k_norm = read_ollama_f32_vector(manifest, &format!("{hp}.self_attn.k_norm.weight")).ok()?;
                 ane_weight_bytes += qkvg_proj_w.byte_len() + out_proj_w.byte_len();
-                let rope_params = if is_sliding { swa_rope } else { full_rope };
+                let rope_params = if is_sliding {
+                    swa_rope
+                } else {
+                    full_rope
+                };
                 AneLfm3MixerWeights::Attention {
                     qkvg_proj_w,
                     out_proj_w,
@@ -2210,6 +2211,9 @@ fn build_ollama_ane_lfm3(
                     num_heads: hf.num_attention_heads,
                     num_kv_heads: hf.num_key_value_heads,
                     head_dim: hf.head_dim,
+                    // Match `translate_lfm3`: this Metal/Ollama adapter intentionally uses full
+                    // head_dim RoPE even when the HF config reports a partial_rotary_factor.
+                    rope_dim: hf.head_dim,
                     rope_base: rope_params.rope_theta.unwrap_or(10_000.0),
                     sliding_window: is_sliding.then_some(hf.sliding_window),
                 }
@@ -2228,11 +2232,9 @@ fn build_ollama_ane_lfm3(
         });
     }
 
-    if let Err(err) = governor.try_reserve(
-        "ane:lfm3_fp16_coprocessor",
-        crate::engine::governor::ModelRole::Sidecar,
-        ane_weight_bytes,
-    ) {
+    if let Err(err) =
+        governor.try_reserve("ane:lfm3_fp16_coprocessor", crate::engine::governor::ModelRole::Sidecar, ane_weight_bytes)
+    {
         eprintln!("[ane] MemoryGovernor rejected ANE LFM3 weights ({err}); falling back to Metal");
         return None;
     }
@@ -2259,5 +2261,6 @@ fn build_ollama_ane_lfm3(
         embed_path,
         embed_offset,
         model_dim: hf.hidden_size as usize,
+        prefill_count: std::sync::atomic::AtomicUsize::new(0),
     }))
 }

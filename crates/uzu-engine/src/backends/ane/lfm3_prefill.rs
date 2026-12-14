@@ -33,6 +33,7 @@ pub enum AneLfm3MixerWeights {
         num_heads: u32,
         num_kv_heads: u32,
         head_dim: u32,
+        rope_dim: u32,
         rope_base: f32,
         sliding_window: Option<u32>,
     },
@@ -53,10 +54,27 @@ pub struct AneLfm3LayerWeights {
 pub struct AneLfm3PrefillOutput {
     /// Final normalized hidden states `[seq_len, model_dim]` in row-major F32.
     pub final_hidden: Vec<f32>,
+    /// Per-transformer-layer state required to continue decoding on Metal.
+    pub layer_states: Vec<AneLfm3LayerPrefillState>,
+    /// Exact number of prompt tokens processed.
+    pub sequence_length: usize,
     /// Number of tokens processed across ANE buckets.
     pub tokens_processed: usize,
     /// Number of Orion bucket compilations triggered across this prefill (0 after warmup).
     pub compiler_invocations: usize,
+}
+
+pub enum AneLfm3LayerPrefillState {
+    ShortConv {
+        /// Trailing `(kernel_size - 1) * model_dim` gated convolution inputs, row-major.
+        conv_state: Vec<bf16>,
+    },
+    Attention {
+        /// Raw QKVG projection rows, before RoPE/QK normalization, row-major BF16.
+        /// Metal's attention prepare kernel uses these to populate its native KV cache.
+        qkvg_rows: Vec<bf16>,
+        row_stride: usize,
+    },
 }
 
 /// Dequantizes an MXFP8 weight matrix (`[rows, cols]`, group size 32) directly into a packed
@@ -96,7 +114,11 @@ pub fn mxfp8_to_fp16_iosurface(
                 let c_end = (c_start + 32).min(cols);
                 for c in c_start..c_end {
                     let v = cpu_e4m3_to_f32(row_codes[c]);
-                    let w = if v.is_nan() { 0.0f32 } else { v * scale };
+                    let w = if v.is_nan() {
+                        0.0f32
+                    } else {
+                        v * scale
+                    };
                     row_dst[c] = f16::from_f32(w);
                 }
             }
@@ -152,7 +174,10 @@ fn rms_norm_in_place(
 }
 
 #[inline]
-fn dot_f32_simd(a: &[f32], b: &[f32]) -> f32 {
+fn dot_f32_simd(
+    a: &[f32],
+    b: &[f32],
+) -> f32 {
     let mut acc = [0.0f32; 8];
     let mut ca = a.chunks_exact(8);
     let mut cb = b.chunks_exact(8);
@@ -169,7 +194,11 @@ fn dot_f32_simd(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline]
-fn axpy_f32_simd(dst: &mut [f32], scale: f32, src: &[f32]) {
+fn axpy_f32_simd(
+    dst: &mut [f32],
+    scale: f32,
+    src: &[f32],
+) {
     let mut cd = dst.chunks_exact_mut(8);
     let mut cs = src.chunks_exact(8);
     for (yd, xs) in (&mut cd).zip(&mut cs) {
@@ -325,6 +354,30 @@ impl AneLfm3Coprocessor {
                 _ => (Vec::new(), Vec::new()),
             })
             .collect();
+        let mut layer_states = self
+            .layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                AneLfm3MixerWeights::ShortConv {
+                    kernel_size,
+                    ..
+                } => AneLfm3LayerPrefillState::ShortConv {
+                    conv_state: vec![bf16::ZERO; kernel_size.saturating_sub(1) as usize * d],
+                },
+                AneLfm3MixerWeights::Attention {
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    ..
+                } => {
+                    let row_stride = (num_heads + 2 * num_kv_heads) as usize * *head_dim as usize + *num_heads as usize;
+                    AneLfm3LayerPrefillState::Attention {
+                        qkvg_rows: vec![bf16::ZERO; seq * row_stride],
+                        row_stride,
+                    }
+                },
+            })
+            .collect::<Vec<_>>();
 
         // Precompute RoPE inverse frequencies once per attention layer.
         let inv_freqs: Vec<Vec<f32>> = self
@@ -332,16 +385,14 @@ impl AneLfm3Coprocessor {
             .iter()
             .map(|l| match &l.mixer {
                 AneLfm3MixerWeights::Attention {
-                    head_dim,
+                    rope_dim,
                     rope_base,
                     ..
                 } => {
-                    let hd = *head_dim as usize;
-                    let half = hd / 2;
-                    let inv_rot = 1.0f32 / (hd as f32);
-                    (0..half)
-                        .map(|i| 1.0f32 / rope_base.powf((2 * i) as f32 * inv_rot))
-                        .collect()
+                    let rope_dim = *rope_dim as usize;
+                    let half = rope_dim / 2;
+                    let inv_rot = 1.0f32 / (rope_dim as f32);
+                    (0..half).map(|i| 1.0f32 / rope_base.powf((2 * i) as f32 * inv_rot)).collect()
                 },
                 _ => Vec::new(),
             })
@@ -438,7 +489,14 @@ impl AneLfm3Coprocessor {
                         kernel_size,
                     } => {
                         let ksz = *kernel_size as usize;
-                        self.templates.eval_linear_1x1(self.model_dim, 3 * self.model_dim, bucket, x_surf, in_proj_w, y_3d_surf)?;
+                        self.templates.eval_linear_1x1(
+                            self.model_dim,
+                            3 * self.model_dim,
+                            bucket,
+                            x_surf,
+                            in_proj_w,
+                            y_3d_surf,
+                        )?;
                         let proj_len = chunk_len * 3 * d;
                         y_3d_surf.read_to_row_major_f32(&mut chunk_proj[..proj_len], 3 * d, chunk_len, bucket_sz);
                         round_bf16_slice(&mut chunk_proj[..proj_len]);
@@ -460,6 +518,14 @@ impl AneLfm3Coprocessor {
                         }
                         if hist_len > 0 {
                             ring.copy_from_slice(&conv_in[chunk_len * d..(chunk_len + hist_len) * d]);
+                            if let AneLfm3LayerPrefillState::ShortConv {
+                                conv_state,
+                            } = &mut layer_states[layer_idx]
+                            {
+                                for (dst, &src) in conv_state.iter_mut().zip(ring.iter()) {
+                                    *dst = bf16::from_f32(src);
+                                }
+                            }
                         }
                         for t in 0..chunk_len {
                             let row = &chunk_proj[t * 3 * d..(t + 1) * 3 * d];
@@ -478,7 +544,9 @@ impl AneLfm3Coprocessor {
                                         o[i] += w[i] * x[i];
                                     }
                                 }
-                                for ((o, &w), &x) in co.into_remainder().iter_mut().zip(cw.remainder()).zip(ci.remainder()) {
+                                for ((o, &w), &x) in
+                                    co.into_remainder().iter_mut().zip(cw.remainder()).zip(ci.remainder())
+                                {
                                     *o += w * x;
                                 }
                             }
@@ -503,7 +571,14 @@ impl AneLfm3Coprocessor {
                             bucket_sz,
                             &token_scales[..chunk_len],
                         );
-                        self.templates.eval_linear_1x1(self.model_dim, self.model_dim, bucket, x_surf, out_proj_w, y_model_surf)?;
+                        self.templates.eval_linear_1x1(
+                            self.model_dim,
+                            self.model_dim,
+                            bucket,
+                            x_surf,
+                            out_proj_w,
+                            y_model_surf,
+                        )?;
                         y_model_surf.read_to_row_major_f32_token_scaled(
                             &mut chunk_out_proj[..chunk_len * d],
                             d,
@@ -520,26 +595,46 @@ impl AneLfm3Coprocessor {
                         num_heads,
                         num_kv_heads,
                         head_dim,
+                        rope_dim,
                         rope_base: _,
                         sliding_window,
                     } => {
                         let nh = *num_heads as usize;
                         let nkv = *num_kv_heads as usize;
                         let hd = *head_dim as usize;
-                        let half = hd / 2;
+                        let half = *rope_dim as usize / 2;
                         let q_dim = nh * hd;
                         let kv_dim = nkv * hd;
                         let total_qkvg = (q_dim + 2 * kv_dim + nh) as u32;
                         let qkvg_out_ref = y_qkvg_opt.unwrap_or(y_3d_surf);
-                        self.templates.eval_linear_1x1(self.model_dim, total_qkvg, bucket, x_surf, qkvg_proj_w, qkvg_out_ref)?;
+                        self.templates.eval_linear_1x1(
+                            self.model_dim,
+                            total_qkvg,
+                            bucket,
+                            x_surf,
+                            qkvg_proj_w,
+                            qkvg_out_ref,
+                        )?;
                         let proj_len = chunk_len * total_qkvg as usize;
-                        qkvg_out_ref.read_to_row_major_f32(&mut chunk_proj[..proj_len], total_qkvg as usize, chunk_len, bucket_sz);
+                        qkvg_out_ref.read_to_row_major_f32(
+                            &mut chunk_proj[..proj_len],
+                            total_qkvg as usize,
+                            chunk_len,
+                            bucket_sz,
+                        );
                         round_bf16_slice(&mut chunk_proj[..proj_len]);
 
                         let gqa_ratio = nh / nkv;
                         let scale = 1.0f32 / (hd as f32).sqrt();
                         let (ref mut k_cache, ref mut v_cache) = kv_caches[layer_idx];
                         let prev_len = k_cache.len() / kv_dim;
+                        let AneLfm3LayerPrefillState::Attention {
+                            qkvg_rows,
+                            row_stride,
+                        } = &mut layer_states[layer_idx]
+                        else {
+                            unreachable!("attention mixer has non-attention ANE state")
+                        };
 
                         // Precompute cos/sin table for `[prev_len .. prev_len + chunk_len]` once per chunk.
                         let freqs = &inv_freqs[layer_idx];
@@ -558,6 +653,10 @@ impl AneLfm3Coprocessor {
 
                         for t in 0..chunk_len {
                             let row = &chunk_proj[t * total_qkvg as usize..(t + 1) * total_qkvg as usize];
+                            let dst_base = (chunk_start + t) * *row_stride;
+                            for (dst, &src) in qkvg_rows[dst_base..dst_base + *row_stride].iter_mut().zip(row) {
+                                *dst = bf16::from_f32(src);
+                            }
                             let cos_row = &cos_table[t * half..(t + 1) * half];
                             let sin_row = &sin_table[t * half..(t + 1) * half];
                             for h in 0..nh {
@@ -579,7 +678,11 @@ impl AneLfm3Coprocessor {
 
                         // Parallel GQA attention across P-cores (`<= 4` threads) + trailing per_head sigmoid gate.
                         let total_qkvg_sz = total_qkvg as usize;
-                        let workers = if chunk_len >= 64 && (prev_len + chunk_len) >= 256 { 4 } else { 1 };
+                        let workers = if chunk_len >= 64 && (prev_len + chunk_len) >= 256 {
+                            4
+                        } else {
+                            1
+                        };
                         let rows_per_worker = chunk_len.div_ceil(workers);
                         let q_chunk_slice = &q_chunk[..chunk_len * q_dim];
                         let proj_slice = &chunk_proj[..chunk_len * total_qkvg_sz];
@@ -660,7 +763,14 @@ impl AneLfm3Coprocessor {
                             bucket_sz,
                             &token_scales[..chunk_len],
                         );
-                        self.templates.eval_linear_1x1(self.model_dim, self.model_dim, bucket, x_surf, out_proj_w, y_model_surf)?;
+                        self.templates.eval_linear_1x1(
+                            self.model_dim,
+                            self.model_dim,
+                            bucket,
+                            x_surf,
+                            out_proj_w,
+                            y_model_surf,
+                        )?;
                         y_model_surf.read_to_row_major_f32_token_scaled(
                             &mut chunk_out_proj[..chunk_len * d],
                             d,
@@ -704,11 +814,29 @@ impl AneLfm3Coprocessor {
                 }
                 round_bf16_slice(&mut chunk_normed[..chunk_len * d]);
                 x_surf.write_from_row_major_f32(&chunk_normed[..chunk_len * d], d, chunk_len, bucket_sz);
-                self.templates.eval_linear_1x1(self.model_dim, self.hidden_dim, bucket, x_surf, &layer.w_up, y_up_surf)?;
-                self.templates.eval_linear_1x1(self.model_dim, self.hidden_dim, bucket, x_surf, &layer.w_gate, y_gt_surf)?;
+                self.templates.eval_linear_1x1(
+                    self.model_dim,
+                    self.hidden_dim,
+                    bucket,
+                    x_surf,
+                    &layer.w_up,
+                    y_up_surf,
+                )?;
+                self.templates.eval_linear_1x1(
+                    self.model_dim,
+                    self.hidden_dim,
+                    bucket,
+                    x_surf,
+                    &layer.w_gate,
+                    y_gt_surf,
+                )?;
                 // Compute SiLU(gate) * up with per-token dynamic FP16 rescaling for `w_down` across 4 P-cores.
                 let mut mlp_tok_max = [0.0f32; 512];
-                let mlp_workers = if chunk_len >= 64 { 4 } else { 1 };
+                let mlp_workers = if chunk_len >= 64 {
+                    4
+                } else {
+                    1
+                };
                 let ch_per_worker = hd_mlp.div_ceil(mlp_workers);
                 y_gt_surf.read_f16(|gt_src| {
                     y_up_surf.read_f16(|up_src| {
@@ -797,7 +925,8 @@ impl AneLfm3Coprocessor {
                                 let local_ch = dst_blk.len() / bucket_sz;
                                 scope.spawn(move || {
                                     for dch in 0..local_ch {
-                                        let src_row = &scratch_used[(ch_base + dch) * chunk_len..(ch_base + dch + 1) * chunk_len];
+                                        let src_row =
+                                            &scratch_used[(ch_base + dch) * chunk_len..(ch_base + dch + 1) * chunk_len];
                                         let dst_row = &mut dst_blk[dch * bucket_sz..dch * bucket_sz + chunk_len];
                                         for t in 0..chunk_len {
                                             dst_row[t] = f16::from_f32(src_row[t] * scales_ref[t]);
@@ -808,7 +937,14 @@ impl AneLfm3Coprocessor {
                         });
                     }
                 });
-                self.templates.eval_linear_1x1(self.hidden_dim, self.model_dim, bucket, y_up_surf, &layer.w_down, y_model_surf)?;
+                self.templates.eval_linear_1x1(
+                    self.hidden_dim,
+                    self.model_dim,
+                    bucket,
+                    y_up_surf,
+                    &layer.w_down,
+                    y_model_surf,
+                )?;
 
                 y_model_surf.read_to_row_major_f32_token_scaled(
                     &mut chunk_out_proj[..chunk_len * d],
@@ -853,6 +989,8 @@ impl AneLfm3Coprocessor {
 
         Ok(AneLfm3PrefillOutput {
             final_hidden,
+            layer_states,
+            sequence_length: seq,
             tokens_processed: seq,
             compiler_invocations: self.templates.compile_count(),
         })

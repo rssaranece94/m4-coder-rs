@@ -134,7 +134,10 @@ METAL_FUNC float gumbel_noise(uint64_t seed, uint logit_idx, uint vocab_size) {
   const metal::uint2 offset_word = gumbel_revidx(logit_idx, vocab_size);
   PhiloxState rng;
   philox_init(&rng, seed, offset_word.x);
-  const float uniform = float(rng.output[offset_word.y]) * (1.0f / 4294967296.0f);
+  // Keep the input strictly inside (0, 1). Converting the full 32-bit word to
+  // float can round high values to 1.0, making -log(-log(u)) infinite (or NaN).
+  // This used to poison argmax comparisons and consistently select token 0.
+  const float uniform = float(metal::max(rng.output[offset_word.y] >> 8, 1u)) * (1.0f / 16777216.0f);
   return -metal::log(-metal::log(uniform));
 }
 

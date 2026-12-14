@@ -8,7 +8,24 @@ use half::{bf16, f16};
 
 use super::AneError;
 
-pub type IOSurfaceRef = *mut c_void;
+#[allow(non_camel_case_types)]
+#[repr(C)]
+pub struct __IOSurface {
+    _private: [u8; 0],
+}
+
+#[cfg(feature = "ane")]
+unsafe impl objc2::encode::Encode for __IOSurface {
+    const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct("__IOSurface", &[]);
+}
+
+#[cfg(feature = "ane")]
+unsafe impl objc2::encode::RefEncode for __IOSurface {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&<Self as objc2::encode::Encode>::ENCODING);
+}
+
+pub type IOSurfaceRef = *mut __IOSurface;
 pub type CFDictionaryRef = *const c_void;
 pub type CFStringRef = *const c_void;
 pub type CFTypeRef = *const c_void;
@@ -23,8 +40,16 @@ unsafe extern "C" {
     static kIOSurfacePixelFormat: CFStringRef;
 
     fn IOSurfaceCreate(properties: CFDictionaryRef) -> IOSurfaceRef;
-    fn IOSurfaceLock(buffer: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
-    fn IOSurfaceUnlock(buffer: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceLock(
+        buffer: IOSurfaceRef,
+        options: u32,
+        seed: *mut u32,
+    ) -> i32;
+    fn IOSurfaceUnlock(
+        buffer: IOSurfaceRef,
+        options: u32,
+        seed: *mut u32,
+    ) -> i32;
     fn IOSurfaceGetBaseAddress(buffer: IOSurfaceRef) -> *mut c_void;
     fn IOSurfaceGetAllocSize(buffer: IOSurfaceRef) -> usize;
 }
