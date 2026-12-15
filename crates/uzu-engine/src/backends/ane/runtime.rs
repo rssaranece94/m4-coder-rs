@@ -16,8 +16,8 @@ use std::{
 
 use objc2::{
     msg_send,
-    rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool},
+    rc::{Retained, autoreleasepool},
+    runtime::{AnyClass, AnyObject, Bool, Sel},
 };
 
 use super::{AneError, iosurface_bridge::AneIoSurface, validate_compile_budget};
@@ -311,10 +311,60 @@ struct AneClasses {
 unsafe impl Send for AneClasses {}
 unsafe impl Sync for AneClasses {}
 
-static ANE_CLASSES: OnceLock<Result<AneClasses, String>> = OnceLock::new();
+/// The failure reason is leaked exactly once (inside the `OnceLock` initializer), never per call.
+static ANE_CLASSES: OnceLock<Result<AneClasses, &'static str>> = OnceLock::new();
+
+/// Maps a stored resolution result to a caller-facing result without allocating or leaking.
+fn map_class_resolution<'a, T>(res: &'a Result<T, &'static str>) -> Result<&'a T, AneError> {
+    res.as_ref().map_err(|reason| AneError::Unavailable(reason))
+}
+
+/// Returns the first selector in `names` that `cls` does not implement (class-side or instance-side).
+fn first_missing_selector<'a>(
+    cls: &AnyClass,
+    class_side: bool,
+    names: &[&'a CStr],
+) -> Option<&'a CStr> {
+    names.iter().copied().find(|name| {
+        let sel = Sel::register(name);
+        if class_side {
+            cls.class_method(sel).is_none()
+        } else {
+            cls.instance_method(sel).is_none()
+        }
+    })
+}
+
+/// Verifies every private selector this module sends. A mismatch (OS update, different ANE stack) must
+/// surface as `Unavailable` so the engine falls back to Metal instead of aborting on an unrecognized selector.
+fn verify_selectors(
+    classes: &[(&'static str, &AnyClass, bool, &[&CStr])]
+) -> Result<(), String> {
+    for &(label, cls, class_side, names) in classes {
+        if let Some(missing) = first_missing_selector(cls, class_side, names) {
+            return Err(format!(
+                "{label} does not implement {} selector {}",
+                if class_side {
+                    "class"
+                } else {
+                    "instance"
+                },
+                missing.to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn resolve_classes() -> Result<&'static AneClasses, AneError> {
-    let res = ANE_CLASSES.get_or_init(|| unsafe {
+    let res = ANE_CLASSES.get_or_init(|| {
+        load_classes().map_err(|reason| -> &'static str { Box::leak(reason.into_boxed_str()) })
+    });
+    map_class_resolution(res)
+}
+
+fn load_classes() -> Result<AneClasses, String> {
+    unsafe {
         let handle = libc::dlopen(ANE_FRAMEWORK_PATH.as_ptr(), libc::RTLD_LAZY);
         if handle.is_null() {
             return Err("dlopen(AppleNeuralEngine.framework) returned null".to_string());
@@ -335,6 +385,41 @@ fn resolve_classes() -> Result<&'static AneClasses, AneError> {
             return Err("missing _ANEClient".to_string());
         };
         let device_info = AnyClass::get(c"_ANEDeviceInfo");
+
+        let mut checks: Vec<(&'static str, &AnyClass, bool, &[&CStr])> = vec![
+            (
+                "_ANEInMemoryModelDescriptor",
+                in_memory_descriptor,
+                true,
+                &[c"modelWithMILText:weights:optionsPlist:"],
+            ),
+            ("_ANEInMemoryModel", in_memory_model, true, &[c"inMemoryModelWithDescriptor:"]),
+            (
+                "_ANEInMemoryModel",
+                in_memory_model,
+                false,
+                &[
+                    c"hexStringIdentifier",
+                    c"model",
+                    c"compileWithQoS:options:error:",
+                    c"loadWithQoS:options:error:",
+                    c"unloadWithQoS:error:",
+                    c"evaluateWithQoS:options:request:error:",
+                ],
+            ),
+            (
+                "_ANERequest",
+                request,
+                true,
+                &[c"requestWithInputs:inputIndices:outputs:outputIndices:procedureIndex:"],
+            ),
+            ("_ANEIOSurfaceObject", io_surface_object, true, &[c"objectWithIOSurface:"]),
+        ];
+        if let Some(dev) = device_info {
+            checks.push(("_ANEDeviceInfo", dev, true, &[c"hasANE", c"numANECores"]));
+        }
+        verify_selectors(&checks)?;
+
         Ok(AneClasses {
             _dl_handle: handle,
             in_memory_descriptor,
@@ -344,10 +429,6 @@ fn resolve_classes() -> Result<&'static AneClasses, AneError> {
             client,
             device_info,
         })
-    });
-    match res {
-        Ok(classes) => Ok(classes),
-        Err(reason) => Err(AneError::Unavailable(Box::leak(reason.clone().into_boxed_str()))),
     }
 }
 
@@ -440,16 +521,24 @@ pub fn is_available() -> bool {
 pub fn device_info() -> Option<AneDeviceInfo> {
     let classes = resolve_classes().ok()?;
     let dev_cls = classes.device_info?;
-    unsafe {
+    // The architecture string is autoreleased; copy it into a `String` before the pool drains.
+    autoreleasepool(|_| unsafe {
         let has_ane: Bool = msg_send![dev_cls, hasANE];
         let num_cores: u32 = msg_send![dev_cls, numANECores];
-        let arch_obj: *mut AnyObject = msg_send![dev_cls, aneArchitectureType];
+        // Diagnostic only: optional, so a missing selector reports "unknown" instead of disabling ANE.
+        let arch_sel = objc2::sel!(aneArchitectureType);
+        let architecture = if dev_cls.class_method(arch_sel).is_some() {
+            let arch_obj: *mut AnyObject = msg_send![dev_cls, aneArchitectureType];
+            nsstring_to_rust(arch_obj)
+        } else {
+            "unknown".to_string()
+        };
         Some(AneDeviceInfo {
             has_ane: has_ane.as_bool(),
             num_cores,
-            architecture: nsstring_to_rust(arch_obj),
+            architecture,
         })
-    }
+    })
 }
 
 /// Compiled and loaded ANE MIL program backed by `_ANEInMemoryModel`.
@@ -465,8 +554,10 @@ pub struct AneCompiledModel {
     _bundle_ref: BundleRefGuard,
 }
 
+// SAFETY: the `_ANEInMemoryModel` is only ever used by one thread at a time (callers share it behind a
+// `Mutex`, see `OrionTemplateCache`), so moving it between threads is sound. It is deliberately NOT `Sync`:
+// `evaluate`/`load`/`unload` on the private ANE object are not known to be safe to call concurrently.
 unsafe impl Send for AneCompiledModel {}
-unsafe impl Sync for AneCompiledModel {}
 
 impl AneCompiledModel {
     /// Compiles and loads a MIL program with optional BLOBFILE weights dictionary.
@@ -480,7 +571,9 @@ impl AneCompiledModel {
         }
         reserve_compile_slot()?;
 
-        unsafe {
+        // Every autoreleased Objective-C temporary created below is released when the pool drains; only the
+        // owned (`Retained`) `imm` escapes inside the returned model.
+        autoreleasepool(|_| unsafe {
             let mil_data = nsdata(mil_text.as_bytes())?;
             let weights_dict = if blob_weights.is_empty() {
                 empty_nsdictionary()?
@@ -551,14 +644,14 @@ impl AneCompiledModel {
             compiled_model.load()?;
             compiled_model.input_symbols = compiled_model.read_input_symbols();
             Ok(compiled_model)
-        }
+        })
     }
 
     pub fn load(&mut self) -> Result<(), AneError> {
         if self.loaded {
             return Ok(());
         }
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let opts = empty_nsdictionary()?;
             let mut err: *mut AnyObject = ptr::null_mut();
             let ok: Bool = msg_send![
@@ -572,14 +665,14 @@ impl AneCompiledModel {
             }
             self.loaded = true;
             Ok(())
-        }
+        })
     }
 
     pub fn unload(&mut self) -> Result<(), AneError> {
         if !self.loaded {
             return Ok(());
         }
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let mut err: *mut AnyObject = ptr::null_mut();
             let ok: Bool = msg_send![
                 &*self.imm,
@@ -591,7 +684,7 @@ impl AneCompiledModel {
                 return Err(AneError::LoadFailed(nserror_description(err)));
             }
             Ok(())
-        }
+        })
     }
 
     /// Orion delta reload: patches an on-disk BLOBFILE inside the compiled temp bundle and
@@ -626,7 +719,7 @@ impl AneCompiledModel {
         if !self.loaded {
             return Err(AneError::EvalFailed("ANE model not loaded".into()));
         }
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let mut in_objs = Vec::with_capacity(inputs.len());
             let mut in_ptrs = Vec::with_capacity(inputs.len());
             let mut in_indices = Vec::with_capacity(inputs.len());
@@ -690,13 +783,18 @@ impl AneCompiledModel {
                 return Err(AneError::EvalFailed(nserror_description(err)));
             }
             Ok(())
-        }
+        })
     }
 
     unsafe fn read_input_symbols(&self) -> Vec<String> {
         unsafe {
             let model: *mut AnyObject = msg_send![&*self.imm, model];
             if model.is_null() {
+                return Vec::new();
+            }
+            // `model` is a private `_ANEModel`; its class is only known at runtime, so check before sending.
+            let responds: Bool = msg_send![model, respondsToSelector: objc2::sel!(modelAttributes)];
+            if !responds.as_bool() {
                 return Vec::new();
             }
             let attrs: *mut AnyObject = msg_send![model, modelAttributes];
@@ -923,5 +1021,46 @@ mod tests {
         assert!(claim_marker(&foreign, own, &|_| false).unwrap(), "dead owner: take over");
         assert_eq!(read_marker_pid(&foreign), Some(own));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[uzu_engine_macros::uzu_test]
+    fn repeated_resolution_errors_reuse_one_static_message() {
+        let stored: Result<u8, &'static str> = Err("missing _ANEClient");
+        let first = match map_class_resolution(&stored) {
+            Err(AneError::Unavailable(msg)) => msg,
+            _ => panic!("expected Unavailable"),
+        };
+        for _ in 0..1000 {
+            match map_class_resolution(&stored) {
+                Err(AneError::Unavailable(msg)) => assert!(std::ptr::eq(first, msg), "must not allocate/leak per call"),
+                _ => panic!("expected Unavailable"),
+            }
+        }
+        assert!(matches!(map_class_resolution::<u8>(&Ok(7)), Ok(7)));
+    }
+
+    #[uzu_engine_macros::uzu_test]
+    fn selector_check_reports_missing_class_and_instance_selectors() {
+        let ns_string = AnyClass::get(c"NSString").unwrap();
+        assert_eq!(first_missing_selector(ns_string, true, &[c"stringWithUTF8String:"]), None);
+        assert_eq!(first_missing_selector(ns_string, false, &[c"UTF8String", c"length"]), None);
+        assert_eq!(
+            first_missing_selector(ns_string, true, &[c"stringWithUTF8String:", c"m4coderNoSuchSelector:"]),
+            Some(c"m4coderNoSuchSelector:")
+        );
+        // A class-side selector is not an instance-side selector (and vice versa).
+        assert_eq!(first_missing_selector(ns_string, false, &[c"stringWithUTF8String:"]), Some(c"stringWithUTF8String:"));
+        let err = verify_selectors(&[("NSString", ns_string, false, &[c"UTF8String", c"bogus"])]).unwrap_err();
+        assert!(err.contains("NSString") && err.contains("instance") && err.contains("bogus"), "{err}");
+        assert!(verify_selectors(&[("NSString", ns_string, true, &[c"stringWithUTF8String:"])]).is_ok());
+    }
+
+    #[uzu_engine_macros::uzu_test]
+    fn device_info_and_is_available_do_not_accumulate_autoreleased_objects() {
+        // Smoke: repeated calls succeed (or consistently report None) and never abort.
+        let first = device_info().map(|d| (d.has_ane, d.num_cores, d.architecture));
+        for _ in 0..200 {
+            assert_eq!(device_info().map(|d| (d.has_ane, d.num_cores, d.architecture)), first);
+        }
     }
 }

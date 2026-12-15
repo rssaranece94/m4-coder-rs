@@ -2196,7 +2196,9 @@ fn read_ollama_linear_parts_raw(
         let surf = crate::backends::ane::lfm3_prefill::mxfp8_to_fp16_iosurface(&codes, &scales, rows, cols)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let mut vals = Vec::with_capacity(elements);
-        let copied = surf.read_f16(|s| s.get(..elements).map(|prefix| vals.extend_from_slice(prefix)).is_some());
+        let copied = surf
+            .read_f16(|s| s.get(..elements).map(|prefix| vals.extend_from_slice(prefix)).is_some())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         if !copied {
             return Err(invalid_data(format!("ANE surface for {key} is smaller than {elements} FP16 values")));
         }
@@ -2262,8 +2264,9 @@ fn load_stacked_fp16_iosurface(
     }
     let surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(total_rows, cols)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let written =
-        surf.write_f16(|dst| dst.get_mut(..all_vals.len()).map(|prefix| prefix.copy_from_slice(&all_vals)).is_some());
+    let written = surf
+        .write_f16(|dst| dst.get_mut(..all_vals.len()).map(|prefix| prefix.copy_from_slice(&all_vals)).is_some())
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     if !written {
         return Err(invalid_data("ANE surface is smaller than the stacked weight"));
     }
@@ -2423,7 +2426,8 @@ fn build_ollama_ane_lfm3(
                     );
                     return None;
                 }
-                let mut conv_weights = vec![0.0f32; conv_weights_raw.len()];
+                // Only the first `hidden*ksz` values were ever read; keep exactly that (matches the coprocessor shape check).
+                let mut conv_weights = vec![0.0f32; hd_sz * ksz];
                 for ch in 0..hd_sz {
                     for tap in 0..ksz {
                         conv_weights[tap * hd_sz + ch] = conv_weights_raw[ch * ksz + tap];
@@ -2515,6 +2519,7 @@ fn build_ollama_ane_lfm3(
         embed_path,
         embed_offset,
         model_dim: hf.hidden_size as usize,
+        vocab_size: hf.vocab_size as usize,
         prefill_count: std::sync::atomic::AtomicUsize::new(0),
     }))
 }

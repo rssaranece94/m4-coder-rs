@@ -117,7 +117,8 @@ pub fn mxfp8_to_fp16_iosurface(
         )));
     }
     let surf = AneIoSurface::new_fp16_channel_first(rows, cols)?;
-    surf.write_f16(|dst| {
+    let non_finite = surf.write_f16(|dst| {
+        let mut non_finite = 0usize;
         for r in 0..rows {
             let row_codes = &codes[r * cols..(r + 1) * cols];
             let row_scales = &scales[r * scale_stride..(r + 1) * scale_stride];
@@ -137,11 +138,15 @@ pub fn mxfp8_to_fp16_iosurface(
                     } else {
                         v * scale
                     };
-                    row_dst[c] = f16::from_f32(w);
+                    let h = f16::from_f32(w);
+                    non_finite += usize::from(!h.is_finite());
+                    row_dst[c] = h;
                 }
             }
         }
-    });
+        non_finite
+    })?;
+    reject_non_finite_weights("mxfp8", non_finite)?;
     Ok(Arc::new(surf))
 }
 
@@ -158,12 +163,36 @@ pub fn bf16_to_fp16_iosurface(
         )));
     }
     let surf = AneIoSurface::new_fp16_channel_first(rows, cols)?;
-    surf.write_f16(|dst| {
+    let non_finite = surf.write_f16(|dst| {
+        let mut non_finite = 0usize;
         for (dst_elem, &src_elem) in dst[..rows * cols].iter_mut().zip(weights.iter()) {
-            *dst_elem = f16::from_f32(src_elem.to_f32());
+            let h = f16::from_f32(src_elem.to_f32());
+            non_finite += usize::from(!h.is_finite());
+            *dst_elem = h;
         }
-    });
+        non_finite
+    })?;
+    reject_non_finite_weights("bf16", non_finite)?;
     Ok(Arc::new(surf))
+}
+
+/// Fails weight loading when conversion to FP16 produced NaN/inf (source NaN/inf or FP16 saturation).
+/// A silently saturated weight would poison every prefill, so this is rejected at load and the engine
+/// keeps using Metal. (MXFP8 code NaNs are mapped to 0 before conversion and are not counted.)
+fn reject_non_finite_weights(
+    kind: &str,
+    non_finite: usize,
+) -> Result<(), AneError> {
+    if non_finite > 0 {
+        return Err(AneError::NonFinite {
+            stage: if kind == "mxfp8" {
+                "mxfp8 weight conversion (non-finite or saturated FP16 weights)"
+            } else {
+                "bf16 weight conversion (non-finite or saturated FP16 weights)"
+            },
+        });
+    }
+    Ok(())
 }
 
 #[inline]
@@ -264,6 +293,565 @@ fn apply_rope_with_tables(
     }
 }
 
+/// Largest finite FP16 magnitude; scaled peaks above this would saturate to inf.
+const FP16_SAFE_MAX: f32 = 65504.0;
+
+/// Max `|v|` over `row`; any NaN/inf is an error (a plain `fold(max)` silently ignores NaN).
+#[inline]
+fn row_max_abs(
+    row: &[f32],
+    stage: &'static str,
+) -> Result<f32, AneError> {
+    let mut m = 0.0f32;
+    for &v in row {
+        if !v.is_finite() {
+            return Err(AneError::NonFinite {
+                stage,
+            });
+        }
+        m = m.max(v.abs());
+    }
+    Ok(m)
+}
+
+/// Per-token FP16 scale: `(32 / max).clamp(lo, hi)`, additionally scaled *down* when the scaled peak would
+/// exceed [`FP16_SAFE_MAX`] (unchanged for any value that previously fit in FP16).
+#[inline]
+fn token_scale(
+    max_abs: f32,
+    lo: f32,
+    hi: f32,
+) -> f32 {
+    if max_abs <= 1e-6 {
+        return 1.0;
+    }
+    let s = (32.0f32 / max_abs).clamp(lo, hi);
+    if max_abs * s > FP16_SAFE_MAX {
+        FP16_SAFE_MAX / max_abs
+    } else {
+        s
+    }
+}
+
+fn out_proj_token_scales(
+    attn_out: &[f32],
+    d: usize,
+    chunk_len: usize,
+    token_scales: &mut [f32],
+) -> Result<(), AneError> {
+    for t in 0..chunk_len {
+        let max_abs = row_max_abs(&attn_out[t * d..(t + 1) * d], "mixer output before out_proj")?;
+        token_scales[t] = token_scale(max_abs, 1.0, 4096.0);
+    }
+    Ok(())
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
+}
+
+/// Runs `f`, mapping a panic to `AneError::Panicked` so the caller falls back to Metal instead of unwinding.
+fn catch_panic_as_err<T>(f: impl FnOnce() -> Result<T, AneError>) -> Result<T, AneError> {
+    // AssertUnwindSafe: on panic the closure's captured state is discarded (only `&self` data that is
+    // immutable or behind poison-tolerant mutexes, plus locals dropped during unwinding).
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|payload| Err(AneError::Panicked(panic_message(payload))))
+}
+
+thread_local! {
+    /// Set while the current thread is executing a pool job (including the inline fallback).
+    static IN_POOL_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs one job, catching panics and marking the thread as "inside a pool job".
+fn run_job_guarded(
+    f: &(dyn Fn(usize) + Sync),
+    idx: usize,
+) -> std::thread::Result<()> {
+    let was = IN_POOL_JOB.with(|c| c.replace(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(idx)));
+    IN_POOL_JOB.with(|c| c.set(was));
+    result
+}
+
+type PoolJobRef = &'static (dyn Fn(usize) + Sync);
+
+struct PoolJob {
+    f: PoolJobRef,
+    idx: usize,
+    done: std::sync::mpsc::Sender<std::thread::Result<()>>,
+}
+
+/// Small persistent thread pool (no new dependency) replacing per-call `std::thread::scope` spawns
+/// (previously up to 12 fresh threads per layer per chunk).
+struct WorkerPool {
+    senders: Vec<std::sync::mpsc::Sender<PoolJob>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn new(workers: usize) -> std::io::Result<Self> {
+        let workers = workers.max(1);
+        let mut senders = Vec::with_capacity(workers);
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let (tx, rx) = std::sync::mpsc::channel::<PoolJob>();
+            let handle = std::thread::Builder::new().name(format!("ane-prefill-{i}")).spawn(move || {
+                for job in rx {
+                    let PoolJob {
+                        f,
+                        idx,
+                        done,
+                    } = job;
+                    let result = run_job_guarded(f, idx);
+                    // `f` (the lifetime-erased borrow) is dead after the call above; only the completion
+                    // signal remains.
+                    let _ = done.send(result);
+                }
+            })?;
+            senders.push(tx);
+            handles.push(handle);
+        }
+        Ok(Self {
+            senders,
+            handles,
+        })
+    }
+
+    /// Test-only: a pool whose workers have already exited, so every dispatch hits the inline fallback.
+    #[cfg(test)]
+    fn with_dead_workers(workers: usize) -> Self {
+        let senders = (0..workers).map(|_| std::sync::mpsc::channel::<PoolJob>().0).collect();
+        Self {
+            senders,
+            handles: Vec::new(),
+        }
+    }
+
+    /// Runs `f(0..n)` across the pool and blocks until every job finished; a job panic is re-raised here.
+    ///
+    /// Must not be called from inside a pool job (the job would wait on workers that are busy running it,
+    /// which can deadlock); this is `debug_assert`ed.
+    fn run(
+        &self,
+        n: usize,
+        f: &(dyn Fn(usize) + Sync),
+    ) {
+        debug_assert!(!IN_POOL_JOB.with(|c| c.get()), "WorkerPool::run called from inside a pool job (deadlock risk)");
+        if n == 0 {
+            return;
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        // SAFETY: the lifetime is erased only so jobs can cross to worker threads. This function never
+        // returns or unwinds before every dispatched job has sent its completion: workers always send (job
+        // panics are caught), inline-fallback panics are caught and recorded below, and a disconnected
+        // `done_rx` implies every job (and its sender) has been dropped. So `f` outlives every use.
+        let f_static: PoolJobRef = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), PoolJobRef>(f) };
+        let mut dispatched = 0usize;
+        let mut first_panic = None;
+        for idx in 0..n {
+            let job = PoolJob {
+                f: f_static,
+                idx,
+                done: done_tx.clone(),
+            };
+            match self.senders[idx % self.senders.len()].send(job) {
+                Ok(()) => dispatched += 1,
+                // Worker is gone: run inline, but never unwind before the dispatched jobs are drained.
+                Err(std::sync::mpsc::SendError(job)) => {
+                    if let Err(payload) = run_job_guarded(job.f, job.idx) {
+                        first_panic.get_or_insert(payload);
+                    }
+                },
+            }
+        }
+        drop(done_tx);
+        for _ in 0..dispatched {
+            match done_rx.recv() {
+                Ok(Ok(())) => {},
+                Ok(Err(payload)) => {
+                    first_panic.get_or_insert(payload);
+                },
+                Err(_) => break,
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Splits `data` into `chunk_len`-sized blocks and runs `f(block_index, block)` for each on the pool.
+    fn for_each_chunk_mut<T: Send>(
+        &self,
+        data: &mut [T],
+        chunk_len: usize,
+        f: impl Fn(usize, &mut [T]) + Sync,
+    ) {
+        let cells: Vec<std::sync::Mutex<Option<&mut [T]>>> =
+            data.chunks_mut(chunk_len.max(1)).map(|c| std::sync::Mutex::new(Some(c))).collect();
+        self.run(cells.len(), &|i| {
+            let block = cells[i].lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(block) = block {
+                f(i, block);
+            }
+        });
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+const POOL_WORKERS: usize = 4;
+const MAX_BUCKET: usize = 512;
+
+/// Inputs for GQA attention over one chunk; `run_range` is deterministic per row, so any row partition
+/// across threads yields bit-identical output.
+struct AttnParams<'a> {
+    q_chunk: &'a [f32],
+    proj: &'a [f32],
+    k: &'a [f32],
+    v: &'a [f32],
+    q_dim: usize,
+    kv_dim: usize,
+    nh: usize,
+    hd: usize,
+    gqa_ratio: usize,
+    scale: f32,
+    prev_len: usize,
+    total_qkvg: usize,
+    sliding_window: Option<u32>,
+}
+
+impl AttnParams<'_> {
+    fn run_range(
+        &self,
+        t_base: usize,
+        out_block: &mut [f32],
+    ) {
+        let (q_dim, kv_dim, nh, hd) = (self.q_dim, self.kv_dim, self.nh, self.hd);
+        let local_rows = out_block.len() / q_dim;
+        let mut scores = Vec::with_capacity(self.prev_len + t_base + local_rows + 1);
+        for dt in 0..local_rows {
+            let t = t_base + dt;
+            let row = &self.proj[t * self.total_qkvg..(t + 1) * self.total_qkvg];
+            let gate_row = &row[q_dim + 2 * kv_dim..q_dim + 2 * kv_dim + nh];
+            let q_pos = self.prev_len + t;
+            let k_begin = self
+                .sliding_window
+                .map(|w| q_pos.saturating_sub((w as usize).saturating_sub(1)))
+                .unwrap_or(0);
+            let k_end = q_pos + 1;
+            let win_len = k_end - k_begin;
+            scores.resize(win_len, 0.0);
+            let q_row = &self.q_chunk[t * q_dim..(t + 1) * q_dim];
+            let out_row = &mut out_block[dt * q_dim..(dt + 1) * q_dim];
+            out_row.fill(0.0);
+            for h in 0..nh {
+                let kv_h = h / self.gqa_ratio;
+                let q_h = &q_row[h * hd..(h + 1) * hd];
+                let mut max_s = f32::NEG_INFINITY;
+                for (step, kp) in (k_begin..k_end).enumerate() {
+                    let k_h = &self.k[kp * kv_dim + kv_h * hd..kp * kv_dim + (kv_h + 1) * hd];
+                    let s = dot_f32_simd(q_h, k_h) * self.scale;
+                    scores[step] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for s in &mut scores[..win_len] {
+                    let e = (*s - max_s).exp();
+                    *s = e;
+                    sum_exp += e;
+                }
+                let head_gate = 1.0f32 / (1.0f32 + (-gate_row[h]).exp());
+                let inv_sum = head_gate / sum_exp;
+                let out_h = &mut out_row[h * hd..(h + 1) * hd];
+                for (step, kp) in (k_begin..k_end).enumerate() {
+                    let p = scores[step] * inv_sum;
+                    let v_h = &self.v[kp * kv_dim + kv_h * hd..kp * kv_dim + (kv_h + 1) * hd];
+                    axpy_f32_simd(out_h, p, v_h);
+                }
+            }
+        }
+    }
+}
+
+/// Worker count for attention over a chunk (`1` = run inline on the caller's thread).
+fn attention_workers(
+    chunk_len: usize,
+    prev_len: usize,
+) -> usize {
+    if chunk_len >= 64 && (prev_len + chunk_len) >= 256 {
+        POOL_WORKERS
+    } else {
+        1
+    }
+}
+
+fn run_attention(
+    pool: &WorkerPool,
+    params: &AttnParams<'_>,
+    workers: usize,
+    out: &mut [f32],
+) {
+    if workers <= 1 {
+        params.run_range(0, out);
+        return;
+    }
+    let chunk_len = out.len() / params.q_dim;
+    let rows_per_worker = chunk_len.div_ceil(workers);
+    pool.for_each_chunk_mut(out, rows_per_worker * params.q_dim, |w_idx, block| {
+        params.run_range(w_idx * rows_per_worker, block)
+    });
+}
+
+/// `SiLU(gate) * up` for channels `ch_base..ch_base + local_ch`, writing `[local_ch, chunk_len]` products into
+/// `dst_blk` and updating the per-token peak. Returns `false` if any product is NaN/inf.
+fn swiglu_block(
+    gt: &[f16],
+    up: &[f16],
+    bucket_sz: usize,
+    chunk_len: usize,
+    ch_base: usize,
+    dst_blk: &mut [f32],
+    tok_max: &mut [f32; MAX_BUCKET],
+) -> bool {
+    let mut finite = true;
+    let local_ch = dst_blk.len() / chunk_len;
+    for dch in 0..local_ch {
+        let row_off = (ch_base + dch) * bucket_sz;
+        let dst_row = &mut dst_blk[dch * chunk_len..(dch + 1) * chunk_len];
+        for t in 0..chunk_len {
+            let idx = row_off + t;
+            let g = round_bf16_fast(gt[idx].to_f32());
+            let u = round_bf16_fast(up[idx].to_f32());
+            let prod = round_bf16_fast(u * (g / (1.0f32 + (-g).exp())));
+            finite &= prod.is_finite();
+            dst_row[t] = prod;
+            let a = prod.abs();
+            if a > tok_max[t] {
+                tok_max[t] = a;
+            }
+        }
+    }
+    finite
+}
+
+/// Phase 1 of the MLP activation: products into `scratch` (`[hd_mlp, chunk_len]`) and the per-token peak in
+/// `tok_max`. `pool = None` runs single-threaded; both paths are bit-identical.
+fn swiglu_products(
+    pool: Option<&WorkerPool>,
+    gt: &[f16],
+    up: &[f16],
+    hd_mlp: usize,
+    bucket_sz: usize,
+    chunk_len: usize,
+    scratch: &mut [f32],
+    tok_max: &mut [f32; MAX_BUCKET],
+) -> Result<(), AneError> {
+    let finite = match pool {
+        None => swiglu_block(gt, up, bucket_sz, chunk_len, 0, scratch, tok_max),
+        Some(pool) => {
+            let ch_per_worker = hd_mlp.div_ceil(POOL_WORKERS);
+            let partials: Vec<std::sync::Mutex<([f32; MAX_BUCKET], bool)>> =
+                (0..POOL_WORKERS).map(|_| std::sync::Mutex::new(([0.0f32; MAX_BUCKET], true))).collect();
+            pool.for_each_chunk_mut(scratch, ch_per_worker * chunk_len, |w_idx, blk| {
+                let mut local = [0.0f32; MAX_BUCKET];
+                let ok = swiglu_block(gt, up, bucket_sz, chunk_len, w_idx * ch_per_worker, blk, &mut local);
+                *partials[w_idx].lock().unwrap_or_else(|e| e.into_inner()) = (local, ok);
+            });
+            let mut all_finite = true;
+            for partial in &partials {
+                let (local, ok) = *partial.lock().unwrap_or_else(|e| e.into_inner());
+                all_finite &= ok;
+                for t in 0..chunk_len {
+                    if local[t] > tok_max[t] {
+                        tok_max[t] = local[t];
+                    }
+                }
+            }
+            all_finite
+        },
+    };
+    if finite {
+        Ok(())
+    } else {
+        Err(AneError::NonFinite {
+            stage: "mlp swiglu",
+        })
+    }
+}
+
+fn repack_block(
+    scratch: &[f32],
+    scales: &[f32],
+    dst_blk: &mut [f16],
+    ch_base: usize,
+    bucket_sz: usize,
+    chunk_len: usize,
+) -> bool {
+    let mut finite = true;
+    let local_ch = dst_blk.len() / bucket_sz;
+    for dch in 0..local_ch {
+        let src_row = &scratch[(ch_base + dch) * chunk_len..(ch_base + dch + 1) * chunk_len];
+        let dst_row = &mut dst_blk[dch * bucket_sz..dch * bucket_sz + chunk_len];
+        for t in 0..chunk_len {
+            let h = f16::from_f32(src_row[t] * scales[t]);
+            finite &= h.is_finite();
+            dst_row[t] = h;
+        }
+    }
+    finite
+}
+
+/// Phase 2 of the MLP activation: scaled FP16 repack of `scratch` into the `[hd_mlp, bucket_sz]` surface slice.
+fn swiglu_repack(
+    pool: Option<&WorkerPool>,
+    scratch: &[f32],
+    scales: &[f32],
+    up_dst: &mut [f16],
+    hd_mlp: usize,
+    bucket_sz: usize,
+    chunk_len: usize,
+) -> Result<(), AneError> {
+    let finite = match pool {
+        None => repack_block(scratch, scales, up_dst, 0, bucket_sz, chunk_len),
+        Some(pool) => {
+            let ch_per_worker = hd_mlp.div_ceil(POOL_WORKERS);
+            let all_finite = std::sync::atomic::AtomicBool::new(true);
+            pool.for_each_chunk_mut(up_dst, ch_per_worker * bucket_sz, |w_idx, blk| {
+                if !repack_block(scratch, scales, blk, w_idx * ch_per_worker, bucket_sz, chunk_len) {
+                    all_finite.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            all_finite.load(std::sync::atomic::Ordering::Relaxed)
+        },
+    };
+    if finite {
+        Ok(())
+    } else {
+        Err(AneError::NonFinite {
+            stage: "mlp activation fp16 pack",
+        })
+    }
+}
+
+/// Validates cross-layer shape invariants the prefill loop relies on (strides, surface reuse, norm widths),
+/// before any ANE work. Pure; cheap.
+pub(crate) fn validate_coprocessor_shapes(
+    model_dim: u32,
+    hidden_dim: u32,
+    layers: &[AneLfm3LayerWeights],
+    output_norm: &[f32],
+) -> Result<(), AneError> {
+    let mismatch = |msg: String| Err(AneError::ShapeMismatch(msg));
+    let (d, hid) = (model_dim as usize, hidden_dim as usize);
+    if d == 0 || hid == 0 {
+        return mismatch(format!("model_dim ({d}) and hidden_dim ({hid}) must be non-zero"));
+    }
+    if output_norm.len() != d {
+        return mismatch(format!("output_norm length {} != model_dim {d}", output_norm.len()));
+    }
+    let need = |surf: &AneIoSurface, rows: usize, cols: usize, what: &str| -> Result<(), AneError> {
+        let bytes = rows
+            .checked_mul(cols)
+            .and_then(|e| e.checked_mul(std::mem::size_of::<f16>()))
+            .ok_or_else(|| AneError::ShapeMismatch(format!("{what}: size overflow")))?;
+        if surf.byte_len() < bytes {
+            return Err(AneError::ShapeMismatch(format!(
+                "{what}: surface holds {} bytes, needs {bytes} ({rows}x{cols} fp16)",
+                surf.byte_len()
+            )));
+        }
+        Ok(())
+    };
+    let mut qkvg_width: Option<usize> = None;
+    for (i, layer) in layers.iter().enumerate() {
+        for (name, norm) in [("mixer_norm", Some(&layer.mixer_norm)), ("mlp_norm", Some(&layer.mlp_norm))] {
+            if norm.is_some_and(|n| n.len() != d) {
+                return mismatch(format!("layer {i} {name} length != model_dim {d}"));
+            }
+        }
+        for (name, norm) in [("mixer_post_norm", &layer.mixer_post_norm), ("mlp_post_norm", &layer.mlp_post_norm)] {
+            if norm.as_ref().is_some_and(|n| n.len() != d) {
+                return mismatch(format!("layer {i} {name} length != model_dim {d}"));
+            }
+        }
+        need(&layer.w_up, hid, d, &format!("layer {i} w_up"))?;
+        need(&layer.w_gate, hid, d, &format!("layer {i} w_gate"))?;
+        need(&layer.w_down, d, hid, &format!("layer {i} w_down"))?;
+        match &layer.mixer {
+            AneLfm3MixerWeights::ShortConv {
+                in_proj_w,
+                out_proj_w,
+                conv_weights,
+                kernel_size,
+            } => {
+                let ksz = *kernel_size as usize;
+                if ksz == 0 || conv_weights.len() != ksz * d {
+                    return mismatch(format!(
+                        "layer {i} conv_weights length {} != kernel_size {ksz} * model_dim {d}",
+                        conv_weights.len()
+                    ));
+                }
+                need(in_proj_w, 3 * d, d, &format!("layer {i} in_proj"))?;
+                need(out_proj_w, d, d, &format!("layer {i} out_proj"))?;
+            },
+            AneLfm3MixerWeights::Attention {
+                qkvg_proj_w,
+                out_proj_w,
+                q_norm,
+                k_norm,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                rope_dim,
+                ..
+            } => {
+                let (nh, nkv, hd, rope) =
+                    (*num_heads as usize, *num_kv_heads as usize, *head_dim as usize, *rope_dim as usize);
+                if nh == 0 || nkv == 0 || hd == 0 || nh % nkv != 0 {
+                    return mismatch(format!("layer {i} invalid heads: num_heads {nh}, num_kv_heads {nkv}, head_dim {hd}"));
+                }
+                if nh * hd != d {
+                    return mismatch(format!(
+                        "layer {i} num_heads*head_dim ({nh}*{hd}) != model_dim {d}; attention output stride assumes equality"
+                    ));
+                }
+                if rope % 2 != 0 || rope > hd {
+                    return mismatch(format!("layer {i} rope_dim {rope} must be even and <= head_dim {hd}"));
+                }
+                if q_norm.len() != hd || k_norm.len() != hd {
+                    return mismatch(format!("layer {i} q_norm/k_norm length must equal head_dim {hd}"));
+                }
+                let width = (nh + 2 * nkv) * hd + nh;
+                match qkvg_width {
+                    Some(w) if w != width => {
+                        return mismatch(format!(
+                            "layer {i} qkvg width {width} differs from earlier attention layers ({w}); the shared qkvg output surface assumes one width"
+                        ));
+                    },
+                    _ => qkvg_width = Some(width),
+                }
+                need(qkvg_proj_w, width, d, &format!("layer {i} qkvg_proj"))?;
+                need(out_proj_w, d, d, &format!("layer {i} out_proj"))?;
+            },
+        }
+    }
+    Ok(())
+}
+
 /// Persistent ANE coprocessor executor for LFM3 batched prefill (`B >= 32`).
 pub struct AneLfm3Coprocessor {
     pub model_dim: u32,
@@ -272,6 +860,7 @@ pub struct AneLfm3Coprocessor {
     pub layers: Vec<AneLfm3LayerWeights>,
     pub output_norm: Box<[f32]>,
     pub templates: Arc<OrionTemplateCache>,
+    pool: WorkerPool,
     _weight_pool: AneLfm3WeightPool,
 }
 
@@ -284,10 +873,12 @@ impl AneLfm3Coprocessor {
         output_norm: Box<[f32]>,
         weight_pool: AneLfm3WeightPool,
     ) -> Result<Self, AneError> {
+        validate_coprocessor_shapes(model_dim, hidden_dim, &layers, &output_norm)?;
         if !super::is_available() {
             return Err(AneError::Unavailable("ANE hardware/framework unavailable"));
         }
         Ok(Self {
+            pool: WorkerPool::new(POOL_WORKERS)?,
             model_dim,
             hidden_dim,
             norm_eps,
@@ -323,7 +914,20 @@ impl AneLfm3Coprocessor {
 
     /// Runs full 24-layer LFM3 batched prefill over ANE (97%+ FLOPs on ANE, zero GPU lock).
     /// Acquires `arbiter.acquire_sidecar_ane()` when provided so `InteractiveCoder` is never blocked.
+    ///
+    /// Rejects prompts above [`super::prefill_max_tokens`] before any ANE work, and maps a panic anywhere in
+    /// the prefill to `Err` so the caller falls back to Metal.
     pub fn prefill_embeddings(
+        &self,
+        embeddings: &[f32],
+        seq_len: u32,
+        arbiter: Option<&GpuPriorityArbiter>,
+    ) -> Result<AneLfm3PrefillOutput, AneError> {
+        super::check_prefill_len(seq_len as usize, super::prefill_max_tokens())?;
+        catch_panic_as_err(|| self.prefill_embeddings_inner(embeddings, seq_len, arbiter))
+    }
+
+    fn prefill_embeddings_inner(
         &self,
         embeddings: &[f32],
         seq_len: u32,
@@ -336,7 +940,7 @@ impl AneLfm3Coprocessor {
         }
         let d = self.model_dim as usize;
         let hd_mlp = self.hidden_dim as usize;
-        if embeddings.len() != (seq_len as usize) * d {
+        if (seq_len as usize).checked_mul(d) != Some(embeddings.len()) {
             return Err(AneError::ShapeMismatch(format!(
                 "embeddings length {} != seq_len * model_dim ({seq_len} * {d})",
                 embeddings.len()
@@ -420,7 +1024,7 @@ impl AneLfm3Coprocessor {
             .collect();
 
         // Reusable scratch buffers hoisted outside all chunk/layer loops.
-        let max_bucket = 512usize;
+        let max_bucket = MAX_BUCKET;
         let max_qkvg = self
             .layers
             .iter()
@@ -499,7 +1103,7 @@ impl AneLfm3Coprocessor {
                     );
                 }
                 round_bf16_slice(&mut chunk_normed[..chunk_len * d]);
-                x_surf.write_from_row_major_f32(&chunk_normed[..chunk_len * d], d, chunk_len, bucket_sz);
+                x_surf.write_from_row_major_f32(&chunk_normed[..chunk_len * d], d, chunk_len, bucket_sz)?;
 
                 // 2. Mixer forward (projections on ANE!)
                 match &layer.mixer {
@@ -519,7 +1123,7 @@ impl AneLfm3Coprocessor {
                             y_3d_surf,
                         )?;
                         let proj_len = chunk_len * 3 * d;
-                        y_3d_surf.read_to_row_major_f32(&mut chunk_proj[..proj_len], 3 * d, chunk_len, bucket_sz);
+                        y_3d_surf.read_to_row_major_f32(&mut chunk_proj[..proj_len], 3 * d, chunk_len, bucket_sz)?;
                         round_bf16_slice(&mut chunk_proj[..proj_len]);
 
                         let ring = &mut conv_rings[layer_idx];
@@ -575,15 +1179,7 @@ impl AneLfm3Coprocessor {
                                 out_row[ch] = round_bf16_fast(out_row[ch] * post_gate[ch]);
                             }
                         }
-                        for t in 0..chunk_len {
-                            let row = &chunk_attn_out[t * d..(t + 1) * d];
-                            let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                            token_scales[t] = if max_abs > 1e-6 {
-                                (32.0f32 / max_abs).clamp(1.0, 4096.0)
-                            } else {
-                                1.0
-                            };
-                        }
+                        out_proj_token_scales(&chunk_attn_out, d, chunk_len, &mut token_scales)?;
                         round_bf16_slice(&mut chunk_attn_out[..chunk_len * d]);
                         x_surf.write_from_row_major_f32_token_scaled(
                             &chunk_attn_out[..chunk_len * d],
@@ -591,7 +1187,7 @@ impl AneLfm3Coprocessor {
                             chunk_len,
                             bucket_sz,
                             &token_scales[..chunk_len],
-                        );
+                        )?;
                         self.templates.eval_linear_1x1(
                             self.model_dim,
                             self.model_dim,
@@ -606,7 +1202,7 @@ impl AneLfm3Coprocessor {
                             chunk_len,
                             bucket_sz,
                             &token_scales[..chunk_len],
-                        );
+                        )?;
                     },
                     AneLfm3MixerWeights::Attention {
                         qkvg_proj_w,
@@ -642,7 +1238,7 @@ impl AneLfm3Coprocessor {
                             total_qkvg as usize,
                             chunk_len,
                             bucket_sz,
-                        );
+                        )?;
                         round_bf16_slice(&mut chunk_proj[..proj_len]);
 
                         let gqa_ratio = nh / nkv;
@@ -697,85 +1293,31 @@ impl AneLfm3Coprocessor {
                             v_cache.extend_from_slice(&row[q_dim + kv_dim..q_dim + 2 * kv_dim]);
                         }
 
-                        // Parallel GQA attention across P-cores (`<= 4` threads) + trailing per_head sigmoid gate.
+                        // GQA attention (pooled across P-cores for long chunks) + trailing per_head sigmoid gate.
                         let total_qkvg_sz = total_qkvg as usize;
-                        let workers = if chunk_len >= 64 && (prev_len + chunk_len) >= 256 {
-                            4
-                        } else {
-                            1
+                        let attn = AttnParams {
+                            q_chunk: &q_chunk[..chunk_len * q_dim],
+                            proj: &chunk_proj[..chunk_len * total_qkvg_sz],
+                            k: k_cache.as_slice(),
+                            v: v_cache.as_slice(),
+                            q_dim,
+                            kv_dim,
+                            nh,
+                            hd,
+                            gqa_ratio,
+                            scale,
+                            prev_len,
+                            total_qkvg: total_qkvg_sz,
+                            sliding_window: *sliding_window,
                         };
-                        let rows_per_worker = chunk_len.div_ceil(workers);
-                        let q_chunk_slice = &q_chunk[..chunk_len * q_dim];
-                        let proj_slice = &chunk_proj[..chunk_len * total_qkvg_sz];
-                        let k_ref = k_cache.as_slice();
-                        let v_ref = v_cache.as_slice();
-                        let out_slice = &mut chunk_attn_out[..chunk_len * q_dim];
-                        let run_attn_range = |t_base: usize, out_block: &mut [f32]| {
-                            let local_rows = out_block.len() / q_dim;
-                            let mut scores = Vec::with_capacity(prev_len + t_base + local_rows + 1);
-                            for dt in 0..local_rows {
-                                let t = t_base + dt;
-                                let row = &proj_slice[t * total_qkvg_sz..(t + 1) * total_qkvg_sz];
-                                let gate_row = &row[q_dim + 2 * kv_dim..q_dim + 2 * kv_dim + nh];
-                                let q_pos = prev_len + t;
-                                let k_begin = sliding_window
-                                    .map(|w| q_pos.saturating_sub((w as usize).saturating_sub(1)))
-                                    .unwrap_or(0);
-                                let k_end = q_pos + 1;
-                                let win_len = k_end - k_begin;
-                                scores.resize(win_len, 0.0);
-                                let q_row = &q_chunk_slice[t * q_dim..(t + 1) * q_dim];
-                                let out_row = &mut out_block[dt * q_dim..(dt + 1) * q_dim];
-                                out_row.fill(0.0);
-                                for h in 0..nh {
-                                    let kv_h = h / gqa_ratio;
-                                    let q_h = &q_row[h * hd..(h + 1) * hd];
-                                    let mut max_s = f32::NEG_INFINITY;
-                                    for (step, kp) in (k_begin..k_end).enumerate() {
-                                        let k_h = &k_ref[kp * kv_dim + kv_h * hd..kp * kv_dim + (kv_h + 1) * hd];
-                                        let s = dot_f32_simd(q_h, k_h) * scale;
-                                        scores[step] = s;
-                                        if s > max_s {
-                                            max_s = s;
-                                        }
-                                    }
-                                    let mut sum_exp = 0.0f32;
-                                    for s in &mut scores[..win_len] {
-                                        let e = (*s - max_s).exp();
-                                        *s = e;
-                                        sum_exp += e;
-                                    }
-                                    let head_gate = 1.0f32 / (1.0f32 + (-gate_row[h]).exp());
-                                    let inv_sum = head_gate / sum_exp;
-                                    let out_h = &mut out_row[h * hd..(h + 1) * hd];
-                                    for (step, kp) in (k_begin..k_end).enumerate() {
-                                        let p = scores[step] * inv_sum;
-                                        let v_h = &v_ref[kp * kv_dim + kv_h * hd..kp * kv_dim + (kv_h + 1) * hd];
-                                        axpy_f32_simd(out_h, p, v_h);
-                                    }
-                                }
-                            }
-                        };
-                        if workers == 1 {
-                            run_attn_range(0, out_slice);
-                        } else {
-                            std::thread::scope(|scope| {
-                                for (w_idx, out_block) in out_slice.chunks_mut(rows_per_worker * q_dim).enumerate() {
-                                    let t_base = w_idx * rows_per_worker;
-                                    scope.spawn(move || run_attn_range(t_base, out_block));
-                                }
-                            });
-                        }
+                        run_attention(
+                            &self.pool,
+                            &attn,
+                            attention_workers(chunk_len, prev_len),
+                            &mut chunk_attn_out[..chunk_len * q_dim],
+                        );
 
-                        for t in 0..chunk_len {
-                            let row = &chunk_attn_out[t * d..(t + 1) * d];
-                            let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                            token_scales[t] = if max_abs > 1e-6 {
-                                (32.0f32 / max_abs).clamp(1.0, 4096.0)
-                            } else {
-                                1.0
-                            };
-                        }
+                        out_proj_token_scales(&chunk_attn_out, d, chunk_len, &mut token_scales)?;
                         round_bf16_slice(&mut chunk_attn_out[..chunk_len * d]);
                         x_surf.write_from_row_major_f32_token_scaled(
                             &chunk_attn_out[..chunk_len * d],
@@ -783,7 +1325,7 @@ impl AneLfm3Coprocessor {
                             chunk_len,
                             bucket_sz,
                             &token_scales[..chunk_len],
-                        );
+                        )?;
                         self.templates.eval_linear_1x1(
                             self.model_dim,
                             self.model_dim,
@@ -798,7 +1340,7 @@ impl AneLfm3Coprocessor {
                             chunk_len,
                             bucket_sz,
                             &token_scales[..chunk_len],
-                        );
+                        )?;
                     },
                 }
 
@@ -834,7 +1376,7 @@ impl AneLfm3Coprocessor {
                     );
                 }
                 round_bf16_slice(&mut chunk_normed[..chunk_len * d]);
-                x_surf.write_from_row_major_f32(&chunk_normed[..chunk_len * d], d, chunk_len, bucket_sz);
+                x_surf.write_from_row_major_f32(&chunk_normed[..chunk_len * d], d, chunk_len, bucket_sz)?;
                 self.templates.eval_linear_1x1(
                     self.model_dim,
                     self.hidden_dim,
@@ -852,112 +1394,37 @@ impl AneLfm3Coprocessor {
                     y_gt_surf,
                 )?;
                 // Compute SiLU(gate) * up with per-token dynamic FP16 rescaling for `w_down` across 4 P-cores.
-                let mut mlp_tok_max = [0.0f32; 512];
-                let mlp_workers = if chunk_len >= 64 {
-                    4
-                } else {
-                    1
-                };
-                let ch_per_worker = hd_mlp.div_ceil(mlp_workers);
+                let mut mlp_tok_max = [0.0f32; MAX_BUCKET];
+                let mlp_pool = (chunk_len >= 64).then_some(&self.pool);
                 y_gt_surf.read_f16(|gt_src| {
                     y_up_surf.read_f16(|up_src| {
-                        let gt_used = &gt_src[..hd_mlp * bucket_sz];
-                        let up_used = &up_src[..hd_mlp * bucket_sz];
-                        let scratch_used = &mut swiglu_scratch[..hd_mlp * chunk_len];
-                        if mlp_workers == 1 {
-                            for ch in 0..hd_mlp {
-                                let row_off = ch * bucket_sz;
-                                let dst_row = &mut scratch_used[ch * chunk_len..(ch + 1) * chunk_len];
-                                for t in 0..chunk_len {
-                                    let idx = row_off + t;
-                                    let g = round_bf16_fast(gt_used[idx].to_f32());
-                                    let u = round_bf16_fast(up_used[idx].to_f32());
-                                    let prod = round_bf16_fast(u * (g / (1.0f32 + (-g).exp())));
-                                    dst_row[t] = prod;
-                                    let a = prod.abs();
-                                    if a > mlp_tok_max[t] {
-                                        mlp_tok_max[t] = a;
-                                    }
-                                }
-                            }
-                        } else {
-                            let mut partials = [[0.0f32; 512]; 4];
-                            std::thread::scope(|scope| {
-                                for ((w_idx, dst_blk), max_blk) in scratch_used
-                                    .chunks_mut(ch_per_worker * chunk_len)
-                                    .enumerate()
-                                    .zip(partials.iter_mut())
-                                {
-                                    let ch_base = w_idx * ch_per_worker;
-                                    let local_ch = dst_blk.len() / chunk_len;
-                                    scope.spawn(move || {
-                                        for dch in 0..local_ch {
-                                            let row_off = (ch_base + dch) * bucket_sz;
-                                            let dst_row = &mut dst_blk[dch * chunk_len..(dch + 1) * chunk_len];
-                                            for t in 0..chunk_len {
-                                                let idx = row_off + t;
-                                                let g = round_bf16_fast(gt_used[idx].to_f32());
-                                                let u = round_bf16_fast(up_used[idx].to_f32());
-                                                let prod = round_bf16_fast(u * (g / (1.0f32 + (-g).exp())));
-                                                dst_row[t] = prod;
-                                                let a = prod.abs();
-                                                if a > max_blk[t] {
-                                                    max_blk[t] = a;
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
-                            });
-                            for partial in &partials[..mlp_workers] {
-                                for t in 0..chunk_len {
-                                    if partial[t] > mlp_tok_max[t] {
-                                        mlp_tok_max[t] = partial[t];
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
+                        swiglu_products(
+                            mlp_pool,
+                            &gt_src[..hd_mlp * bucket_sz],
+                            &up_src[..hd_mlp * bucket_sz],
+                            hd_mlp,
+                            bucket_sz,
+                            chunk_len,
+                            &mut swiglu_scratch[..hd_mlp * chunk_len],
+                            &mut mlp_tok_max,
+                        )
+                    })?
+                })??;
                 for t in 0..chunk_len {
-                    let m = mlp_tok_max[t];
-                    token_scales[t] = if m > 1e-6 {
-                        (32.0f32 / m).clamp(0.25, 2048.0)
-                    } else {
-                        1.0
-                    };
+                    token_scales[t] = token_scale(mlp_tok_max[t], 0.25, 2048.0);
                 }
                 let scales_ref = &token_scales[..chunk_len];
                 y_up_surf.write_f16(|up_dst| {
-                    let up_used = &mut up_dst[..hd_mlp * bucket_sz];
-                    let scratch_used = &swiglu_scratch[..hd_mlp * chunk_len];
-                    if mlp_workers == 1 {
-                        for ch in 0..hd_mlp {
-                            let row_off = ch * bucket_sz;
-                            let src_row = &scratch_used[ch * chunk_len..(ch + 1) * chunk_len];
-                            for t in 0..chunk_len {
-                                up_used[row_off + t] = f16::from_f32(src_row[t] * scales_ref[t]);
-                            }
-                        }
-                    } else {
-                        std::thread::scope(|scope| {
-                            for (w_idx, dst_blk) in up_used.chunks_mut(ch_per_worker * bucket_sz).enumerate() {
-                                let ch_base = w_idx * ch_per_worker;
-                                let local_ch = dst_blk.len() / bucket_sz;
-                                scope.spawn(move || {
-                                    for dch in 0..local_ch {
-                                        let src_row =
-                                            &scratch_used[(ch_base + dch) * chunk_len..(ch_base + dch + 1) * chunk_len];
-                                        let dst_row = &mut dst_blk[dch * bucket_sz..dch * bucket_sz + chunk_len];
-                                        for t in 0..chunk_len {
-                                            dst_row[t] = f16::from_f32(src_row[t] * scales_ref[t]);
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    }
-                });
+                    swiglu_repack(
+                        mlp_pool,
+                        &swiglu_scratch[..hd_mlp * chunk_len],
+                        scales_ref,
+                        &mut up_dst[..hd_mlp * bucket_sz],
+                        hd_mlp,
+                        bucket_sz,
+                        chunk_len,
+                    )
+                })??;
                 self.templates.eval_linear_1x1(
                     self.hidden_dim,
                     self.model_dim,
@@ -973,7 +1440,7 @@ impl AneLfm3Coprocessor {
                     chunk_len,
                     bucket_sz,
                     &token_scales[..chunk_len],
-                );
+                )?;
                 round_bf16_slice(&mut chunk_out_proj[..chunk_len * d]);
                 if let Some(post_norm) = &layer.mlp_post_norm {
                     for t in 0..chunk_len {
@@ -1017,3 +1484,7 @@ impl AneLfm3Coprocessor {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../../unit/backends/ane/lfm3_prefill_test.rs"]
+mod tests;

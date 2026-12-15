@@ -45,6 +45,8 @@ pub struct AneLfm3RuntimeBinding {
     pub embed_path: std::path::PathBuf,
     pub embed_offset: u64,
     pub model_dim: usize,
+    /// Number of rows in the embedding table; token ids must be `< vocab_size`.
+    pub vocab_size: usize,
     pub(crate) prefill_count: std::sync::atomic::AtomicUsize,
 }
 
@@ -58,12 +60,24 @@ impl AneLfm3RuntimeBinding {
         arbiter: Option<&crate::engine::governor::GpuPriorityArbiter>,
     ) -> Result<crate::backends::ane::AneLfm3PrefillOutput, crate::backends::ane::AneError> {
         use std::os::unix::fs::FileExt;
+
+        use crate::backends::ane::AneError;
+
+        crate::backends::ane::check_prefill_len(token_ids.len(), crate::backends::ane::prefill_max_tokens())?;
+        let row_bytes = self.model_dim.checked_mul(2).ok_or_else(|| AneError::ShapeMismatch("model_dim overflow".into()))?;
+        let total = token_ids
+            .len()
+            .checked_mul(self.model_dim)
+            .ok_or_else(|| AneError::ShapeMismatch("embedding buffer size overflow".into()))?;
+        Self::check_token_ids(token_ids, self.vocab_size)?;
         let file = std::fs::File::open(&self.embed_path)?;
-        let row_bytes = self.model_dim * 2;
         let mut raw_row = vec![0u8; row_bytes];
-        let mut embeddings = vec![0.0f32; token_ids.len() * self.model_dim];
+        let mut embeddings = vec![0.0f32; total];
         for (t, &tok) in token_ids.iter().enumerate() {
-            let file_off = self.embed_offset + (tok as u64) * (row_bytes as u64);
+            let file_off = (tok as u64)
+                .checked_mul(row_bytes as u64)
+                .and_then(|off| off.checked_add(self.embed_offset))
+                .ok_or_else(|| AneError::ShapeMismatch(format!("embedding offset overflow for token {tok}")))?;
             file.read_exact_at(&mut raw_row, file_off)?;
             let out_row = &mut embeddings[t * self.model_dim..(t + 1) * self.model_dim];
             for (dst, chunk) in out_row.iter_mut().zip(raw_row.chunks_exact(2)) {
@@ -73,6 +87,20 @@ impl AneLfm3RuntimeBinding {
         let output = self.coprocessor.prefill_embeddings(&embeddings, token_ids.len() as u32, arbiter)?;
         self.prefill_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(output)
+    }
+
+    /// Rejects any token id outside the embedding table (`>= vocab_size`).
+    pub(crate) fn check_token_ids(
+        token_ids: &[u32],
+        vocab_size: usize,
+    ) -> Result<(), crate::backends::ane::AneError> {
+        match token_ids.iter().position(|&tok| tok as usize >= vocab_size) {
+            Some(pos) => Err(crate::backends::ane::AneError::ShapeMismatch(format!(
+                "token id {} at position {pos} is outside the embedding table (vocab_size {vocab_size})",
+                token_ids[pos]
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub fn prefill_count(&self) -> usize {
@@ -373,3 +401,18 @@ impl<B: Backend> LanguageModel<B> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../../unit/engine/language_model/logits_test.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "ane", target_os = "macos"))]
+mod ane_binding_tests {
+    use super::AneLfm3RuntimeBinding;
+    use crate::backends::ane::AneError;
+
+    #[uzu_engine_macros::uzu_test]
+    fn token_ids_are_bounds_checked_against_vocab() {
+        assert!(AneLfm3RuntimeBinding::check_token_ids(&[0, 1, 99], 100).is_ok());
+        assert!(AneLfm3RuntimeBinding::check_token_ids(&[], 0).is_ok());
+        let err = AneLfm3RuntimeBinding::check_token_ids(&[3, 100, 5], 100).unwrap_err();
+        assert!(matches!(&err, AneError::ShapeMismatch(m) if m.contains("token id 100") && m.contains("position 1")), "{err}");
+        assert!(AneLfm3RuntimeBinding::check_token_ids(&[u32::MAX], 100).is_err());
+    }
+}
