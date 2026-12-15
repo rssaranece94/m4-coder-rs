@@ -86,7 +86,7 @@ mirai server --model trymirai/Qwen3.8-27B-M
 The model is loaded on startup (and downloaded first if needed). By default the server listens on `127.0.0.1:8000`; override the address with `--host` and `--port`:
 
 ```bash
-mirai server --model trymirai/Qwen3.8-27B-M --host 0.0.0.0 --port 8080
+mirai server --model trymirai/Qwen3.8-27B-M --host 0.0.0.0 --port 9090
 ```
 
 ### Dual-Model, Speculative Decoding & ANE Offload
@@ -100,14 +100,23 @@ Run a primary coding model with a speculative drafter alongside an ANE-offloaded
   --sidecar-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8 \
   --enable-ane-lfm3 \
   --host 127.0.0.1 \
-  --port 8080
+  --port 8000
 ```
 
 - `--drafter-model` — attaches a speculative drafter (such as DFlash 2) to accelerate primary decode.
 - `--sidecar-model` — loads a second model exposed under the `lfm3-sidecar` alias on an independent concurrent request lane.
 - `--enable-ane-lfm3` — routes fresh LFM3 sidecar prefills (`>= 32` tokens) through the Apple Neural Engine and hands off KV/convolution state to Metal for decode (requires building with `--features ane`).
+- `--sidecar-routing static|auto` (env `UZU_SIDECAR_ROUTING`, default `static`) — with `--enable-ane-lfm3` and a separate sidecar model, `auto` prefills the sidecar on the ANE only while a coder request is active and on Metal otherwise.
+- `--prompt-lookup[=BOOL]` (env `UZU_PROMPT_LOOKUP`, default off) — copy-from-context drafting; only has an effect together with `--drafter-model`. Output-identical to lookup-off by design (same exact trie verify path as DFlash); hardware confirmation by gate7 pending.
+- `--strict-openai-params` (default off) — answer HTTP 400 for `n != 1` and for a malformed `stop` (not a string or an array of at most 4 strings). `stop` itself is implemented server-side; without this flag `n > 1` is ignored with a one-time warning and a malformed `stop` is ignored.
+- `--api-key <KEY>` / `M4_CODER_API_KEY`, `--max-body-mb <N>` (default 64), `--max-queued-requests <N>` (default unlimited) — see [`docs/m4-coder/README.md`](./docs/m4-coder/README.md#server-hardening-flags-opt-in) for details.
 
-For the checked-in M4 Pro setup, build the release CLI and run [`scripts/run-m4-coder-server.sh`](./scripts/run-m4-coder-server.sh). The launcher checks `iogpu.wired_limit_mb`, prints the exact `sudo sysctl iogpu.wired_limit_mb=43008` command when it is `0`, and starts Qwen4 + DFlash2 + LFM3 on `127.0.0.1:8000`.
+For the checked-in M4 Pro setup, build the release CLI and run [`scripts/run-m4-coder-server.sh`](./scripts/run-m4-coder-server.sh). The launcher checks `iogpu.wired_limit_mb`, prints the exact `sudo sysctl iogpu.wired_limit_mb=43008` command when it is `0`, and starts Qwen4 + DFlash2 + LFM3 on `127.0.0.1:8000`. Unless `M4_CODER_LOSSLESS_SPEEDUPS=0` is set, it also passes `--prompt-lookup --sidecar-routing auto` (prompt lookup is output-identical by design, hardware confirmation by gate7 pending; `--sidecar-routing auto` runs the same LFM3 model on Metal or the ANE depending on load, and ANE/Metal numerics differ slightly, so sidecar text can vary run to run; the code defaults stay off). `M4_CODER_DRY_RUN=1` prints the assembled command instead of running it, and any extra arguments are forwarded to `cli server`:
+
+```bash
+M4_CODER_DRY_RUN=1 ./scripts/run-m4-coder-server.sh --max-queued-requests 4
+M4_CODER_LOSSLESS_SPEEDUPS=0 ./scripts/run-m4-coder-server.sh
+```
 
 Hermes Agent users can use [`docs/m4-coder/hermes-config.yaml`](./docs/m4-coder/hermes-config.yaml): it points the primary OpenAI-compatible provider at the local server, routes compression/web/triage to `lfm3-sidecar`, enables compression at `0.50`, and records the Qwen4 non-thinking `presence_penalty: 1.5` preset.
 
@@ -115,11 +124,11 @@ Benchmark commands and report conventions are documented in [`scripts/benchmarks
 
 It exposes the following endpoints, available both at the root and under `/v1`:
 
-- `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, and `seed` (omitted `temperature`/`top_p` resolve to `0.7` / `0.95`; `temperature: 0.0` runs greedy decoding). Requests without a `seed` use the one passed with `--seed`, or a random one.
+- `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, `stop` (a string or up to 4 strings, matched on the assistant's content text) and `seed` (omitted `temperature`/`top_p` resolve to `0.7` / `0.95`; `temperature: 0.0` runs greedy decoding). Requests without a `seed` use the one passed with `--seed`, or a random one.
 - `GET /v1/models` — lists the loaded primary and sidecar models.
 
 ```bash
-curl [http://127.0.0.1:8080/v1/chat/completions](http://127.0.0.1:8080/v1/chat/completions) \
+curl http://127.0.0.1:8000/v1/chat/completions \
     -H "Content-Type: application/json" \
     -d '{
         "model": "lfm3-sidecar",
@@ -563,6 +572,18 @@ RUSTC_BOOTSTRAP=1 cargo test -p uzu-engine --features ane gate6c_live_stream_ane
 # Run dual-model primary/sidecar concurrency regression test
 RUSTC_BOOTSTRAP=1 cargo test -p cli --features ane primary_and_sidecar_requests_start_on_independent_model_lanes -- --nocapture
 ```
+
+### Local CPU Tests (no Metal toolchain needed)
+
+Tests run in parallel by default (`.cargo/config.toml` no longer forces `RUST_TEST_THREADS=1`; the harness honours `RUST_TEST_THREADS` if you set it). Heavy tests (`real_weights|gate5|gate6|gate7`) run after the parallel batch, one at a time, and share one in-process lock; under `cargo nextest` by the `real-weights` test group in `.config/nextest.toml`.
+
+```bash
+RUSTC_BOOTSTRAP=1 cargo test -p uzu-engine --no-default-features --features cpu --lib
+RUSTC_BOOTSTRAP=1 cargo test -p uzu-engine --no-default-features --features cpu,ane --lib
+cargo test -p cli --no-default-features --features cpu
+```
+
+On the M4 Pro, run [`scripts/verify-m4.sh`](./scripts/verify-m4.sh) (see [`docs/m4-coder/HARDWARE_VERIFICATION.md`](./docs/m4-coder/HARDWARE_VERIFICATION.md)).
 
 <details>
 <summary>Vulkan on Linux and Windows</summary>

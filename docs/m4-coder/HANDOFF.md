@@ -1,7 +1,7 @@
 # `m4-coder-rs` — Complete Status, Plan & Resume Handoff
 
 **Last updated:** 2026-12-15
-**Repo:** `/Users/saran/Code/m4-coder-rs` (fork of `trymirai/uzu` `v0.7.14`, commit `085b9a33`)  
+**Repo:** repository root of this checkout (`m4-coder-rs`, fork of `trymirai/uzu` `v0.7.14`, commit `085b9a33`)  
 **Target Hardware:** Apple M4 Pro (14-core CPU, 20-core Apple9 GPU, 48 GiB unified LPDDR5X, 273 GB/s), macOS 27.2.1 (`arm64`), Xcode 27.2.
 
 ---
@@ -28,7 +28,16 @@
 
    # Run uzu-engine tests (Metal + CPU):
    cargo test --offline -p uzu-engine <filter>
+
+   # Local CPU tests (parallel by default; RUST_TEST_THREADS=1 forces serial):
+   RUSTC_BOOTSTRAP=1 cargo test -p uzu-engine --no-default-features --features cpu --lib
+   RUSTC_BOOTSTRAP=1 cargo test -p uzu-engine --no-default-features --features cpu,ane --lib
+   cargo test -p cli --no-default-features --features cpu
+
+   # On the M4 Pro (see HARDWARE_VERIFICATION.md):
+   scripts/verify-m4.sh
    ```
+   Heavy tests (`real_weights|gate5|gate6|gate7`) run serially after the parallel batch (harness two-phase run) and share one in-process lock; in nextest they are serialized by the `real-weights` test group (`.config/nextest.toml`).
 
 ---
 
@@ -41,14 +50,21 @@
 - [`hermes_e2e_test.rs`](../../crates/legacy/cli/unit/server/hermes_e2e_test.rs) exercises `/v1/models`, sidecar thinking/content, sampling penalties, strict required tools, and Anchor C0 compaction through Rocket with a lightweight backend.
 - The benchmark harness remains at [`scripts/benchmarks/`](../../scripts/benchmarks/); run it on AC power and preserve model/manifest paths with reports.
 
+### Hardening Phases 1-7 (ADR-004 to ADR-011; code complete, hardware gates pending)
+Design choices, rationale and rollback for each phase are in [DECISIONS.md](./DECISIONS.md):
+- Phase 1 correctness fixes (ADR-004); Phase 2 loader validation, server limits, sidecar prompt fencing (ADR-005); Phase 3 memory lifecycle (ADR-006); Phase 4 ANE hardening, grammar cache key, DFlash/ThinkingGuard edge cases (ADR-007).
+- Process-wide governor accounting (ADR-008): reservations from all `Engine`s in a process share one total; `UZU_GOVERNOR_PER_ENGINE=1` restores per-engine accounting. Defaults: 42 GiB wired limit / 38.5 GiB high / 40 GiB critical on the fixed 48 GiB preset; host-derived limits are clamped to 0.875 x RAM, and a sysctl of 0 means 0.75 x RAM (`crates/uzu-engine/src/engine/governor.rs`).
+- Phase 5 sidecar routing, `--sidecar-routing static|auto` (ADR-009); Phase 6 prompt lookup, `--prompt-lookup` (ADR-010; gate `gate7_prompt_lookup_greedy_parity_and_speed` still to be run on the M4 Pro).
+- Phase 7 (ADR-011): server-side `stop`, SSE keep-alive, rate-limited auth log, MoE load reservation (`UZU_MOE_LOAD_RESERVE=0` disables), gate6b speed assertion skipped on battery (`UZU_GATE6B_MIN_TOKS` always asserts), parallel local tests with a `real-weights` nextest group, GitHub-hosted CI (`.github/workflows/m4-coder.yml`), launcher defaults. Still open: multi-turn ANE continuation, the objc2 `exception` feature, mmap-to-pread, a fully zero-copy body parse (reasons in ADR-011).
+
 ### Baseline & Local Docs
 - Cloned `rssaranece94/m4-coder-rs` (`uzu v0.7.14`), ran `cargo fetch` (all crates cached offline including `mtl-rs v0.5.4`, `objc2-metal v0.3.2`, `xgrammar-rs v0.2.8`).
 - Verified baseline Metal 4.1 build (`cargo check --offline -p uzu-engine`) and baseline Metal GPU tests (`trie`: 23 passed, `kv_cache`: 2 passed).
 - Created local documentation suite in `docs/m4-coder/`:
   - [README.md](./README.md) — host setup, sysctl, MetalToolchain & test commands
   - [ARCHITECTURE.md](./ARCHITECTURE.md) — full `uzu-engine` v0.7.14 audit, 48 GB dual-model memory budget, and exact gap matrix
-  - [ROADMAP.md](./ROADMAP.md) — phased plan (Phases 0–5), gate criteria, progress log
-  - [DECISIONS.md](./DECISIONS.md) — ADR-001 (forked `uzu-engine` Path A), ADR-002 (MetalToolchain cryptex), ADR-003 (shared `Engine` + `MemoryGovernor`)
+  - [ROADMAP.md](./ROADMAP.md) — phased plan (Phases 0–7), gate criteria, progress log
+  - [DECISIONS.md](./DECISIONS.md) — ADR-001 (forked `uzu-engine` Path A), ADR-002 (MetalToolchain cryptex), ADR-003 (shared `Engine` + `MemoryGovernor`), ADR-004 to ADR-010 (hardening phases 1-6, process-wide governor accounting, sidecar routing, prompt lookup) and ADR-011 (Phase 7 hardening); the file starts with an index
   - [HANDOFF.md](./HANDOFF.md) — this resume guide
 
 ### Phase 0: Shared Engine, `MemoryGovernor`, & `GpuPriorityArbiter` (**COMPLETE — Gate 0 PASSED**)
@@ -312,7 +328,9 @@ cargo run --release --offline -p cli --features ane -- server \
   --drafter-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4 \
   --sidecar-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8 \
   --enable-ane-lfm3 \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8000
 ```
+
+The checked-in launcher [`scripts/run-m4-coder-server.sh`](../../scripts/run-m4-coder-server.sh) runs the same command with `--prompt-lookup --sidecar-routing auto` added unless `M4_CODER_LOSSLESS_SPEEDUPS=0`; `M4_CODER_DRY_RUN=1` prints the command, and extra arguments are forwarded. The server's default port is `8000`.
 
 Routes exposed on `GET /v1/models` and `POST /v1/chat/completions`: `qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, `lfm3-sidecar`, plus the resolved model names.

@@ -6,7 +6,12 @@
 providers:
   openai:
     base_url: http://127.0.0.1:8000/v1
-    api_key: local
+    # Sent as `Authorization: Bearer <api_key>`. The server only checks it when it was started with
+    # `--api-key` or the M4_CODER_API_KEY environment variable (launcher included); with neither set,
+    # authentication is off and any value is accepted. If the server has a key, replace the placeholder
+    # below with exactly that value (never commit a real key), e.g. by reading it from your own
+    # environment or secrets store.
+    api_key: REPLACE_WITH_SERVER_API_KEY
 
 model:
   provider: openai

@@ -14,8 +14,9 @@ It co-resides:
 | --- | --- |
 | [README.md](./README.md) | Environment setup, build/test commands, wired-memory sysctl, quick index |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Baseline `uzu-engine` audit, gap matrix, memory budget, dual-model design |
-| [ROADMAP.md](./ROADMAP.md) | Phased implementation plan (Phases 0–5), verification gates, live progress log |
-| [DECISIONS.md](./DECISIONS.md) | Architectural Decision Records (ADRs) & hardware/toolchain notes |
+| [ROADMAP.md](./ROADMAP.md) | Phased implementation plan, verification gates, live progress log |
+| [DECISIONS.md](./DECISIONS.md) | Architectural Decision Records (ADR-001 through ADR-011, with an index at the top) & hardware/toolchain notes |
+| [HARDWARE_VERIFICATION.md](./HARDWARE_VERIFICATION.md) | M4 Pro hardware verification checklist (run [`scripts/verify-m4.sh`](../../scripts/verify-m4.sh)) |
 | [hermes-config.yaml](./hermes-config.yaml) | Version-controlled Hermes Agent provider, auxiliary-route, and sampling template |
 
 ---
@@ -58,6 +59,17 @@ RUSTC_BOOTSTRAP=1 EXTERNAL_TOOLCHAINS_DIR=/private/var/run/com.apple.security.cr
   cargo test --offline -p uzu-engine
 ```
 
+### Local CPU Tests (no Metal toolchain needed)
+Tests run in parallel by default: `.cargo/config.toml` no longer forces `RUST_TEST_THREADS=1`, and the test harness honours `RUST_TEST_THREADS` if it is set (`--test-threads` wins; set `RUST_TEST_THREADS=1` to run everything serially). Heavy tests (`real_weights|gate5|gate6|gate7`) run after the parallel batch, one at a time, and also share one in-process lock; under `cargo nextest` by the `real-weights` test group (`.config/nextest.toml`, `max-threads = 1`).
+
+```bash
+RUSTC_BOOTSTRAP=1 cargo test -p uzu-engine --no-default-features --features cpu --lib
+RUSTC_BOOTSTRAP=1 cargo test -p uzu-engine --no-default-features --features cpu,ane --lib
+cargo test -p cli --no-default-features --features cpu
+```
+
+On the M4 Pro run [`scripts/verify-m4.sh`](../../scripts/verify-m4.sh) (see [HARDWARE_VERIFICATION.md](./HARDWARE_VERIFICATION.md)).
+
 ## Live Dual-Model Server
 
 Build the release CLI with ANE support, then use the checked-in launcher:
@@ -67,20 +79,55 @@ cargo build --release -p cli --features ane
 ./scripts/run-m4-coder-server.sh
 ```
 
-The launcher checks `iogpu.wired_limit_mb`, warns when it is still `0`, and starts Qwen4, DFlash2, and LFM3 with ANE enabled on `127.0.0.1:8000`. It exposes `qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, and `lfm3-sidecar` through `/v1/models` and `/v1/chat/completions`.
+The launcher checks `iogpu.wired_limit_mb`, warns when it is still `0`, and starts Qwen4, DFlash2, and LFM3 with ANE enabled on `127.0.0.1:8000` (the server's default port is `8000`).
+
+It exposes `qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, and `lfm3-sidecar` through `/v1/models` and `/v1/chat/completions`.
+
+Launcher options (environment variables; any extra arguments are forwarded to `cli server`):
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `M4_CODER_LOSSLESS_SPEEDUPS` | on | The launcher passes `--prompt-lookup --sidecar-routing auto` unless this is `0`. Prompt lookup is output-identical by design (same exact trie verify path as DFlash; hardware confirmation by gate7 pending). `--sidecar-routing auto` runs the same LFM3 model on Metal when the GPU is free and on the ANE while the coder is busy; ANE and Metal numerics differ slightly (gate6c tolerances), so sidecar text can differ run to run depending on timing (same model, not lower precision). The code defaults of the flags stay off. |
+| `M4_CODER_DRY_RUN` | `0` | `1` prints the assembled command instead of running it (the release binary need not exist). |
+
 
 ### Server Hardening Flags (opt-in)
 | Flag | Default | Effect |
 | --- | --- | --- |
 | `--api-key <KEY>` / `M4_CODER_API_KEY` | unset (no auth) | Require `Authorization: Bearer <KEY>`; prefer the env var (flags show in `ps`). An empty value aborts startup. |
 | `--max-body-mb <N>` | `64` | Request body limit (1–4096 MiB). |
-| `--strict-openai-params` | off | Reject `n != 1` and non-empty `stop` with 400 instead of ignoring them. |
+| `--strict-openai-params` | off | Reject `n != 1` and a malformed `stop` (not a string or an array of at most 4 strings) with 400. `stop` is implemented server-side (content text only), so a valid `stop` is accepted. Without the flag `n > 1` is ignored with a one-time warning, and `stop` stays lenient: malformed values are ignored and more than 4 entries are all honoured. |
 | `--max-queued-requests <N>` | unlimited | Return 429 when more than N coder requests are waiting. |
 | `--sidecar-routing <static\|auto>` / `UZU_SIDECAR_ROUTING` | `static` | Only matters with `--enable-ane-lfm3` and a separate `--sidecar-model` that gets an ANE binding (needs the `ane` build feature). `static`: sidecar prefill uses the ANE whenever eligible. `auto`: sidecar prefill uses the ANE while a coder request is active and Metal otherwise (ANE is ~5x slower than Metal); tool-output filter jobs whose prompt fits the ANE window run immediately instead of waiting for the coder (with the default 4096-token cap that is only tool outputs of roughly 8.0–8.2k characters, because the size check is deliberately conservative), while larger filter inputs and episode summaries still wait. The flag overrides the env var; an invalid env value warns and uses `static`. |
-| `--prompt-lookup[=BOOL]` / `UZU_PROMPT_LOOKUP` | off | Copy-from-context drafting. Only has an effect with `--drafter-model` (DFlash2); a warning is logged otherwise. On a pass where the latest tokens (>= `min_ngram`) repeat an earlier span of the context and at least `min_draft` continuation tokens exist, that span's continuation is verified as a chain INSTEAD of the DFlash draft for that pass; all other passes run DFlash unchanged. Output is identical to lookup-off (the verifier always emits the target's own samples). Helps file rewrites and edits; costs nothing when nothing matches. `--prompt-lookup` enables, `--prompt-lookup=false` disables; the flag overrides the env var (`1`/`true` enables). The request log gains `lookup N passes, A/P draft tokens accepted` when lookup ran. |
+| `--prompt-lookup[=BOOL]` / `UZU_PROMPT_LOOKUP` | off | Copy-from-context drafting. Only has an effect with `--drafter-model` (DFlash2); a warning is logged otherwise. On a pass where the latest tokens (>= `min_ngram`) repeat an earlier span of the context and at least `min_draft` continuation tokens exist, that span's continuation is verified as a chain INSTEAD of the DFlash draft for that pass; all other passes run DFlash unchanged. Output-identical to lookup-off by design (same exact trie verify path as DFlash: the verifier always emits the target's own samples); hardware confirmation by gate7 is pending. Helps file rewrites and edits; costs nothing when nothing matches. `--prompt-lookup` enables, `--prompt-lookup=false` disables; the flag overrides the env var (`1`/`true` enables). The request log gains `lookup N passes, A/P draft tokens accepted` when lookup ran. |
 | `UZU_PROMPT_LOOKUP_MIN_NGRAM` / `_MAX_NGRAM` / `_MIN_DRAFT` / `_MIN_MATCH` | `3` / `8` / `3` / `5` | Prompt-lookup tuning: window length hashed (minimum match), longest suffix match searched, minimum draft tokens needed to replace a DFlash draft, and the suffix match length required to use lookup at all (or `max_ngram` reached; shorter matches usually lose to the DFlash tree). Lookup is also switched off per stream while it accepts fewer tokens per pass than DFlash, and re-probed every 32 passes. Invalid values warn once and use the default. |
+| `UZU_MOE_LOAD_RESERVE` | on | `0` disables the transient MoE repack reservation made while a model loads (see ADR-011). Read on each load. |
 
 A warning is logged when `--host` is not loopback and no API key is set.
+
+Server behaviour worth knowing:
+- `stop` (OpenAI, a string or up to 4 strings) is matched on the assistant's content text only; generation is cancelled as soon as a stop completes. After a stop the next turn rewinds instead of hitting the prefix cache.
+- While a request waits for the session, the SSE stream sends `: keep-alive` comments every 3 s.
+- Rejected unauthenticated requests are logged at most once per 10 s, with a count of suppressed rejections.
+- The usage object may carry `spec_tokens_per_pass` and `spec_lookup_passes` / `spec_lookup_accepted` / `spec_lookup_proposed`; each is omitted when absent (the lookup ones also when zero).
+
+### Memory Governor Defaults
+Implemented in `crates/uzu-engine/src/engine/governor.rs` (ADR-006, ADR-008):
+
+| Setting | Value |
+| --- | --- |
+| Fixed preset `MemoryGovernorConfig::m4_pro_48gb()` | wired limit 42 GiB, high watermark 41,339,060,224 B (38.5 GiB), critical watermark 42,949,672,960 B (40 GiB) |
+| Host-derived default (`from_host_or_default`) | wired limit from `UZU_WIRED_LIMIT_MB` if set, else `iogpu.wired_limit_mb`; both clamped to at most 0.875 x physical RAM (when RAM is known). A value of 0 falls back to 0.75 x RAM (RAM unknown: 48 GiB assumed for this default only). |
+| Watermarks | high = 11/12 and critical = 20/21 of the wired limit |
+| Accounting | process-wide: all `Engine`s in one process share one reservation total; admission checks `max(process_total, device_probe) + bytes` against the engine's own limits. Config, stats and the GPU arbiter stay per engine. |
+| `UZU_GOVERNOR_PER_ENGINE=1` (or `true`) | kill switch: each `Engine` uses isolated accounting again (read when the engine is created; logs once) |
+
+### Phase 7 Test Variables
+| Variable | Effect |
+| --- | --- |
+| `RUST_TEST_THREADS` | Test-harness thread count (parallel by default; `1` = serial). |
+| `UZU_GATE6B_MIN_TOKS` | Minimum decode tok/s asserted by `gate6b_dflash2_greedy_parity_and_speed`. Default 75.0 on AC power; on battery (detected via `pmset -g batt`; undetected is treated as AC) the speed assertion is skipped (parity is still asserted) and the measured tok/s is printed. When set, the value is always asserted, on any power source. A non-numeric value panics. |
+| `UZU_GATE7_REQUIRE_SPEEDUP=1` | `gate7_prompt_lookup_greedy_parity_and_speed` asserts the prompt-lookup speedup; otherwise the speed is only printed. |
 
 ## Hermes Agent Setup
 

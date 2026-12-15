@@ -69,6 +69,11 @@ Execution rule: **Never advance past a phase until its verification gate passes 
 - [x] **WP-7:** A versioned Hermes configuration, executable dual-model launcher, Rocket E2E harness, and synchronized operator documentation are delivered.
 - **Gate WP-7:** PASSED — `cargo test -p cli hermes_e2e` (5 passed, 0 failed) and `bash -n scripts/run-m4-coder-server.sh` (exit 0).
 
+## Phase 7: Hardening (ADR-004 to ADR-011)
+- [x] Code-level hardening phases 1-7 are recorded in [DECISIONS.md](./DECISIONS.md): correctness (ADR-004), loader/server limits (ADR-005), memory lifecycle (ADR-006), ANE/grammar/DFlash edge cases (ADR-007), process-wide governor accounting (ADR-008), sidecar routing (ADR-009), prompt lookup (ADR-010), and server-side `stop`, SSE keep-alive, MoE load reservation, CI and launcher defaults (ADR-011).
+- [ ] **Hardware gate (pending):** run `scripts/verify-m4.sh` on the M4 Pro and record the result here (see [HARDWARE_VERIFICATION.md](./HARDWARE_VERIFICATION.md)); includes `gate7_prompt_lookup_greedy_parity_and_speed`.
+- Deferred (reasons in ADR-011): multi-turn ANE continuation, objc2 `exception` feature, mmap-to-pread, full zero-copy body parse.
+
 ---
 
 ## Live Progress Log
