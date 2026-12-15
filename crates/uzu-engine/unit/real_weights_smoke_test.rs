@@ -66,6 +66,17 @@ fn have_local_ollama_models() -> bool {
     Path::new(LFM3_MANIFEST).exists() && Path::new(QWEN4_MANIFEST).exists()
 }
 
+/// Reports a skipped real-weights test. Set `UZU_REQUIRE_REAL_WEIGHTS=1` to turn the skip into a failure.
+fn skip_or_fail(
+    test: &str,
+    reason: &str,
+) {
+    if std::env::var("UZU_REQUIRE_REAL_WEIGHTS").as_deref() == Ok("1") {
+        panic!("[{test}] required real weights are missing (UZU_REQUIRE_REAL_WEIGHTS=1): {reason}");
+    }
+    eprintln!("[{test}] skipped: {reason}");
+}
+
 fn cosine_similarity(
     a: &[f32],
     b: &[f32],
@@ -84,7 +95,7 @@ fn cosine_similarity(
 #[uzu_test]
 fn real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple() {
     if !have_local_ollama_models() {
-        eprintln!("[real_weights_check1] skipped: local /Users/Shared/ollama manifests not present");
+        skip_or_fail("real_weights_check1", "local /Users/Shared/ollama manifests not present");
         return;
     }
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -308,7 +319,7 @@ fn real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple() {
 #[uzu_test]
 fn real_weights_check3_effective_bandwidth_and_memory_governor() {
     if !have_local_ollama_models() {
-        eprintln!("[real_weights_check3] skipped: local /Users/Shared/ollama manifests not present");
+        skip_or_fail("real_weights_check3", "local /Users/Shared/ollama manifests not present");
         return;
     }
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,7 +636,7 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
 #[uzu_test]
 fn real_weights_lfm3_64_token_ollama_parity() {
     if !have_local_ollama_models() {
-        eprintln!("[lfm3_parity] skipped: local /Users/Shared/ollama manifests not present");
+        skip_or_fail("lfm3_parity", "local /Users/Shared/ollama manifests not present");
         return;
     }
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -696,7 +707,7 @@ fn real_weights_lfm3_64_token_ollama_parity() {
 #[uzu_test]
 fn real_weights_qwen4_64_token_ollama_parity() {
     if !have_local_ollama_models() {
-        eprintln!("[qwen4_parity] skipped: local /Users/Shared/ollama manifests not present");
+        skip_or_fail("qwen4_parity", "local /Users/Shared/ollama manifests not present");
         return;
     }
 
@@ -788,7 +799,7 @@ fn real_weights_qwen4_64_token_ollama_parity() {
 #[uzu_test]
 fn real_weights_qwen4_tg128_speed() {
     if !have_local_ollama_models() {
-        eprintln!("[qwen4_tg128] skipped: local /Users/Shared/ollama manifests not present");
+        skip_or_fail("qwen4_tg128", "local /Users/Shared/ollama manifests not present");
         return;
     }
 
@@ -854,7 +865,7 @@ fn real_weights_qwen4_tg128_speed() {
 #[uzu_test]
 fn gate5_dual_model_coresident_soak_test() {
     if !have_local_ollama_models() {
-        eprintln!("[gate5_soak] skipped: local /Users/Shared/ollama manifests not present");
+        skip_or_fail("gate5_soak", "local /Users/Shared/ollama manifests not present");
         return;
     }
 
@@ -1136,7 +1147,7 @@ fn gate5_dual_model_coresident_soak_test() {
 #[uzu_test]
 fn real_weights_qwen4_profile_1tok() {
     if !have_local_ollama_models() {
-        eprintln!("[qwen4_profile_1tok] skipped: local /Users/Shared/ollama manifests not present");
+        skip_or_fail("qwen4_profile_1tok", "local /Users/Shared/ollama manifests not present");
         return;
     }
 
@@ -1276,7 +1287,7 @@ fn real_weights_qwen4_profile_1tok() {
 fn gate6b_dflash2_greedy_parity_and_speed() {
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Path::new(QWEN4_MANIFEST).exists() || !Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
-        eprintln!("[gate6b] skipped: qwen4 base or dflash2 Ollama manifest not present");
+        skip_or_fail("gate6b", "qwen4 base or dflash2 Ollama manifest not present");
         return;
     }
 
@@ -1502,7 +1513,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
 #[uzu_test]
 fn gate6b_standalone_mtp_drafter_flag_test() {
     if !Path::new(QWEN4_MANIFEST).exists() {
-        eprintln!("[gate6b_mtp] skipped: qwen4 manifest not present");
+        skip_or_fail("gate6b_mtp", "qwen4 manifest not present");
         return;
     }
     let dir = std::env::temp_dir().join("uzu_gate6b_mtp_stub");
@@ -1623,7 +1634,7 @@ fn gate6c_ane_linear_1x1_microtest() {
 fn gate6c_ane_lfm3_parity_and_leak_test() {
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Path::new(LFM3_MANIFEST).exists() {
-        eprintln!("[gate6c] skipped: lfm3 manifest not present");
+        skip_or_fail("gate6c", "lfm3 manifest not present");
         return;
     }
     assert!(crate::backends::ane::is_available(), "Gate 6C requires dynamic ANE availability on Apple Silicon");
@@ -1772,7 +1783,7 @@ fn gate6c_ane_lfm3_parity_and_leak_test() {
 fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Path::new(LFM3_MANIFEST).exists() {
-        eprintln!("[gate6c_stream] skipped: LFM3 manifest not present");
+        skip_or_fail("gate6c_stream", "LFM3 manifest not present");
         return;
     }
     assert!(crate::backends::ane::is_available(), "live ANE parity requires Apple Neural Engine");
@@ -2265,7 +2276,7 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
 fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !have_local_ollama_models() {
-        eprintln!("[gate6c_concurrent] skipped: Qwen4 or LFM3 manifest missing");
+        skip_or_fail("gate6c_concurrent", "Qwen4 or LFM3 manifest missing");
         return;
     }
 
