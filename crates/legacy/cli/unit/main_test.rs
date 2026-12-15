@@ -25,3 +25,30 @@ fn max_body_mb_defaults_to_64_and_is_bounded() {
     assert!(max_body_mb(&["--max-body-mb", "4097"]).is_err());
     assert!(max_body_mb(&["--max-body-mb", "-1"]).is_err());
 }
+
+fn sidecar_routing(args: &[&str]) -> Result<Option<uzu_engine::engine::sidecar_routing::SidecarRoutingMode>, clap::Error> {
+    match parse(args)?.command {
+        Some(Commands::Server {
+            sidecar_routing,
+            ..
+        }) => Ok(sidecar_routing),
+        _ => unreachable!("server subcommand"),
+    }
+}
+
+#[test]
+fn sidecar_routing_flag_is_unset_by_default_and_parses_static_or_auto() {
+    use uzu_engine::engine::sidecar_routing::SidecarRoutingMode::{Auto, Static};
+    assert_eq!(sidecar_routing(&[]).unwrap(), None);
+    assert_eq!(sidecar_routing(&["--sidecar-routing", "static"]).unwrap(), Some(Static));
+    assert_eq!(sidecar_routing(&["--sidecar-routing", "auto"]).unwrap(), Some(Auto));
+    assert_eq!(sidecar_routing(&["--sidecar-routing", "AUTO"]).unwrap(), Some(Auto));
+    assert_eq!(sidecar_routing(&["--sidecar-routing=Static"]).unwrap(), Some(Static));
+}
+
+#[test]
+fn sidecar_routing_flag_rejects_unknown_values() {
+    assert!(sidecar_routing(&["--sidecar-routing", "fast"]).is_err());
+    assert!(sidecar_routing(&["--sidecar-routing", ""]).is_err());
+    assert!(sidecar_routing(&["--sidecar-routing"]).is_err());
+}

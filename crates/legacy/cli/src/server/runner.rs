@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use rocket::{Config, config::LogLevel, routes};
 use tokio::sync::Mutex;
+use uzu_engine::engine::sidecar_routing::{SidecarRoutingMode, set_sidecar_routing_mode, sidecar_routing_mode};
 use uzu::{
     engine::{Engine, EngineConfig},
     storage::DownloadPhase,
@@ -29,6 +30,28 @@ use crate::{
         log::{self, FileLogger, RequestLoggingFairing},
     },
 };
+
+/// Warning for `auto` routing when it cannot take effect: ANE not enabled, no separate sidecar model, or the
+/// sidecar loaded without an ANE prefill binding (e.g. built without the `ane` feature).
+fn sidecar_routing_warning(
+    mode: SidecarRoutingMode,
+    enable_ane_lfm3: bool,
+    has_sidecar: bool,
+    sidecar_ane_prefill: bool,
+) -> Option<&'static str> {
+    if mode != SidecarRoutingMode::Auto {
+        return None;
+    }
+    if !enable_ane_lfm3 {
+        Some("sidecar routing is `auto` but --enable-ane-lfm3 is not set; auto routing has no effect")
+    } else if !has_sidecar {
+        Some("sidecar routing is `auto` but no --sidecar-model is set; auto routing needs a separate sidecar model")
+    } else if !sidecar_ane_prefill {
+        Some("sidecar routing is `auto` but the sidecar has no ANE prefill binding (not built with the `ane` feature, or ANE unavailable); auto routing has no effect")
+    } else {
+        None
+    }
+}
 
 /// Opt-in hardening settings from the CLI; `Default` is the historical behaviour.
 pub struct HardeningOptions {
@@ -54,6 +77,7 @@ pub async fn run_server(
     sidecar_model: Option<String>,
     drafter_model: Option<String>,
     enable_ane_lfm3: bool,
+    sidecar_routing: Option<SidecarRoutingMode>,
     host: String,
     port: u16,
     prefix_cache: bool,
@@ -62,6 +86,12 @@ pub async fn run_server(
     measure_energy: bool,
     hardening: HardeningOptions,
 ) -> Result<()> {
+    // Must run before any engine or model is created. An explicit flag overrides UZU_SIDECAR_ROUTING.
+    if let Some(mode) = sidecar_routing {
+        set_sidecar_routing_mode(mode);
+    }
+    let effective_routing = sidecar_routing_mode();
+    tracing::info!(mode = effective_routing.as_str(), "sidecar prefill routing");
     let HardeningOptions {
         api_key,
         max_body_mb,
@@ -235,18 +265,31 @@ pub async fn run_server(
             let sidecar_thinking = ThinkingSupport::for_model(&sidecar_resolved);
             let sidecar_context_length = model_context_length(&engine, &sidecar_resolved).await;
             let sidecar_id = sidecar_resolved.identifier.clone();
+            let sidecar_path = sidecar_resolved.filesystem_path().map(PathBuf::from);
             let sidecar_session =
                 engine.chat(sidecar_resolved, chat_config).await.context("Failed to create sidecar chat session")?;
+            let sidecar_ane_prefill =
+                sidecar_path.as_deref().is_some_and(uzu::engine::bridge::UzuLlmBackend::has_ane_prefill);
             Some(ChatModelSession {
                 model_name: sidecar_id,
                 session: Arc::new(Mutex::new(sidecar_session)),
                 thinking_support: sidecar_thinking,
                 prefix_cache,
                 context_length: sidecar_context_length,
+                ane_prefill: sidecar_ane_prefill,
             })
         } else {
             None
         };
+        if let Some(warning) = sidecar_routing_warning(
+            effective_routing,
+            enable_ane_lfm3,
+            sidecar.is_some(),
+            sidecar.as_ref().is_some_and(|s| s.ane_prefill),
+        ) {
+            tracing::warn!("{warning}");
+            eprintln!("warning: {warning}");
+        }
         let governor = engine.shared_governor().await;
         let arbiter = governor.as_ref().map(|gov| gov.arbiter().clone());
         let state = ChatState {
@@ -256,13 +299,17 @@ pub async fn run_server(
                 thinking_support,
                 prefix_cache,
                 context_length: coder_context_length,
+                ane_prefill: false,
             },
             sidecar,
             arbiter,
             governor,
             tool_filter_cache: Arc::new(std::sync::Mutex::new(ToolOutputFilterCache::default())),
             episode_summary_cache: Arc::new(std::sync::Mutex::new(EpisodeSummaryCache::default())),
-            compactor: CompactorConfig::default(),
+            compactor: CompactorConfig {
+                sidecar_routing: effective_routing,
+                ..CompactorConfig::default()
+            },
             options: ChatOptions {
                 max_body_mb,
                 strict_openai_params,
@@ -355,4 +402,34 @@ async fn model_context_length(
     model: &uzu::types::model::Model,
 ) -> Option<u32> {
     engine.chat_model_info(model).await.ok().flatten().and_then(|info| info.context_length)
+}
+
+#[cfg(test)]
+mod tests {
+    use uzu_engine::engine::sidecar_routing::SidecarRoutingMode::{Auto, Static};
+
+    use super::sidecar_routing_warning;
+
+    #[test]
+    fn warns_when_auto_cannot_take_effect() {
+        let w = |mode, ane, sidecar, binding| sidecar_routing_warning(mode, ane, sidecar, binding);
+        assert!(w(Auto, false, true, true).is_some_and(|m| m.contains("--enable-ane-lfm3")));
+        assert!(w(Auto, true, false, false).is_some_and(|m| m.contains("--sidecar-model")));
+        assert!(w(Auto, true, true, false).is_some_and(|m| m.contains("no ANE prefill binding")));
+        assert_eq!(w(Auto, true, true, true), None);
+        for (ane, sidecar, binding) in [(false, false, false), (true, true, false), (true, true, true)] {
+            assert_eq!(w(Static, ane, sidecar, binding), None, "static never warns");
+        }
+    }
+
+    #[test]
+    fn compactor_config_carries_injected_mode_and_defaults_to_static() {
+        use crate::server::compactor::CompactorConfig;
+        assert_eq!(CompactorConfig::default().sidecar_routing, Static);
+        let config = CompactorConfig {
+            sidecar_routing: Auto,
+            ..CompactorConfig::default()
+        };
+        assert_eq!(config.sidecar_routing, Auto);
+    }
 }

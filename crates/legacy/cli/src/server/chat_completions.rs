@@ -72,6 +72,9 @@ pub struct ChatModelSession {
     pub prefix_cache: bool,
     /// Architectural context length of this model when known; bounds requested output tokens.
     pub context_length: Option<u32>,
+    /// Whether this model loaded with an ANE LFM3 prefill binding (always false without `--enable-ane-lfm3`,
+    /// the `ane` feature, or a successful ANE compile). Used only by `--sidecar-routing auto`.
+    pub ane_prefill: bool,
 }
 
 /// Opt-in server hardening knobs. `Default` is today's behaviour.

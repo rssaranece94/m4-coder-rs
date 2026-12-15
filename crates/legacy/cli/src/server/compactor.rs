@@ -15,9 +15,13 @@ use uzu::{
         session::chat::{ChatMessage, ChatReplyConfig},
     },
 };
-use uzu_engine::engine::{
-    governor::{GpuPriorityArbiter, MemoryGovernor},
-    radix_cache::build_session_state_compaction_prompt,
+use uzu_engine::{
+    backends::ane::{ANE_PREFILL_MIN_BATCH, prefill_max_tokens},
+    engine::{
+        governor::{GpuPriorityArbiter, MemoryGovernor, SidecarGpuGuard},
+        radix_cache::build_session_state_compaction_prompt,
+        sidecar_routing::SidecarRoutingMode,
+    },
 };
 
 use crate::server::{
@@ -77,6 +81,9 @@ impl EpisodeCompactionSession for ChatModelSession {
 pub struct CompactorConfig {
     pub tool_filter_threshold_tokens: usize,
     pub compaction_token_threshold: usize,
+    /// Effective sidecar routing mode, set once at startup from the engine global (injected so tests and the
+    /// acquire decision do not depend on process-wide state).
+    pub sidecar_routing: SidecarRoutingMode,
 }
 
 impl Default for CompactorConfig {
@@ -84,6 +91,7 @@ impl Default for CompactorConfig {
         Self {
             tool_filter_threshold_tokens: DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS,
             compaction_token_threshold: DEFAULT_COMPACTION_TOKEN_THRESHOLD,
+            sidecar_routing: SidecarRoutingMode::Static,
         }
     }
 }
@@ -385,14 +393,73 @@ fn tail_chars(
     }
 }
 
+/// Whether a compactor sidecar job must wait for active coder requests (`true`, today's behaviour) or may run
+/// now (`false`). It runs now only in [`SidecarRoutingMode::Auto`] while a coder is active, the sidecar has an
+/// ANE prefill binding, and the estimated prompt is comfortably inside the ANE window (so the prefill lands on
+/// the ANE and only the short decode shares the GPU). The upper bound keeps a 1/8 margin below `ane_max_tokens`
+/// because the estimate is approximate and the chat template adds tokens.
+pub fn compactor_should_wait_for_coder(
+    mode: SidecarRoutingMode,
+    coder_active: bool,
+    sidecar_has_ane: bool,
+    estimated_prompt_tokens: usize,
+    ane_max_tokens: u32,
+) -> bool {
+    let ane_max = ane_max_tokens as usize;
+    let upper = ane_max - ane_max / 8;
+    let likely_ane = (ANE_PREFILL_MIN_BATCH as usize..=upper).contains(&estimated_prompt_tokens);
+    !(mode == SidecarRoutingMode::Auto && coder_active && sidecar_has_ane && likely_ane)
+}
+
+/// Template/system tokens the chat template adds around a compactor prompt.
+const SIDECAR_TEMPLATE_TOKEN_MARGIN: usize = 128;
+
+/// Conservative upper bound on the sidecar prompt's token count for the ANE window check. Code, logs and JSON
+/// tokenize at ~2.5-3.3 chars/token, so this assumes 2.5 chars/token (rounded up) plus a fixed template margin,
+/// unlike [`estimate_token_count`] (chars/4) which undershoots for such text.
+fn sidecar_prompt_token_bound(prompt: &str) -> usize {
+    prompt.len().div_ceil(5) * 2 + SIDECAR_TEMPLATE_TOKEN_MARGIN
+}
+
+/// Acquires the sidecar lane for a compactor job. Waits for active coders (today's behaviour) unless
+/// `mode` is Auto, a coder is active, the sidecar has an ANE binding, and the prompt surely fits the ANE
+/// window, in which case it takes a concurrent lane immediately. The ANE cap is only read in that case.
+async fn acquire_sidecar_for_compaction(
+    arbiter: &GpuPriorityArbiter,
+    mode: SidecarRoutingMode,
+    sidecar_has_ane: bool,
+    prompt: &str,
+) -> SidecarGpuGuard {
+    acquire_sidecar_for_compaction_with_cap(arbiter, mode, sidecar_has_ane, prompt, prefill_max_tokens).await
+}
+
+/// `ane_max_tokens` is only called on the Auto run-now candidate path, so Static mode never reads the ANE cap.
+async fn acquire_sidecar_for_compaction_with_cap(
+    arbiter: &GpuPriorityArbiter,
+    mode: SidecarRoutingMode,
+    sidecar_has_ane: bool,
+    prompt: &str,
+    ane_max_tokens: impl FnOnce() -> u32,
+) -> SidecarGpuGuard {
+    let candidate = mode == SidecarRoutingMode::Auto && sidecar_has_ane && arbiter.active_coder_count() > 0;
+    if candidate
+        && !compactor_should_wait_for_coder(mode, true, true, sidecar_prompt_token_bound(prompt), ane_max_tokens())
+    {
+        tracing::info!("compactor sidecar job running now: ANE prefill while the coder is active (auto routing)");
+        return arbiter.acquire_sidecar_concurrent();
+    }
+    arbiter.acquire_sidecar_async().await
+}
+
 async fn run_sidecar_prompt(
     sidecar: &ChatModelSession,
     arbiter: Option<&GpuPriorityArbiter>,
+    mode: SidecarRoutingMode,
     prompt: String,
     token_limit: u32,
 ) -> Option<String> {
     let _sidecar_guard = match arbiter {
-        Some(arb) => Some(arb.acquire_sidecar_async().await),
+        Some(arb) => Some(acquire_sidecar_for_compaction(arb, mode, sidecar.ane_prefill, &prompt).await),
         None => None,
     };
     let session: &AsyncMutex<ChatSession> = &sidecar.session;
@@ -472,7 +539,7 @@ async fn maybe_filter_tool_outputs_at(
         } else {
             let prompt = build_tool_filter_prompt(&raw_text);
             let generated = match sidecar {
-                Some(sc) => run_sidecar_prompt(sc, arbiter, prompt, 512).await,
+                Some(sc) => run_sidecar_prompt(sc, arbiter, config.sidecar_routing, prompt, 512).await,
                 None => None,
             };
             match generated {
@@ -689,7 +756,7 @@ async fn maybe_compact_episodes_with_control(
     };
     let episodes_text = format_episodes_for_summary(middle);
     let prompt = build_fenced_compaction_prompt(&episodes_text);
-    let Some(summary) = run_sidecar_prompt(sidecar, arbiter, prompt, 768).await else {
+    let Some(summary) = run_sidecar_prompt(sidecar, arbiter, config.sidecar_routing, prompt, 768).await else {
         tracing::warn!("skipping episode compaction: lfm3-sidecar produced no summary");
         return unchanged;
     };
@@ -748,6 +815,100 @@ mod tests {
     use uzu_engine::engine::governor::{MemoryGovernorConfig, ModelRole};
 
     use super::*;
+
+    #[test]
+    fn compactor_waits_for_coder_unless_auto_with_ane_and_eligible_prompt() {
+        use SidecarRoutingMode::{Auto, Static};
+        const MAX: u32 = 4096;
+        let wait = |mode, coder, ane, tokens| compactor_should_wait_for_coder(mode, coder, ane, tokens, MAX);
+        // Today's behaviour: Static always waits, whatever else is true.
+        for coder in [false, true] {
+            for ane in [false, true] {
+                assert!(wait(Static, coder, ane, 1_000), "static coder={coder} ane={ane}");
+            }
+        }
+        // Auto runs now only when every condition holds.
+        assert!(!wait(Auto, true, true, 1_000));
+        assert!(wait(Auto, false, true, 1_000), "no coder active: nothing to bypass");
+        assert!(wait(Auto, true, false, 1_000), "no ANE binding: ANE would not be used");
+    }
+
+    #[test]
+    fn conservative_bound_covers_code_and_log_text() {
+        use SidecarRoutingMode::Auto;
+        // ~2.7 chars/token, like cargo logs / JSON / code: 13_500 chars is about 5_000 real tokens, above the
+        // 4096 ANE cap, but the chars/4 estimate says ~3_375 and would have been accepted.
+        let line = "error[E0599]: no method named `x` found --> src/a.rs:12:5 | 12 | v.x() |\n";
+        let log: String = line.repeat(13_500 / line.len() + 1);
+        assert!(estimate_token_count(&log) < 3_584, "old estimate would have accepted this prompt");
+        assert!(sidecar_prompt_token_bound(&log) > 4_096);
+        assert!(compactor_should_wait_for_coder(Auto, true, true, sidecar_prompt_token_bound(&log), 4096));
+        // The bound never undershoots chars/2.5 and includes the template overhead.
+        assert!(sidecar_prompt_token_bound(&log) >= log.len() * 2 / 5 + SIDECAR_TEMPLATE_TOKEN_MARGIN);
+        // A genuinely small prompt still fits the ANE window.
+        let small = line.repeat(20);
+        assert!(!compactor_should_wait_for_coder(Auto, true, true, sidecar_prompt_token_bound(&small), 4096));
+    }
+
+    #[tokio::test]
+    async fn static_mode_with_coder_and_ane_still_waits_for_coder() {
+        let arbiter = GpuPriorityArbiter::new();
+        let coder = arbiter.acquire_coder();
+        let wait = acquire_sidecar_for_compaction(&arbiter, SidecarRoutingMode::Static, true, "short prompt");
+        assert!(tokio::time::timeout(Duration::from_millis(150), wait).await.is_err(), "must block while coder active");
+        let wait = acquire_sidecar_for_compaction(&arbiter, SidecarRoutingMode::Static, true, "short prompt");
+        let (guard, ()) = tokio::join!(
+            async { tokio::time::timeout(Duration::from_secs(5), wait).await.expect("unblocked after coder drop") },
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(coder);
+            }
+        );
+        drop(guard);
+        assert_eq!(arbiter.active_sidecar_gpu_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_with_coder_ane_and_eligible_prompt_does_not_wait() {
+        let arbiter = GpuPriorityArbiter::new();
+        let _coder = arbiter.acquire_coder();
+        let guard = tokio::time::timeout(
+            Duration::from_millis(500),
+            acquire_sidecar_for_compaction_with_cap(&arbiter, SidecarRoutingMode::Auto, true, &"x".repeat(2_000), || 4096),
+        )
+        .await
+        .expect("auto + eligible prompt must proceed while the coder is active");
+        assert_eq!(arbiter.active_sidecar_gpu_count(), 1);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_still_waits_without_ane_or_for_oversized_prompts() {
+        let arbiter = GpuPriorityArbiter::new();
+        let _coder = arbiter.acquire_coder();
+        let no_ane = acquire_sidecar_for_compaction(&arbiter, SidecarRoutingMode::Auto, false, "short prompt");
+        assert!(tokio::time::timeout(Duration::from_millis(150), no_ane).await.is_err());
+        let huge = "y".repeat(48_000);
+        let oversized = acquire_sidecar_for_compaction(&arbiter, SidecarRoutingMode::Auto, true, &huge);
+        assert!(tokio::time::timeout(Duration::from_millis(150), oversized).await.is_err());
+    }
+
+    #[test]
+    fn compactor_ane_window_has_min_and_safety_margin() {
+        use SidecarRoutingMode::Auto;
+        let wait = |tokens, max| compactor_should_wait_for_coder(Auto, true, true, tokens, max);
+        assert!(wait(31, 4096), "below ANE minimum of 32");
+        assert!(!wait(32, 4096));
+        assert!(!wait(3_584, 4096), "4096 - 4096/8 is the last accepted estimate");
+        assert!(wait(3_585, 4096), "inside the safety margin of the ANE cap");
+        assert!(wait(4_096, 4096));
+        assert!(wait(20_000, 4096));
+        assert!(wait(0, 4096));
+        // Env-lowered cap shrinks the window; a degenerate cap never underflows.
+        assert!(!wait(500, 600));
+        assert!(wait(600, 600));
+        assert!(wait(100, 0));
+    }
 
     #[test]
     fn tool_output_filter_cache_keeps_hot_hits_across_capacity_insertions() {
@@ -1038,6 +1199,7 @@ mod tests {
                 thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
                 prefix_cache: true,
                 context_length: None,
+                ane_prefill: false,
             },
             calls,
             prompts,
@@ -1063,6 +1225,7 @@ mod tests {
         CompactorConfig {
             tool_filter_threshold_tokens: usize::MAX,
             compaction_token_threshold: threshold,
+            sidecar_routing: SidecarRoutingMode::Static,
         }
     }
 

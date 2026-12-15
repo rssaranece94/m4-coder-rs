@@ -47,6 +47,12 @@ enum Commands {
         /// Enable the optional dynamic Apple Neural Engine coprocessor for LFM3 batched prefill (`B >= 32`).
         #[arg(long = "enable-ane-lfm3", action = clap::ArgAction::SetTrue)]
         enable_ane_lfm3: bool,
+        /// Sidecar prefill routing, `static` (default) or `auto`. Only matters with `--enable-ane-lfm3` and a
+        /// separate `--sidecar-model` that gets an ANE binding. `auto`: sidecar prefill runs on ANE while a coder
+        /// request is active and on Metal otherwise; tool-output filter jobs that fit the ANE window run
+        /// immediately instead of waiting for the coder (episode summaries still wait). Overrides UZU_SIDECAR_ROUTING.
+        #[arg(long = "sidecar-routing", value_name = "static|auto", value_parser = parse_sidecar_routing_arg)]
+        sidecar_routing: Option<uzu_engine::engine::sidecar_routing::SidecarRoutingMode>,
         #[arg(long, default_value_t = 8000)]
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
@@ -100,6 +106,13 @@ async fn main() -> Result<()> {
     run(cli).await
 }
 
+fn parse_sidecar_routing_arg(raw: &str) -> Result<uzu_engine::engine::sidecar_routing::SidecarRoutingMode, String> {
+    match uzu_engine::engine::sidecar_routing::parse_sidecar_routing(Some(raw)) {
+        (mode, None) if !raw.trim().is_empty() => Ok(mode),
+        _ => Err(format!("invalid sidecar routing {raw:?}; expected `static` or `auto`")),
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Commands::ListModels) => interactive::run_list_models().await?,
@@ -108,6 +121,7 @@ async fn run(cli: Cli) -> Result<()> {
             sidecar_model,
             drafter_model,
             enable_ane_lfm3,
+            sidecar_routing,
             port,
             host,
             prefix_cache,
@@ -130,6 +144,7 @@ async fn run(cli: Cli) -> Result<()> {
                 sidecar_model,
                 drafter_model,
                 enable_ane_lfm3,
+                sidecar_routing,
                 host,
                 port,
                 prefix_cache || !no_prefix_cache,

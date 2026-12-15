@@ -80,6 +80,7 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
             .load_language_model_with_options(&model_path, drafter_path.as_deref(), enable_ane_lfm3)
             .await
             .map_err(|err| err.to_string())?;
+        crate::engine::bridge::backend::record_ane_lfm3_binding(&model_path, model.has_ane_lfm3());
 
         let generation_config = model.generation_config();
         let stop_token_ids: Vec<i32> = generation_config.stop_token_ids.iter().map(|id| *id as i32).collect();

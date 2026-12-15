@@ -76,6 +76,7 @@ The launcher checks `iogpu.wired_limit_mb`, warns when it is still `0`, and star
 | `--max-body-mb <N>` | `64` | Request body limit (1–4096 MiB). |
 | `--strict-openai-params` | off | Reject `n != 1` and non-empty `stop` with 400 instead of ignoring them. |
 | `--max-queued-requests <N>` | unlimited | Return 429 when more than N coder requests are waiting. |
+| `--sidecar-routing <static\|auto>` / `UZU_SIDECAR_ROUTING` | `static` | Only matters with `--enable-ane-lfm3` and a separate `--sidecar-model` that gets an ANE binding (needs the `ane` build feature). `static`: sidecar prefill uses the ANE whenever eligible. `auto`: sidecar prefill uses the ANE while a coder request is active and Metal otherwise (ANE is ~5x slower than Metal); tool-output filter jobs whose prompt fits the ANE window run immediately instead of waiting for the coder (with the default 4096-token cap that is only tool outputs of roughly 8.0–8.2k characters, because the size check is deliberately conservative), while larger filter inputs and episode summaries still wait. The flag overrides the env var; an invalid env value warns and uses `static`. |
 
 A warning is logged when `--host` is not loopback and no API key is set.
 

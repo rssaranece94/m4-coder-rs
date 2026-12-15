@@ -36,6 +36,22 @@ type EngineCellMap = Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>;
 static SHARED_ENGINES: OnceLock<EngineCellMap> = OnceLock::new();
 static DRAFTER_OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
 static ANE_LFM3_OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+/// Models whose load actually produced an ANE LFM3 prefill binding (requires the `ane` feature, macOS and a
+/// successful ANE compile), keyed by model path.
+static ANE_LFM3_BINDINGS: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+
+/// Records whether the loaded model at `model_path` has an ANE LFM3 prefill binding.
+pub(crate) fn record_ane_lfm3_binding(
+    model_path: &Path,
+    has_binding: bool,
+) {
+    let map = ANE_LFM3_BINDINGS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    if let Ok(canon) = model_path.canonicalize() {
+        guard.insert(canon, has_binding);
+    }
+    guard.insert(model_path.to_path_buf(), has_binding);
+}
 
 pub(crate) fn drafter_for_model(model_path: &Path) -> Option<PathBuf> {
     let map = DRAFTER_OVERRIDES.get()?.lock();
@@ -57,6 +73,20 @@ pub(crate) fn ane_lfm3_for_model(model_path: &Path) -> bool {
 }
 
 impl UzuLlmBackend {
+    /// Returns whether the loaded model at `model_path` has an ANE LFM3 prefill binding. `false` for models
+    /// that were never loaded through this backend, or when ANE is disabled/unavailable.
+    pub fn has_ane_prefill(model_path: &Path) -> bool {
+        let Some(map) = ANE_LFM3_BINDINGS.get() else {
+            return false;
+        };
+        let guard = map.lock();
+        guard
+            .get(model_path)
+            .copied()
+            .or_else(|| model_path.canonicalize().ok().and_then(|canon| guard.get(&canon).copied()))
+            .unwrap_or(false)
+    }
+
     /// Registers `--enable-ane-lfm3` for `model_path` so LFM3 batched prefill (`B >= 32`) routes through ANE.
     pub fn set_enable_ane_lfm3(
         model_path: PathBuf,
@@ -333,5 +363,27 @@ mod tests {
             .expect("shutdown probe failed");
         assert_eq!(upgraded, 0, "engine must be dropped after shutdown_shared_engines");
         assert_eq!(fresh, 1, "a new shared_engine call must build a fresh engine");
+    }
+}
+
+#[cfg(test)]
+mod ane_prefill_registry_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::UzuLlmBackend;
+
+    #[test]
+    fn unknown_model_has_no_ane_prefill() {
+        assert!(!UzuLlmBackend::has_ane_prefill(Path::new("/nonexistent/never-loaded-model")));
+    }
+
+    #[test]
+    fn recorded_binding_presence_is_reported_per_model() {
+        let with = PathBuf::from("/nonexistent/registry-test-with-ane");
+        let without = PathBuf::from("/nonexistent/registry-test-without-ane");
+        super::record_ane_lfm3_binding(&with, true);
+        super::record_ane_lfm3_binding(&without, false);
+        assert!(UzuLlmBackend::has_ane_prefill(&with));
+        assert!(!UzuLlmBackend::has_ane_prefill(&without));
     }
 }

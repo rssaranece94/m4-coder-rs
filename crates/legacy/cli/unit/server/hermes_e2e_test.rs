@@ -270,6 +270,7 @@ async fn test_chat_state() -> (ChatState, ScriptedCounters, ScriptedCounters) {
                 },
                 prefix_cache: true,
                 context_length: None,
+                ane_prefill: false,
             },
             sidecar: Some(ChatModelSession {
                 model_name: "lfm3-test".to_string(),
@@ -277,6 +278,7 @@ async fn test_chat_state() -> (ChatState, ScriptedCounters, ScriptedCounters) {
                 thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
                 prefix_cache: true,
                 context_length: None,
+                ane_prefill: false,
             }),
             arbiter: None,
             governor: None,
