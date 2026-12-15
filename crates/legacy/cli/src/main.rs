@@ -53,6 +53,12 @@ enum Commands {
         /// immediately instead of waiting for the coder (episode summaries still wait). Overrides UZU_SIDECAR_ROUTING.
         #[arg(long = "sidecar-routing", value_name = "static|auto", value_parser = parse_sidecar_routing_arg)]
         sidecar_routing: Option<uzu_engine::engine::sidecar_routing::SidecarRoutingMode>,
+        /// Copy-from-context drafting (default off): when the latest tokens repeat an earlier span of the context,
+        /// propose that span's continuation instead of the DFlash draft for that pass. Only has an effect with
+        /// `--drafter-model` (a DFlash speculator). `--prompt-lookup` enables, `--prompt-lookup=false` disables;
+        /// overrides UZU_PROMPT_LOOKUP (tuning: UZU_PROMPT_LOOKUP_{MIN_NGRAM,MAX_NGRAM,MIN_DRAFT}).
+        #[arg(long = "prompt-lookup", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        prompt_lookup: Option<bool>,
         #[arg(long, default_value_t = 8000)]
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
@@ -122,6 +128,7 @@ async fn run(cli: Cli) -> Result<()> {
             drafter_model,
             enable_ane_lfm3,
             sidecar_routing,
+            prompt_lookup,
             port,
             host,
             prefix_cache,
@@ -145,6 +152,7 @@ async fn run(cli: Cli) -> Result<()> {
                 drafter_model,
                 enable_ane_lfm3,
                 sidecar_routing,
+                prompt_lookup,
                 host,
                 port,
                 prefix_cache || !no_prefix_cache,

@@ -9,7 +9,10 @@ use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use rocket::{Config, config::LogLevel, routes};
 use tokio::sync::Mutex;
-use uzu_engine::engine::sidecar_routing::{SidecarRoutingMode, set_sidecar_routing_mode, sidecar_routing_mode};
+use uzu_engine::engine::{
+    prompt_lookup_config::{PromptLookupConfig, prompt_lookup_config, set_prompt_lookup_config},
+    sidecar_routing::{SidecarRoutingMode, set_sidecar_routing_mode, sidecar_routing_mode},
+};
 use uzu::{
     engine::{Engine, EngineConfig},
     storage::DownloadPhase,
@@ -53,6 +56,26 @@ fn sidecar_routing_warning(
     }
 }
 
+/// `--prompt-lookup[=BOOL]` overrides the enabled bit of the env-derived config; `None` keeps the env value.
+fn apply_prompt_lookup_flag(
+    flag: Option<bool>,
+    from_env: PromptLookupConfig,
+) -> PromptLookupConfig {
+    PromptLookupConfig {
+        enabled: flag.unwrap_or(from_env.enabled),
+        ..from_env
+    }
+}
+
+/// Prompt lookup replaces DFlash drafts, so it does nothing without a drafter model.
+fn prompt_lookup_warning(
+    config: &PromptLookupConfig,
+    has_drafter: bool,
+) -> Option<&'static str> {
+    (config.enabled && !has_drafter)
+        .then_some("prompt lookup is enabled but no --drafter-model is set; it only replaces DFlash drafts and has no effect")
+}
+
 /// Opt-in hardening settings from the CLI; `Default` is the historical behaviour.
 pub struct HardeningOptions {
     pub api_key: Option<String>,
@@ -78,6 +101,7 @@ pub async fn run_server(
     drafter_model: Option<String>,
     enable_ane_lfm3: bool,
     sidecar_routing: Option<SidecarRoutingMode>,
+    prompt_lookup: Option<bool>,
     host: String,
     port: u16,
     prefix_cache: bool,
@@ -92,6 +116,14 @@ pub async fn run_server(
     }
     let effective_routing = sidecar_routing_mode();
     tracing::info!(mode = effective_routing.as_str(), "sidecar prefill routing");
+    // Also before any model is created. An explicit flag overrides UZU_PROMPT_LOOKUP (tuning stays env-driven).
+    let lookup_config = apply_prompt_lookup_flag(prompt_lookup, prompt_lookup_config());
+    set_prompt_lookup_config(lookup_config);
+    tracing::info!("{}", lookup_config.describe());
+    if let Some(warning) = prompt_lookup_warning(&lookup_config, drafter_model.is_some()) {
+        tracing::warn!("{warning}");
+        eprintln!("warning: {warning}");
+    }
     let HardeningOptions {
         api_key,
         max_body_mb,
@@ -408,7 +440,31 @@ async fn model_context_length(
 mod tests {
     use uzu_engine::engine::sidecar_routing::SidecarRoutingMode::{Auto, Static};
 
-    use super::sidecar_routing_warning;
+    use uzu_engine::engine::prompt_lookup_config::PromptLookupConfig;
+
+    use super::{apply_prompt_lookup_flag, prompt_lookup_warning, sidecar_routing_warning};
+
+    #[test]
+    fn prompt_lookup_flag_overrides_env_and_warns_without_drafter() {
+        let off = PromptLookupConfig::default();
+        let on = PromptLookupConfig {
+            enabled: true,
+            ..off
+        };
+        assert_eq!(apply_prompt_lookup_flag(None, off), off);
+        assert_eq!(apply_prompt_lookup_flag(None, on), on);
+        assert_eq!(apply_prompt_lookup_flag(Some(true), off), on);
+        assert_eq!(apply_prompt_lookup_flag(Some(false), on), off);
+        // Tuning from env survives the flag.
+        let tuned = PromptLookupConfig {
+            min_ngram: 5,
+            ..off
+        };
+        assert_eq!(apply_prompt_lookup_flag(Some(true), tuned).min_ngram, 5);
+        assert!(prompt_lookup_warning(&on, false).is_some_and(|m| m.contains("--drafter-model")));
+        assert_eq!(prompt_lookup_warning(&on, true), None);
+        assert_eq!(prompt_lookup_warning(&off, false), None);
+    }
 
     #[test]
     fn warns_when_auto_cannot_take_effect() {

@@ -52,3 +52,24 @@ fn sidecar_routing_flag_rejects_unknown_values() {
     assert!(sidecar_routing(&["--sidecar-routing", ""]).is_err());
     assert!(sidecar_routing(&["--sidecar-routing"]).is_err());
 }
+
+fn prompt_lookup(args: &[&str]) -> Result<Option<bool>, clap::Error> {
+    match parse(args)?.command {
+        Some(Commands::Server {
+            prompt_lookup,
+            ..
+        }) => Ok(prompt_lookup),
+        _ => unreachable!("server subcommand"),
+    }
+}
+
+#[test]
+fn prompt_lookup_flag_is_unset_by_default_and_parses_bare_or_explicit() {
+    assert_eq!(prompt_lookup(&[]).unwrap(), None);
+    assert_eq!(prompt_lookup(&["--prompt-lookup"]).unwrap(), Some(true));
+    assert_eq!(prompt_lookup(&["--prompt-lookup=true"]).unwrap(), Some(true));
+    assert_eq!(prompt_lookup(&["--prompt-lookup=false"]).unwrap(), Some(false));
+    // A bare flag followed by another flag does not swallow it.
+    assert_eq!(prompt_lookup(&["--prompt-lookup", "--port", "9000"]).unwrap(), Some(true));
+    assert!(prompt_lookup(&["--prompt-lookup=maybe"]).is_err());
+}

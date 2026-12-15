@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use uzu::types::session::chat::ChatReplyStats;
+use uzu::types::session::chat::{ChatReplySpeculatorStats, ChatReplyStats};
 
 /// Per-request tracing: one event when the request arrives, one when it ends,
 /// correlated by a short tag derived from the request id.
@@ -62,6 +62,9 @@ impl RequestLog {
                     "spec {:.2} tok/pass ({} passes)",
                     speculator.tokens_per_forward_pass, speculator.num_decode_forward_passes
                 ));
+                if let Some(lookup) = lookup_summary(speculator) {
+                    parts.push(lookup);
+                }
             }
         }
         parts.extend(notes);
@@ -73,5 +76,35 @@ impl RequestLog {
         error: &str,
     ) {
         tracing::info!("failed in {:.2}s: {error}", self.started.elapsed().as_secs_f64());
+    }
+}
+
+/// `lookup N passes, A/P draft tokens accepted (R%)`, only when the prompt-lookup drafter ran at all.
+fn lookup_summary(speculator: &ChatReplySpeculatorStats) -> Option<String> {
+    if speculator.num_lookup_passes == 0 {
+        return None;
+    }
+    let proposed = speculator.num_lookup_tokens_proposed;
+    let accepted = speculator.num_lookup_tokens_accepted;
+    let rate = if proposed > 0 {
+        format!("{:.0}%", 100.0 * f64::from(accepted) / f64::from(proposed))
+    } else {
+        "-".to_string()
+    };
+    Some(format!("lookup {} passes, {accepted}/{proposed} draft tokens accepted ({rate})", speculator.num_lookup_passes))
+}
+
+#[cfg(test)]
+mod lookup_summary_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_summary_is_hidden_when_zero_and_formatted_otherwise() {
+        let mut stats = ChatReplySpeculatorStats::default();
+        assert_eq!(lookup_summary(&stats), None);
+        stats.num_lookup_passes = 4;
+        stats.num_lookup_tokens_proposed = 20;
+        stats.num_lookup_tokens_accepted = 15;
+        assert_eq!(lookup_summary(&stats).unwrap(), "lookup 4 passes, 15/20 draft tokens accepted (75%)");
     }
 }
