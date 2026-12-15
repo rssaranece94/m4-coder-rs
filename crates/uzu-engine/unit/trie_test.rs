@@ -4,7 +4,7 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::common::gpu_types::trie::TrieNode as GpuTrieNode,
     engine::language_model::grammar::{Grammar, GrammarConfig},
-    trie::fill_bitmasks,
+    trie::{accept, fill_bitmasks},
 };
 
 fn linearized_tree(
@@ -112,4 +112,68 @@ fn fill_bitmasks_leaves_masks_full_before_trigger() {
     assert!(!fill_bitmasks(&nodes, &token_ids, &mut masks, 9, &mut grammar));
 
     assert_eq!(masks, vec![u32::MAX; 3]);
+}
+
+/// Root 10 -> 11 -> 12 -> 13 chain padded with two rows (as a DFlash/lookup chain of budget 6).
+fn chain_with_padding() -> (Vec<GpuTrieNode>, Vec<u32>) {
+    let (nodes, tokens) = linearized_tree(&[(10, 0, 3), (11, 1, 3), (12, 2, 3), (13, 3, 3)], 2);
+    (nodes, tokens.into_iter().map(|t| t as u32).collect())
+}
+
+#[uzu_test]
+fn accept_takes_a_full_chain_and_the_bonus_token() {
+    let (nodes, inputs) = chain_with_padding();
+    // The target agrees with every drafted token and samples 99 after the last one.
+    let outputs = [11, 12, 13, 99, 0, 0];
+    let (indices, input_ids, output_ids) = accept(&nodes, &outputs, &inputs, None).unwrap();
+    assert_eq!(&*indices, &[0, 1, 2, 3]);
+    assert_eq!(&*input_ids, &[10, 11, 12, 13]);
+    assert_eq!(&*output_ids, &[11, 12, 13, 99]);
+}
+
+#[uzu_test]
+fn accept_stops_at_the_first_disagreement() {
+    let (nodes, inputs) = chain_with_padding();
+    // Row 1 samples 50 instead of the drafted 12: rows 0 and 1 are accepted, 50 is the bonus token.
+    let outputs = [11, 50, 13, 99, 0, 0];
+    let (indices, input_ids, output_ids) = accept(&nodes, &outputs, &inputs, None).unwrap();
+    assert_eq!(&*indices, &[0, 1]);
+    assert_eq!(&*input_ids, &[10, 11]);
+    assert_eq!(&*output_ids, &[11, 50]);
+}
+
+#[uzu_test]
+fn accept_diverging_at_the_root_accepts_only_the_root() {
+    let (nodes, inputs) = chain_with_padding();
+    let outputs = [77, 12, 13, 99, 0, 0];
+    let (indices, input_ids, output_ids) = accept(&nodes, &outputs, &inputs, None).unwrap();
+    assert_eq!(&*indices, &[0]);
+    assert_eq!(&*input_ids, &[10]);
+    assert_eq!(&*output_ids, &[77]);
+}
+
+#[uzu_test]
+fn accept_never_walks_into_padding_rows() {
+    let (nodes, inputs) = chain_with_padding();
+    // The last real row samples 0, which equals the padding rows' input token (0): they must still be ignored.
+    let outputs = [11, 12, 13, 0, 0, 0];
+    let (indices, _, output_ids) = accept(&nodes, &outputs, &inputs, None).unwrap();
+    assert_eq!(&*indices, &[0, 1, 2, 3]);
+    assert_eq!(&*output_ids, &[11, 12, 13, 0]);
+    // A short chain (root + 1 draft) inside a larger padded batch.
+    let (nodes, tokens) = linearized_tree(&[(10, 0, 1), (11, 1, 1)], 4);
+    let inputs: Vec<u32> = tokens.into_iter().map(|t| t as u32).collect();
+    let (indices, _, output_ids) = accept(&nodes, &[11, 0, 0, 0, 0, 0], &inputs, None).unwrap();
+    assert_eq!(&*indices, &[0, 1]);
+    assert_eq!(&*output_ids, &[11, 0]);
+}
+
+#[uzu_test]
+fn accept_picks_the_matching_child_in_a_branching_tree() {
+    // 10 -> {11 -> 12, 20 -> 21}
+    let (nodes, tokens) = linearized_tree(&[(10, 0, 4), (11, 1, 2), (12, 2, 2), (20, 1, 4), (21, 2, 4)], 0);
+    let inputs: Vec<u32> = tokens.into_iter().map(|t| t as u32).collect();
+    let (indices, _, output_ids) = accept(&nodes, &[20, 0, 0, 21, 5], &inputs, None).unwrap();
+    assert_eq!(&*indices, &[0, 3, 4]);
+    assert_eq!(&*output_ids, &[20, 21, 5]);
 }

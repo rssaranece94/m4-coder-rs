@@ -1,0 +1,395 @@
+//! Prompt-lookup ("copy from context") drafter.
+//!
+//! On file rewrites and code edits the model often re-emits spans that are already in the context. This drafter
+//! finds the longest earlier occurrence of the most recent tokens and proposes the tokens that followed it as a
+//! chain, which the normal tree-verify pass checks in one step. It is CPU-only and deterministic; the verifier
+//! samples its own token at every row, so a wrong draft only costs the rows it occupied, never correctness.
+//!
+//! Index: every window of `min_ngram` tokens is hashed; `head` maps the hash to the most recent end position and
+//! `prev` links each position to the previous one with the same hash (a per-hash singly linked list). A query is
+//! one hash lookup plus a bounded walk of that list; candidates are verified against the real tokens (so hash
+//! collisions and stale entries can never yield a wrong draft) and the match is extended backwards up to
+//! `max_ngram`. The index is maintained incrementally: [`PromptLookup::propose`] only hashes tokens appended since
+//! the last call, and unwinds entries when the history was truncated or rewritten.
+
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+};
+
+use crate::{
+    backends::common::gpu_types::trie::TrieNode, encodable_block::sampling::PRng,
+    engine::prompt_lookup_config::PromptLookupConfig,
+};
+
+const NONE: u32 = u32::MAX;
+/// Candidates examined per query. Bounds the worst case on highly repetitive text.
+const MAX_CANDIDATES: usize = 256;
+/// Tail length compared to detect that the history changed under the index (see `sync`).
+const TAIL_CHECK: usize = 32;
+
+/// `head` keys are already well-mixed hashes, so hashing them again would be wasted work.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(
+        &mut self,
+        bytes: &[u8],
+    ) {
+        for &byte in bytes {
+            self.0 = (self.0 << 8) | byte as u64;
+        }
+    }
+
+    fn write_u64(
+        &mut self,
+        value: u64,
+    ) {
+        self.0 = value;
+    }
+}
+
+fn window_hash(window: &[u64]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &token in window {
+        hash = (hash.rotate_left(5) ^ token).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    hash ^ (hash >> 29)
+}
+
+pub struct PromptLookup {
+    config: PromptLookupConfig,
+    /// The tokens that are indexed. Lets the index unwind itself when the history shrinks.
+    mirror: Vec<u64>,
+    /// Window hash -> most recent end position (index of the window's last token).
+    head: HashMap<u64, u32, BuildHasherDefault<IdentityHasher>>,
+    /// `prev[end]` = the previous end position with the same window hash, or `NONE`. One entry per mirrored token.
+    prev: Vec<u32>,
+}
+
+impl PromptLookup {
+    pub fn new(config: PromptLookupConfig) -> Self {
+        Self {
+            config: config.sanitized(),
+            mirror: Vec::new(),
+            head: HashMap::default(),
+            prev: Vec::new(),
+        }
+    }
+
+    /// Proposes up to `max_draft` tokens that follow the longest earlier occurrence (ties: most recent) of the
+    /// last tokens of `tokens`. The returned tokens come AFTER `tokens.last()` (it is not repeated). Returns an empty vec when there is no match of at least `min_ngram` tokens or fewer than
+    /// `min_draft_tokens` tokens can be proposed.
+    ///
+    /// `tokens` must be the full history; the call is incremental in the usual append-only case.
+    #[allow(dead_code)] // convenience wrapper over `propose_match`, used by tests
+    pub fn propose(
+        &mut self,
+        tokens: &[u64],
+        max_draft: usize,
+    ) -> Vec<u64> {
+        self.propose_match(tokens, max_draft).map(|(draft, _)| draft).unwrap_or_default()
+    }
+
+    /// Like [`Self::propose`], but also returns the length of the suffix match the draft follows (at most
+    /// `max_ngram`), so callers can gate on match quality. `None` when there is no draft.
+    pub fn propose_match(
+        &mut self,
+        tokens: &[u64],
+        max_draft: usize,
+    ) -> Option<(Vec<u64>, usize)> {
+        let (min_ngram, max_ngram, min_draft) =
+            (self.config.min_ngram, self.config.max_ngram, self.config.min_draft_tokens);
+        // Positions are u32; a history beyond that is never indexed (lookup silently off).
+        if tokens.len() >= NONE as usize {
+            return None;
+        }
+        self.sync(tokens);
+        let n = tokens.len();
+        if max_draft < min_draft || n <= min_ngram {
+            return None;
+        }
+
+        let query = window_hash(&tokens[n - min_ngram..]);
+        let mut candidate = self.head.get(&query).copied().unwrap_or(NONE);
+        let mut best: Option<(usize, usize)> = None; // (match_len, end position)
+        let mut walked = 0;
+        while candidate != NONE && walked < MAX_CANDIDATES {
+            let end = candidate as usize;
+            candidate = self.prev[end];
+            // The query's own window is indexed too (end == n - 1) and is not a prior occurrence.
+            if end + 1 >= n {
+                continue;
+            }
+            walked += 1;
+            // Tokens available after this occurrence; occurrences too close to the end cannot meet the minimum.
+            if (n - end - 1).min(max_draft) < min_draft {
+                continue;
+            }
+            let match_len = (0..max_ngram.min(end + 1)).take_while(|&i| tokens[end - i] == tokens[n - 1 - i]).count();
+            if match_len < min_ngram {
+                continue; // hash collision or stale entry
+            }
+            // Strictly longer only: the list is walked newest-first, so ties keep the most recent.
+            if best.is_none_or(|(len, _)| match_len > len) {
+                best = Some((match_len, end));
+                if match_len == max_ngram {
+                    break;
+                }
+            }
+        }
+
+        let (match_len, end) = best?;
+        let start = end + 1;
+        Some((tokens[start..(start + max_draft).min(n)].to_vec(), match_len))
+    }
+
+    /// Indexes `tokens` ahead of the next [`Self::propose`] (e.g. right after a prefill is submitted, while the
+    /// GPU is busy). Same incremental semantics as `propose`.
+    pub fn sync_tokens(
+        &mut self,
+        tokens: &[u64],
+    ) {
+        if tokens.len() < NONE as usize {
+            self.sync(tokens);
+        }
+    }
+
+    /// Number of tokens currently indexed.
+    #[allow(dead_code)] // observability helper used by tests
+    pub fn indexed_len(&self) -> usize {
+        self.mirror.len()
+    }
+
+    pub fn config(&self) -> &PromptLookupConfig {
+        &self.config
+    }
+
+    /// Brings the index in line with `tokens`: unwinds entries of any part of the history that is gone or
+    /// changed, then indexes the new tail.
+    fn sync(
+        &mut self,
+        tokens: &[u64],
+    ) {
+        let keep = self.common_prefix(tokens);
+        self.truncate(keep);
+        self.append(&tokens[keep..]);
+    }
+
+    /// Length of the indexed prefix that is still valid for `tokens`. The history only ever grows by appending
+    /// and shrinks by truncation, so comparing the tail of the shorter side is enough in practice (and keeps the
+    /// per-pass cost independent of the history size); on a tail mismatch the full prefix is compared. A change
+    /// hidden from the tail check could only stale the index, never corrupt a draft: candidates are verified
+    /// against the real tokens.
+    fn common_prefix(
+        &self,
+        tokens: &[u64],
+    ) -> usize {
+        let shared = self.mirror.len().min(tokens.len());
+        let tail = shared.min(TAIL_CHECK);
+        if self.mirror[shared - tail..shared] == tokens[shared - tail..shared] {
+            return shared;
+        }
+        self.mirror.iter().zip(tokens).take_while(|(a, b)| a == b).count()
+    }
+
+    fn truncate(
+        &mut self,
+        keep: usize,
+    ) {
+        let min_ngram = self.config.min_ngram;
+        // Newest first: each position is the head of its list, so unlinking is a pop.
+        for end in (keep..self.mirror.len()).rev() {
+            if end + 1 < min_ngram {
+                continue;
+            }
+            let hash = window_hash(&self.mirror[end + 1 - min_ngram..=end]);
+            match self.prev[end] {
+                NONE => {
+                    self.head.remove(&hash);
+                },
+                previous => {
+                    self.head.insert(hash, previous);
+                },
+            }
+        }
+        self.mirror.truncate(keep);
+        self.prev.truncate(keep);
+    }
+
+    fn append(
+        &mut self,
+        new_tokens: &[u64],
+    ) {
+        let min_ngram = self.config.min_ngram;
+        self.mirror.reserve(new_tokens.len());
+        self.prev.reserve(new_tokens.len());
+        self.head.reserve(new_tokens.len());
+        for &token in new_tokens {
+            self.mirror.push(token);
+            let end = self.mirror.len() - 1;
+            if end + 1 < min_ngram {
+                self.prev.push(NONE);
+                continue;
+            }
+            let hash = window_hash(&self.mirror[end + 1 - min_ngram..=end]);
+            self.prev.push(self.head.insert(hash, end as u32).unwrap_or(NONE));
+        }
+    }
+}
+
+/// Samples before the adaptive gate trusts the lookup EWMA.
+const GATE_WARMUP_PASSES: u32 = 4;
+/// While lookup is being declined, it is tried again after this many declined opportunities.
+const GATE_PROBE_INTERVAL: u32 = 32;
+const GATE_EWMA_ALPHA: f64 = 0.2;
+/// A draft at least this many times the DFlash EWMA is used even when lookup's own EWMA is lower.
+const GATE_LONG_DRAFT_FACTOR: f64 = 2.0;
+
+/// Decides, per pass, whether a lookup draft replaces the DFlash tree. Pure and deterministic; it only chooses
+/// WHICH drafter proposes, the target verify stays exact either way.
+///
+/// 1. Match-quality gate: the suffix match must be at least `min_match` long, or have reached `max_ngram`.
+/// 2. Adaptive gate: EWMAs (alpha 0.2) of tokens emitted per pass are kept for lookup passes and DFlash passes.
+///    After [`GATE_WARMUP_PASSES`] lookup passes, lookup is used only if its EWMA >= DFlash's, or the draft is
+///    long (>= 2x DFlash's EWMA); otherwise DFlash runs, except that lookup is re-probed every
+///    [`GATE_PROBE_INTERVAL`] declined opportunities so it can recover.
+#[derive(Debug, Clone)]
+pub struct LookupGate {
+    min_match: usize,
+    max_ngram: usize,
+    lookup_ewma: Option<f64>,
+    dflash_ewma: Option<f64>,
+    lookup_samples: u32,
+    declined: u32,
+}
+
+fn ewma(
+    current: &mut Option<f64>,
+    sample: usize,
+) {
+    let sample = sample as f64;
+    *current = Some(match *current {
+        Some(previous) => previous + GATE_EWMA_ALPHA * (sample - previous),
+        None => sample,
+    });
+}
+
+impl LookupGate {
+    pub fn new(config: &PromptLookupConfig) -> Self {
+        let config = config.sanitized();
+        Self {
+            min_match: config.min_match,
+            max_ngram: config.max_ngram,
+            lookup_ewma: None,
+            dflash_ewma: None,
+            lookup_samples: 0,
+            declined: 0,
+        }
+    }
+
+    /// Whether a lookup draft of `draft_len` tokens following a `match_len` suffix match should replace DFlash.
+    pub fn should_use(
+        &mut self,
+        match_len: usize,
+        draft_len: usize,
+    ) -> bool {
+        if match_len < self.min_match && match_len < self.max_ngram {
+            return false;
+        }
+        if self.lookup_samples < GATE_WARMUP_PASSES {
+            return true;
+        }
+        let (Some(lookup), Some(dflash)) = (self.lookup_ewma, self.dflash_ewma) else {
+            return true;
+        };
+        if lookup >= dflash || draft_len as f64 >= GATE_LONG_DRAFT_FACTOR * dflash {
+            return true;
+        }
+        self.declined += 1;
+        if self.declined >= GATE_PROBE_INTERVAL {
+            self.declined = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Tokens emitted by a finished lookup pass (accepted draft tokens plus the bonus token).
+    pub fn observe_lookup(
+        &mut self,
+        tokens_emitted: usize,
+    ) {
+        self.lookup_samples = self.lookup_samples.saturating_add(1);
+        ewma(&mut self.lookup_ewma, tokens_emitted);
+    }
+
+    /// Tokens emitted by a finished DFlash tree pass.
+    pub fn observe_dflash(
+        &mut self,
+        tokens_emitted: usize,
+    ) {
+        ewma(&mut self.dflash_ewma, tokens_emitted);
+    }
+}
+
+/// Lays out `root` followed by `draft` as a chain trie, padded to `batch_size` rows, byte-for-byte like the
+/// `linearize_chain` kernel that DFlash's argmax path uses (DFS preorder; `trie_end` is the last chain row;
+/// padding rows have `trie_start == u32::MAX`). `root` is the previous pass's sampled token. A draft longer than
+/// `batch_size - 1` is truncated. Seeds (only when `stochastic`) are `PRng::derive(root_position + depth)`, zero
+/// on padding rows, as the kernel emits them.
+///
+/// Returns `(nodes, token_ids, seeds)`, each `batch_size` long (`seeds` is `None` unless `stochastic`).
+pub fn build_chain(
+    root: u64,
+    draft: &[u64],
+    batch_size: usize,
+    prng_seed: u64,
+    root_position: u32,
+    stochastic: bool,
+) -> (Vec<TrieNode>, Vec<u32>, Option<Vec<u64>>) {
+    let chain = (draft.len() + 1).min(batch_size);
+    let prng = PRng::new(prng_seed);
+    let mut nodes = Vec::with_capacity(batch_size);
+    let mut token_ids = Vec::with_capacity(batch_size);
+    let mut seeds = stochastic.then(|| Vec::with_capacity(batch_size));
+    for row in 0..batch_size {
+        if row < chain {
+            nodes.push(TrieNode {
+                trie_start: row as u32,
+                trie_end: (chain - 1) as u32,
+                height: row as u32,
+                parent: row as i32 - 1,
+            });
+            let token = if row == 0 {
+                root
+            } else {
+                draft[row - 1]
+            };
+            token_ids.push(token as u32);
+            if let Some(seeds) = seeds.as_mut() {
+                seeds.push(prng.derive(root_position as u64 + row as u64));
+            }
+        } else {
+            nodes.push(TrieNode {
+                trie_start: u32::MAX,
+                trie_end: 0,
+                height: 0,
+                parent: -1,
+            });
+            token_ids.push(0);
+            if let Some(seeds) = seeds.as_mut() {
+                seeds.push(0);
+            }
+        }
+    }
+    (nodes, token_ids, seeds)
+}
+
+#[cfg(test)]
+#[path = "../../unit/speculators/prompt_lookup_test.rs"]
+mod tests;
