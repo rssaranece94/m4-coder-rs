@@ -106,3 +106,62 @@ fn api_key_resolution_never_silently_disables_auth() {
     assert!(resolve_api_key(None, some("")).is_err());
     assert!(resolve_api_key(None, some(" \t")).is_err());
 }
+
+#[test]
+fn rejection_log_decision_is_due_only_after_the_interval() {
+    // Never logged before: always due.
+    assert!(rejection_log_due(REJECTION_NEVER_LOGGED, 0, 10_000));
+    assert!(rejection_log_due(REJECTION_NEVER_LOGGED, 5, 10_000));
+    // Logged at t=1000: quiet until t=11_000.
+    assert!(!rejection_log_due(1_000, 1_000, 10_000));
+    assert!(!rejection_log_due(1_000, 10_999, 10_000));
+    assert!(rejection_log_due(1_000, 11_000, 10_000));
+    assert!(rejection_log_due(1_000, 50_000, 10_000));
+    // A clock that appears to go backwards never panics and never logs.
+    assert!(!rejection_log_due(5_000, 1_000, 10_000));
+}
+
+#[test]
+fn rejection_limiter_logs_once_per_interval_and_counts_suppressed() {
+    let limiter = RejectionLimiter::new(10_000);
+    // First rejection logs, nothing suppressed yet (even at t=0).
+    assert_eq!(limiter.record(0), Some(0));
+    // A burst inside the window is suppressed and counted.
+    for second in 1..=5 {
+        assert_eq!(limiter.record(second * 1_000), None);
+    }
+    assert_eq!(limiter.record(9_999), None);
+    // The next log reports the suppressed count and resets it.
+    assert_eq!(limiter.record(10_000), Some(6));
+    assert_eq!(limiter.record(10_001), None);
+    assert_eq!(limiter.record(20_000), Some(1));
+    assert_eq!(limiter.record(30_000), Some(0));
+}
+
+#[test]
+fn rejection_limiter_is_safe_under_concurrency() {
+    let limiter = std::sync::Arc::new(RejectionLimiter::new(10_000));
+    let logged = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let suppressed_total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (limiter, logged, suppressed_total) =
+                (limiter.clone(), logged.clone(), suppressed_total.clone());
+            std::thread::spawn(move || {
+                for _ in 0..1_000 {
+                    // Every call is inside one window, so exactly one may log.
+                    if let Some(count) = limiter.record(500) {
+                        logged.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        suppressed_total.fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(logged.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The rest are still waiting to be reported by the next log.
+    assert_eq!(limiter.record(20_000), Some(8 * 1_000 - 1));
+}

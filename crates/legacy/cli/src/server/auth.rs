@@ -1,3 +1,8 @@
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
+
 use rocket::{
     Data, Request, get,
     fairing::{Fairing, Info, Kind},
@@ -11,15 +16,71 @@ use crate::server::error::{OaiError, OaiErrorResponse};
 /// Internal route every unauthenticated request is rewritten to.
 pub const UNAUTHORIZED_PATH: &str = "/__unauthorized";
 
+/// At most one rejected-request warning per this long; the rest are only counted.
+const REJECTION_LOG_INTERVAL_MS: u64 = 10_000;
+/// `RejectionLimiter::last_logged_ms` before the first log.
+const REJECTION_NEVER_LOGGED: u64 = u64::MAX;
+
+/// Whether a rejection at `now_ms` may be logged given the last logged one. Pure so the
+/// policy is testable without a clock.
+fn rejection_log_due(
+    last_logged_ms: u64,
+    now_ms: u64,
+    interval_ms: u64,
+) -> bool {
+    last_logged_ms == REJECTION_NEVER_LOGGED || (now_ms >= last_logged_ms && now_ms - last_logged_ms >= interval_ms)
+}
+
+/// Lock-free rate limiter for the rejected-request warning: a scanner or a misconfigured
+/// client can send thousands of rejections a second, and each would otherwise be a log line.
+struct RejectionLimiter {
+    interval_ms: u64,
+    last_logged_ms: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl RejectionLimiter {
+    fn new(interval_ms: u64) -> Self {
+        Self {
+            interval_ms,
+            last_logged_ms: AtomicU64::new(REJECTION_NEVER_LOGGED),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    /// `Some(n)`: log now; `n` rejections were suppressed since the previous log.
+    /// `None`: stay quiet, this rejection was counted.
+    fn record(
+        &self,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let mut last = self.last_logged_ms.load(Ordering::Relaxed);
+        loop {
+            if !rejection_log_due(last, now_ms, self.interval_ms) {
+                self.suppressed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match self.last_logged_ms.compare_exchange_weak(last, now_ms, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(self.suppressed.swap(0, Ordering::AcqRel)),
+                Err(current) => last = current,
+            }
+        }
+    }
+}
+
 /// Requires `Authorization: Bearer <key>` on every request when attached.
 pub struct ApiKeyFairing {
     key: String,
+    started: Instant,
+    rejections: RejectionLimiter,
 }
 
 impl ApiKeyFairing {
     pub fn new(key: String) -> Self {
         Self {
             key,
+            started: Instant::now(),
+            rejections: RejectionLimiter::new(REJECTION_LOG_INTERVAL_MS),
         }
     }
 }
@@ -47,8 +108,17 @@ impl Fairing for ApiKeyFairing {
             .and_then(bearer_token)
             .is_some_and(|token| constant_time_eq(token.as_bytes(), self.key.as_bytes()));
         if !authorized {
-            // Never log headers or the key: only what was asked for.
-            tracing::warn!("rejected unauthenticated request: {} {}", request.method(), request.uri().path());
+            // Never log headers or the key: only what was asked for. Rate limited, see RejectionLimiter.
+            let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+            if let Some(suppressed) = self.rejections.record(now_ms) {
+                tracing::warn!(
+                    suppressed,
+                    "rejected unauthenticated request: {} {} ({suppressed} more rejected since the last warning, at most one warning per {}s)",
+                    request.method(),
+                    request.uri().path(),
+                    REJECTION_LOG_INTERVAL_MS / 1_000,
+                );
+            }
             // A fairing cannot answer a request itself; reroute it to the 401 responder.
             request.set_method(Method::Get);
             request.set_uri(Origin::parse(UNAUTHORIZED_PATH).expect("static path is a valid origin"));

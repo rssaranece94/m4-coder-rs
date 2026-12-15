@@ -7,6 +7,7 @@ use std::{
     },
 };
 
+use futures_util::StreamExt;
 use rocket::{
     http::{ContentType, Status},
     local::asynchronous::Client,
@@ -112,7 +113,7 @@ impl BackendInstance for ScriptedMessageInstance {
         input: &'a Self::StreamInput,
         _state: &'a mut dyn State,
         config: Self::StreamConfig,
-        _cancel_token: tokio_util::sync::CancellationToken,
+        cancel_token: tokio_util::sync::CancellationToken,
     ) -> Pin<Box<dyn InstanceStream<Item = Result<Self::StreamOutput, Error>, Metrics = Self::StreamMetrics> + Send + 'a>>
     {
         *self.last_config.lock().unwrap() = Some(config.clone());
@@ -141,6 +142,81 @@ impl BackendInstance for ScriptedMessageInstance {
                 Ok(candidate("alpha")),
                 Ok(candidate("beta")),
             ])));
+        }
+        // `FORCE_BARE_TOOL|a|b` streams the pieces as growing text (a bare-JSON tool call), then
+        // finishes the turn with that text rewritten into a finished tool call, as the session does
+        // for bare-JSON formats. Checked before `FORCE_PIECES` so an earlier turn of the same
+        // conversation (the backend sees the whole history) cannot shadow it.
+        if let Some(text) = input
+            .iter()
+            .map(|message| message.text().unwrap_or_default())
+            .find(|text| text.starts_with("FORCE_BARE_TOOL|"))
+        {
+            let mut so_far = String::new();
+            let mut outputs: Vec<Result<Output, Error>> = text
+                .split('|')
+                .skip(1)
+                .map(|piece| {
+                    so_far.push_str(piece);
+                    Ok(Output {
+                        text: Some(so_far.clone()),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            outputs.push(Ok(Output {
+                tool_calls: vec![ToolCallState::Finished(ToolCall {
+                    identifier: Some("call-bare".to_string()),
+                    name: "search".to_string(),
+                    arguments: Value {
+                        json: r#"{"q":"hermes"}"#.to_string(),
+                    },
+                })],
+                finish_reason: Some(ChatReplyFinishReason::ToolCalls),
+                ..Default::default()
+            }));
+            return Box::pin(NoMetricsStream::new(futures_util::stream::iter(outputs)));
+        }
+        // `FORCE_PIECES|a|b|c` streams the pieces as growing text outputs. `FORCE_HANG_PIECES|...` does
+        // the same and then waits for cancellation instead of finishing, so a test that expects
+        // generation to be stopped early hangs if the server never cancels.
+        if let Some(script) = input.iter().find_map(|message| {
+            let text = message.text().unwrap_or_default();
+            text.starts_with("FORCE_PIECES|").then(|| (false, text.clone())).or_else(|| {
+                text.starts_with("FORCE_HANG_PIECES|").then(|| (true, text.clone()))
+            })
+        }) {
+            let (hang, text) = script;
+            // Backend outputs carry the whole text so far, not a delta.
+            let mut so_far = String::new();
+            let pieces: Vec<Result<Output, Error>> = text
+                .split('|')
+                .skip(1)
+                .map(|piece| {
+                    so_far.push_str(piece);
+                    Ok(Output {
+                        text: Some(so_far.clone()),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let tail = futures_util::stream::once(async move {
+                if hang {
+                    cancel_token.cancelled().await;
+                    Ok(Output {
+                        text: Some(so_far),
+                        finish_reason: Some(ChatReplyFinishReason::Cancelled),
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(Output {
+                        text: Some(so_far),
+                        finish_reason: Some(ChatReplyFinishReason::Stop),
+                        ..Default::default()
+                    })
+                }
+            });
+            return Box::pin(NoMetricsStream::new(futures_util::stream::iter(pieces).chain(tail)));
         }
         let has_tools = input.iter().any(|message| !message.tool_namespaces().is_empty());
         let output = if has_tools {
@@ -628,14 +704,14 @@ async fn body_larger_than_max_body_mb_is_rejected() {
 }
 
 #[tokio::test]
-async fn strict_openai_params_rejects_n_and_stop_only_when_enabled() {
+async fn strict_openai_params_rejects_n_and_malformed_stop_only_when_enabled() {
     let request = |extra: serde_json::Value| {
         let mut body = serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "hi"}]});
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         body
     };
 
-    // Default (off): silently ignored, as before.
+    // Default (off): n is silently ignored, as before, and stop is honoured.
     let (client, _, _) = client().await;
     for extra in [serde_json::json!({"n": 2}), serde_json::json!({"stop": ["END"]})] {
         let (status, _) = post_chat_raw(&client, request(extra)).await;
@@ -645,11 +721,7 @@ async fn strict_openai_params_rejects_n_and_stop_only_when_enabled() {
     let (mut state, _, _) = test_chat_state().await;
     state.options.strict_openai_params = true;
     let client = client_with_state(state).await;
-    for (extra, param) in [
-        (serde_json::json!({"n": 2}), "n"),
-        (serde_json::json!({"stop": ["END"]}), "stop"),
-        (serde_json::json!({"stop": "END"}), "stop"),
-    ] {
+    for (extra, param) in [(serde_json::json!({"n": 2}), "n")] {
         let (status, body) = post_chat_raw(&client, request(extra)).await;
         assert_eq!(status, Status::BadRequest, "{param}");
         assert_eq!(body["error"]["type"], "invalid_request_error");
@@ -664,6 +736,10 @@ async fn strict_openai_params_rejects_n_and_stop_only_when_enabled() {
         (serde_json::json!({"stop": 5}), "stop"),
         (serde_json::json!({"stop": {"a": 1}}), "stop"),
         (serde_json::json!({"stop": true}), "stop"),
+        (serde_json::json!({"stop": [1]}), "stop"),
+        (serde_json::json!({"stop": ["a", "b", "c", "d", "e"]}), "stop"),
+        (serde_json::json!({"stop": "a".repeat(257)}), "stop"),
+        (serde_json::json!({"stop": ["ok", "a".repeat(257)]}), "stop"),
     ] {
         let (status, body) = post_chat_raw(&client, request(extra.clone())).await;
         assert_eq!(status, Status::BadRequest, "{extra}");
@@ -674,6 +750,8 @@ async fn strict_openai_params_rejects_n_and_stop_only_when_enabled() {
         serde_json::json!({"stop": []}),
         serde_json::json!({"stop": null}),
         serde_json::json!({"stop": ""}),
+        serde_json::json!({"stop": "END"}),
+        serde_json::json!({"stop": ["END", "STOP", "", "x"]}),
         serde_json::json!({}),
     ] {
         let (status, _) = post_chat_raw(&client, request(extra.clone())).await;
@@ -828,4 +906,305 @@ async fn invalid_request_gets_400_not_429_when_queue_is_full() {
         assert_eq!(status, Status::BadRequest, "{invalid}");
     }
     assert_eq!(queued.load(Ordering::SeqCst), 1);
+}
+
+fn pieces_message(
+    marker: &str,
+    pieces: &[&str],
+) -> String {
+    format!("{marker}|{}", pieces.join("|"))
+}
+
+fn stop_request(
+    marker: &str,
+    pieces: &[&str],
+    stop: serde_json::Value,
+    stream: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "model": CODER_DEFAULT_MODEL,
+        "stream": stream,
+        "stop": stop,
+        "messages": [{"role": "user", "content": pieces_message(marker, pieces)}]
+    })
+}
+
+/// Collected view of an SSE chat completion stream.
+struct SseResult {
+    content: String,
+    content_chunks: Vec<String>,
+    finish_reason: Option<String>,
+    raw: String,
+}
+
+fn parse_sse(raw: String) -> SseResult {
+    let mut content = String::new();
+    let mut content_chunks = Vec::new();
+    let mut finish_reason = None;
+    for line in raw.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        if data.trim() == "[DONE]" {
+            continue;
+        }
+        let chunk: serde_json::Value = serde_json::from_str(data.trim()).expect("sse data is json");
+        if let Some(piece) = chunk["choices"][0]["delta"]["content"].as_str() {
+            content.push_str(piece);
+            content_chunks.push(piece.to_string());
+        }
+        if let Some(reason) = chunk["choices"][0]["finish_reason"].as_str() {
+            finish_reason = Some(reason.to_string());
+        }
+    }
+    SseResult {
+        content,
+        content_chunks,
+        finish_reason,
+        raw,
+    }
+}
+
+async fn stream_chat(
+    client: &Client,
+    body: serde_json::Value,
+) -> SseResult {
+    let response =
+        client.post("/v1/chat/completions").header(ContentType::JSON).body(body.to_string()).dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    let raw = tokio::time::timeout(std::time::Duration::from_secs(5), response.into_string())
+        .await
+        .expect("stream must end: the server did not cancel generation after a stop match")
+        .unwrap();
+    parse_sse(raw)
+}
+
+async fn blocking_chat(
+    client: &Client,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), post_chat(client, body))
+        .await
+        .expect("response must end: the server did not cancel generation after a stop match")
+}
+
+#[tokio::test]
+async fn blocking_stop_truncates_before_stop_string_and_cancels_generation() {
+    let (client, _, _) = client().await;
+    let body = blocking_chat(
+        &client,
+        stop_request("FORCE_HANG_PIECES", &["Hello wo", "rld EN", "D tail"], serde_json::json!("END"), false),
+    )
+    .await;
+    assert_eq!(body["choices"][0]["message"]["content"], "Hello world ");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn blocking_stop_array_uses_earliest_match_and_ignores_empty_strings() {
+    let (client, _, _) = client().await;
+    let body = blocking_chat(
+        &client,
+        stop_request(
+            "FORCE_HANG_PIECES",
+            &["one two ", "three four"],
+            serde_json::json!(["", "four", "two", "zzz"]),
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(body["choices"][0]["message"]["content"], "one ");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn blocking_stop_not_found_leaves_reply_unchanged() {
+    let (client, _, _) = client().await;
+    let body = blocking_chat(
+        &client,
+        stop_request("FORCE_PIECES", &["abc EN", "x"], serde_json::json!(["END", ""]), false),
+    )
+    .await;
+    assert_eq!(body["choices"][0]["message"]["content"], "abc ENx");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn blocking_stop_at_start_yields_empty_content() {
+    let (client, _, _) = client().await;
+    let body = blocking_chat(
+        &client,
+        stop_request("FORCE_HANG_PIECES", &["END of it"], serde_json::json!(["END"]), false),
+    )
+    .await;
+    assert_eq!(body["choices"][0]["message"]["content"], "");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn streaming_stop_truncates_across_chunk_boundaries_and_cancels_generation() {
+    let (client, _, _) = client().await;
+    let result = stream_chat(
+        &client,
+        stop_request("FORCE_HANG_PIECES", &["Hello wo", "rld EN", "D tail"], serde_json::json!("END"), true),
+    )
+    .await;
+    assert_eq!(result.content, "Hello world ");
+    assert_eq!(result.finish_reason.as_deref(), Some("stop"), "{}", result.raw);
+    assert!(!result.content.contains("tail"), "{}", result.raw);
+    assert_eq!(result.raw.trim_end().lines().last(), Some("data:[DONE]"), "{}", result.raw);
+}
+
+#[tokio::test]
+async fn streaming_stop_holds_back_only_the_possible_prefix() {
+    let (client, _, _) = client().await;
+    let result = stream_chat(
+        &client,
+        stop_request("FORCE_PIECES", &["alpha ", "beta E", "N", "x gamma"], serde_json::json!(["END"]), true),
+    )
+    .await;
+    // "EN" looked like a stop prefix, turned out not to be: everything arrives, nothing is lost.
+    assert_eq!(result.content, "alpha beta ENx gamma");
+    assert_eq!(result.finish_reason.as_deref(), Some("stop"));
+    // Text that cannot start a stop string streams immediately, ahead of the held-back "E".
+    assert_eq!(result.content_chunks.first().map(String::as_str), Some("alpha "));
+    assert!(result.content_chunks.iter().all(|chunk| !chunk.is_empty()));
+}
+
+#[tokio::test]
+async fn streaming_flushes_held_back_prefix_when_generation_ends() {
+    let (client, _, _) = client().await;
+    let result =
+        stream_chat(&client, stop_request("FORCE_PIECES", &["ends with EN"], serde_json::json!("END"), true)).await;
+    assert_eq!(result.content, "ends with EN");
+}
+
+#[tokio::test]
+async fn streaming_stop_array_matches_any_and_ignores_empty() {
+    let (client, _, _) = client().await;
+    let result = stream_chat(
+        &client,
+        stop_request(
+            "FORCE_HANG_PIECES",
+            &["fn main() {", "}\n```", "\nmore"],
+            serde_json::json!(["", "```"]),
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(result.content, "fn main() {}\n");
+    assert_eq!(result.finish_reason.as_deref(), Some("stop"));
+}
+
+#[tokio::test]
+async fn stop_is_honoured_in_strict_mode_and_n_greater_than_one_still_rejected() {
+    let (mut state, _, _) = test_chat_state().await;
+    state.options.strict_openai_params = true;
+    let client = client_with_state(state).await;
+    let body = blocking_chat(
+        &client,
+        stop_request("FORCE_HANG_PIECES", &["abc END def"], serde_json::json!(["END"]), false),
+    )
+    .await;
+    assert_eq!(body["choices"][0]["message"]["content"], "abc ");
+    let (status, _) = post_chat_raw(
+        &client,
+        serde_json::json!({"model": CODER_DEFAULT_MODEL, "n": 2, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest);
+}
+
+fn search_tool() -> serde_json::Value {
+    serde_json::json!([{"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}}])
+}
+
+#[tokio::test]
+async fn blocking_follow_up_turn_with_tools_keeps_bare_json_tool_call_despite_stop() {
+    let (client, _, _) = client().await;
+    // Turn 1 establishes the session (with the tools message) and its prefix cache.
+    let first = post_chat(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "tools": search_tool(),
+            "messages": [{"role": "user", "content": pieces_message("FORCE_PIECES", &["hello"])}]
+        }),
+    )
+    .await;
+    assert_eq!(first["choices"][0]["message"]["content"], "hello");
+
+    // Turn 2 is a prefix-cache hit: the tools message is no longer among the new input.
+    let script = pieces_message("FORCE_BARE_TOOL", &[r#"{"name":"search","#, r#""arguments":{"q":"hermes"}"#, "}"]);
+    let body = blocking_chat(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "tools": search_tool(),
+            "stop": "}",
+            "messages": [
+                {"role": "user", "content": pieces_message("FORCE_PIECES", &["hello"])},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": script}
+            ]
+        }),
+    )
+    .await;
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls", "{body}");
+    assert_eq!(choice["message"]["tool_calls"][0]["function"]["name"], "search", "{body}");
+    assert!(choice["message"]["content"].is_null(), "tool call JSON leaked as content: {body}");
+}
+
+/// Shortens the process-wide keep-alive period and restores the previous value on drop (also
+/// when the test panics). Only the streaming queue tests wait on the session long enough to see
+/// a keep-alive, and they only check for substrings, so tests running in parallel are not
+/// affected by the shortened period while it is held; the mutex stops two guards from
+/// interleaving their save/restore.
+struct ShortKeepalive {
+    previous: std::time::Duration,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ShortKeepalive {
+    fn new(period: std::time::Duration) -> Self {
+        static LOCK: StdMutex<()> = StdMutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = keepalive_period();
+        set_sse_keepalive_period_for_tests(period);
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for ShortKeepalive {
+    fn drop(&mut self) {
+        set_sse_keepalive_period_for_tests(self.previous);
+    }
+}
+
+#[tokio::test]
+async fn queued_stream_sends_sse_keepalive_comments_while_waiting_for_the_session() {
+    // Shortened for the test; the wire format is the same as the 3 s production interval.
+    let _keepalive = ShortKeepalive::new(std::time::Duration::from_millis(40));
+    let (state, _, _) = test_chat_state().await;
+    let session = Arc::clone(&state.coder.session);
+    let client = client_with_state(state).await;
+
+    let held = session.lock_owned().await;
+    let waiting =
+        client.post("/v1/chat/completions").header(ContentType::JSON).body(stream_body("queued")).dispatch().await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    drop(held);
+
+    let text = waiting.into_string().await.unwrap();
+    let keepalives = text.lines().filter(|line| *line == ": keep-alive").count();
+    assert!(keepalives >= 2, "expected keep-alive comments while queued, got {keepalives}: {text}");
+    // Comments are not data events: the stream itself is unchanged.
+    assert!(text.contains("coder answer"), "{text}");
+    assert_eq!(text.trim_end().lines().last(), Some("data:[DONE]"), "{text}");
+    let first_data = text.lines().find(|line| line.starts_with("data:")).unwrap();
+    assert!(first_data.contains("\"role\":\"assistant\""), "{first_data}");
 }

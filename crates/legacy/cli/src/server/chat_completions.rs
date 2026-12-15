@@ -4,7 +4,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -81,7 +81,7 @@ pub struct ChatModelSession {
 pub struct ChatOptions {
     /// Largest accepted request body, in MiB.
     pub max_body_mb: u64,
-    /// Reject `n > 1` and non-empty `stop` instead of silently ignoring them.
+    /// Reject `n > 1` and malformed `stop` (not a string or up to 4 strings) instead of ignoring them.
     pub strict_openai_params: bool,
     /// Most coder requests allowed to wait for the session before 429; `None` is unlimited.
     pub max_queued_requests: Option<usize>,
@@ -210,6 +210,21 @@ pub struct OaiMessage {
     pub tool_call_id: Option<String>,
 }
 
+/// Concatenated text parts, moving the string out when there is exactly one part.
+fn content_text(content: Vec<OaiContentPart>) -> String {
+    let mut parts = content.into_iter().filter_map(|part| match part {
+        OaiContentPart::Text(text) => Some(text),
+        OaiContentPart::Image(_) => None,
+    });
+    let Some(mut text) = parts.next() else {
+        return String::new();
+    };
+    for part in parts {
+        text.push_str(&part);
+    }
+    text
+}
+
 impl OaiMessage {
     pub(crate) fn text(&self) -> String {
         self.content
@@ -278,11 +293,13 @@ pub struct ChatCompletionRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub max_thinking_tokens: Option<u32>,
-    // OpenAI parameters this server does not implement. Raw values: only checked under
-    // `--strict-openai-params`; otherwise they stay silently ignored (as do logprobs and
-    // parallel_tool_calls, which are not even parsed).
+    // `n` is not implemented (one choice is generated). Raw value: rejected under
+    // `--strict-openai-params` when not 1; otherwise ignored with a one-time warning (as are
+    // logprobs and parallel_tool_calls, which are not even parsed).
     #[serde(default)]
     pub n: Option<serde_json::Value>,
+    // OpenAI stop sequences: a string or an array of up to 4 strings. Raw value, see
+    // `parse_stop_sequences`; implemented by `StopMatcher` on the assistant content text.
     #[serde(default)]
     pub stop: Option<serde_json::Value>,
 }
@@ -323,6 +340,16 @@ pub struct ChatCompletionUsage {
     pub prompt_tokens_details: Option<ChatCompletionPromptTokensDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec_verify_ct: Option<u32>,
+    /// Tokens produced per decode forward pass (speculation efficiency).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_tokens_per_pass: Option<f64>,
+    /// Prompt-lookup counters; absent when lookup drafted nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_lookup_passes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_lookup_accepted: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_lookup_proposed: Option<u32>,
 }
 
 #[derive(Serialize, Clone)]
@@ -391,33 +418,48 @@ impl<'r> Responder<'r, 'r> for ChatCompletionResult {
     }
 }
 
+/// Test helper that keeps the borrowed form; production moves the messages with `into_chat_messages`.
+#[cfg(test)]
 fn to_chat_messages(messages: &[OaiMessage]) -> Vec<ChatMessage> {
-    merge_adjacent_system_messages(messages.iter().map(to_chat_message))
+    into_chat_messages(messages.to_vec())
 }
 
-fn to_chat_message(message: &OaiMessage) -> ChatMessage {
-    let mut chat_message = ChatMessage::for_role(to_chat_role(&message.role));
+/// Converts by value: text and image bytes move into the engine messages instead of being
+/// cloned, which matters for large tool outputs and base64 images.
+fn into_chat_messages(messages: Vec<OaiMessage>) -> Vec<ChatMessage> {
+    merge_adjacent_system_messages(messages.into_iter().map(to_chat_message))
+}
+
+fn to_chat_message(message: OaiMessage) -> ChatMessage {
+    let OaiMessage {
+        role,
+        content,
+        reasoning_content,
+        tool_calls,
+        tool_call_id,
+    } = message;
+    let mut chat_message = ChatMessage::for_role(to_chat_role(&role));
     // Block order matches how the session stores generated replies
     // (reasoning, then text, then tool calls) so a client that echoes
     // reasoning back keeps the message prefix intact.
-    if let Some(reasoning) = message.reasoning_content.as_ref().filter(|reasoning| !reasoning.is_empty()) {
-        chat_message = chat_message.with_reasoning(reasoning.clone());
+    if let Some(reasoning) = reasoning_content.filter(|reasoning| !reasoning.is_empty()) {
+        chat_message = chat_message.with_reasoning(reasoning);
     }
-    if let Some(identifier) = &message.tool_call_id {
-        let result = tool_call_result_block(identifier, message.text());
+    if let Some(identifier) = &tool_call_id {
+        let result = tool_call_result_block(identifier, content_text(content));
         chat_message = chat_message.with_block(result);
     } else {
-        for part in &message.content {
+        for part in content {
             chat_message = match part {
                 OaiContentPart::Text(text) if text.is_empty() => chat_message,
-                OaiContentPart::Text(text) => chat_message.with_text(text.clone()),
+                OaiContentPart::Text(text) => chat_message.with_text(text),
                 OaiContentPart::Image(bytes) => chat_message.with_block(ChatContentBlock::Image {
-                    bytes: bytes.clone(),
+                    bytes,
                 }),
             };
         }
     }
-    for tool_call in message.tool_calls.iter().flatten() {
+    for tool_call in tool_calls.iter().flatten() {
         chat_message = chat_message.with_tool_call(to_tool_call(tool_call));
     }
     chat_message
@@ -621,9 +663,20 @@ fn build_messages_with_default_effort(
     thinking_support: ThinkingSupport,
     route_default_effort: Option<ReasoningEffort>,
 ) -> Result<Vec<ChatMessage>, MessageBuildError> {
+    build_messages_owned(request, request.messages.clone(), thinking_support, route_default_effort)
+}
+
+/// Same as `build_messages_with_default_effort`, but takes the request's messages by value so
+/// their text and images move into the engine messages. `request.messages` is not read here.
+fn build_messages_owned(
+    request: &ChatCompletionRequest,
+    oai_messages: Vec<OaiMessage>,
+    thinking_support: ThinkingSupport,
+    route_default_effort: Option<ReasoningEffort>,
+) -> Result<Vec<ChatMessage>, MessageBuildError> {
     let tools =
         choose_tools(request.tools.as_deref(), request.tool_choice.as_ref()).map_err(MessageBuildError::ToolChoice)?;
-    if let Some(message) = request.messages.iter().find(|message| message.has_image() && message.role != "user") {
+    if let Some(message) = oai_messages.iter().find(|message| message.has_image() && message.role != "user") {
         if message.role == "tool" {
             return Err(MessageBuildError::Content(
                 "image_url content parts are not supported for tool-role messages; send the image in a user message instead".to_string(),
@@ -635,7 +688,7 @@ fn build_messages_with_default_effort(
         )));
     }
 
-    let mut messages = to_chat_messages(&request.messages);
+    let mut messages = into_chat_messages(oai_messages);
     let requested = match requested_reasoning_effort(request)? {
         Some(pair) => Some(pair),
         None if request.max_thinking_tokens.is_some_and(|budget| budget > 0) => {
@@ -778,23 +831,211 @@ fn clamp_output_tokens(
     }
 }
 
+/// OpenAI allows at most this many stop sequences; `--strict-openai-params` enforces it.
+const MAX_STOP_SEQUENCES: usize = 4;
+
+/// Longest accepted stop string in bytes. Matching costs O(held x stops x len) per character on
+/// the async worker, so strict mode rejects longer ones and lenient mode skips them.
+const MAX_STOP_SEQUENCE_BYTES: usize = 256;
+
+/// Reads the OpenAI `stop` parameter: null/absent, a string, or an array of strings. Empty
+/// strings are dropped (they would match everywhere) and duplicates collapse. `Err` for any
+/// other shape, more than `MAX_STOP_SEQUENCES` entries, or an entry over `MAX_STOP_SEQUENCE_BYTES`.
+fn parse_stop_sequences(value: Option<&serde_json::Value>) -> Result<Vec<String>, String> {
+    let entries: Vec<&str> = match value {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::String(stop)) => vec![stop.as_str()],
+        Some(serde_json::Value::Array(stops)) => stops
+            .iter()
+            .map(|stop| stop.as_str().ok_or_else(|| "stop must be a string or an array of strings".to_string()))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err("stop must be null, a string or an array of strings".to_string()),
+    };
+    if entries.len() > MAX_STOP_SEQUENCES {
+        return Err(format!("stop accepts at most {MAX_STOP_SEQUENCES} sequences, got {}", entries.len()));
+    }
+    if let Some(entry) = entries.iter().find(|entry| entry.len() > MAX_STOP_SEQUENCE_BYTES) {
+        return Err(format!(
+            "stop strings must be at most {MAX_STOP_SEQUENCE_BYTES} bytes, got {}",
+            entry.len()
+        ));
+    }
+    let mut stops: Vec<String> = Vec::new();
+    for entry in entries.into_iter().filter(|entry| !entry.is_empty()) {
+        if !stops.iter().any(|stop| stop == entry) {
+            stops.push(entry.to_string());
+        }
+    }
+    Ok(stops)
+}
+
+/// Stop sequences to honour. Outside strict mode a malformed `stop` is ignored (as every
+/// unknown value was before stop was implemented), only the first `MAX_STOP_SEQUENCES`
+/// non-empty strings are kept and strings over `MAX_STOP_SEQUENCE_BYTES` are skipped; a one-time
+/// warning says when anything was dropped.
+fn requested_stop_sequences(request: &ChatCompletionRequest) -> Vec<String> {
+    let lenient = match &request.stop {
+        Some(serde_json::Value::String(stop)) => vec![stop.clone()],
+        Some(serde_json::Value::Array(stops)) => {
+            stops.iter().filter_map(|stop| stop.as_str().map(str::to_string)).collect()
+        },
+        _ => Vec::new(),
+    };
+    let mut stops: Vec<String> = Vec::new();
+    let mut dropped = false;
+    for stop in lenient.into_iter().filter(|stop| !stop.is_empty()) {
+        if stop.len() > MAX_STOP_SEQUENCE_BYTES || (stops.len() >= MAX_STOP_SEQUENCES && !stops.contains(&stop)) {
+            dropped = true;
+        } else if !stops.contains(&stop) {
+            stops.push(stop);
+        }
+    }
+    if dropped {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                max_sequences = MAX_STOP_SEQUENCES,
+                max_bytes = MAX_STOP_SEQUENCE_BYTES,
+                "ignoring excess or over-long stop strings (further occurrences are not logged)"
+            );
+        }
+    }
+    stops
+}
+
+/// Incremental stop-sequence matcher over the detokenized assistant text.
+///
+/// Feed it text deltas with `push`: it returns the text that is safe to emit, which is
+/// everything except the longest tail that could still become the start of a stop string.
+/// When a stop string completes, the text before it is returned, the stop string is dropped,
+/// and `is_stopped` turns true. Text is examined one character at a time, so results do not
+/// depend on how the input was split into chunks. Of several stops, the first to complete
+/// wins (the longest when several end together, i.e. the earliest start). `finish` releases
+/// the held tail when generation ends without a match.
+pub(crate) struct StopMatcher {
+    stops: Vec<String>,
+    held: String,
+    stopped: bool,
+}
+
+impl StopMatcher {
+    /// `None` when there is nothing to match (empty strings are ignored).
+    pub(crate) fn new(stops: Vec<String>) -> Option<Self> {
+        let stops: Vec<String> = stops.into_iter().filter(|stop| !stop.is_empty()).collect();
+        (!stops.is_empty()).then_some(Self {
+            stops,
+            held: String::new(),
+            stopped: false,
+        })
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        delta: &str,
+    ) -> String {
+        let mut out = String::new();
+        for character in delta.chars() {
+            if self.stopped {
+                break;
+            }
+            self.held.push(character);
+            let completed = self.stops.iter().filter(|stop| self.held.ends_with(stop.as_str())).map(String::len).max();
+            if let Some(length) = completed {
+                out.push_str(&self.held[..self.held.len() - length]);
+                self.held.clear();
+                self.stopped = true;
+                break;
+            }
+            let hold_from = self.held_tail_start();
+            if hold_from > 0 {
+                out.push_str(&self.held[..hold_from]);
+                self.held.drain(..hold_from);
+            }
+        }
+        out
+    }
+
+    /// Releases the held tail at the end of generation (nothing once stopped).
+    pub(crate) fn finish(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+
+    /// Start of the longest suffix of `held` that is a proper prefix of some stop string.
+    fn held_tail_start(&self) -> usize {
+        self.held
+            .char_indices()
+            .map(|(index, _)| index)
+            .find(|&index| {
+                let tail = &self.held[index..];
+                self.stops.iter().any(|stop| stop.len() > tail.len() && stop.starts_with(tail))
+            })
+            .unwrap_or(self.held.len())
+    }
+}
+
+/// Running stop-sequence state over a reply whose text arrives as a growing whole.
+struct StopState {
+    matcher: StopMatcher,
+    /// Bytes of the reply text already fed to the matcher.
+    fed: usize,
+    /// Everything the matcher has released so far (the truncated text).
+    released: String,
+}
+
+impl StopState {
+    fn new(matcher: StopMatcher) -> Self {
+        Self {
+            matcher,
+            fed: 0,
+            released: String::new(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.matcher.is_stopped()
+    }
+
+    /// Feeds the part of `text` not seen yet; returns the text released by this step.
+    fn feed(
+        &mut self,
+        text: &str,
+    ) -> String {
+        let start = (self.fed..=text.len()).find(|&index| text.is_char_boundary(index)).unwrap_or(text.len());
+        if text.len() <= start {
+            return String::new();
+        }
+        self.fed = text.len();
+        let released = self.matcher.push(&text[start..]);
+        self.released.push_str(&released);
+        released
+    }
+}
+
+/// Warns once per process that `n > 1` is accepted but only one choice is generated.
+fn warn_ignored_n_once(n: u64) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(n, "ignoring n > 1: only a single choice is generated (further occurrences are not logged)");
+    }
+}
+
+fn ignored_n(request: &ChatCompletionRequest) -> Option<u64> {
+    request.n.as_ref().and_then(serde_json::Value::as_u64).filter(|n| *n > 1)
+}
+
 /// `--strict-openai-params`: parameters this server cannot honour become a 400 instead of
-/// being silently ignored.
+/// being silently ignored. `stop` is supported, so only its shape is validated.
 fn validate_openai_params(request: &ChatCompletionRequest) -> Result<(), (&'static str, String)> {
     if let Some(n) = &request.n
         && n.as_i64() != Some(1)
     {
         return Err(("n", format!("n must be the integer 1; only a single choice is generated, got {n}")));
     }
-    let valid_stop = match &request.stop {
-        None | Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::String(stop)) => stop.is_empty(),
-        Some(serde_json::Value::Array(stops)) => stops.is_empty(),
-        Some(_) => false,
-    };
-    if !valid_stop {
-        return Err(("stop", "stop sequences are not supported (stop must be null, a string or an array)".to_string()));
-    }
+    parse_stop_sequences(request.stop.as_ref()).map_err(|message| ("stop", message))?;
     Ok(())
 }
 
@@ -967,6 +1208,10 @@ fn map_finish_reason(finish_reason: &ChatReplyFinishReason) -> String {
     .to_string()
 }
 
+fn non_zero(count: u32) -> Option<u32> {
+    (count > 0).then_some(count)
+}
+
 fn usage_from_stats(
     stats: &ChatReplyStats,
     prefix_cache: bool,
@@ -975,6 +1220,7 @@ fn usage_from_stats(
     let prefilled_tokens = stats.tokens_count_input.unwrap_or(0);
     let prompt_tokens = prefilled_tokens + cached_tokens;
     let completion_tokens = stats.tokens_count_output.unwrap_or(0);
+    let speculator = stats.speculator_stats.as_ref();
     ChatCompletionUsage {
         prompt_tokens,
         completion_tokens,
@@ -982,10 +1228,11 @@ fn usage_from_stats(
         prompt_tokens_details: prefix_cache.then_some(ChatCompletionPromptTokensDetails {
             cached_tokens,
         }),
-        spec_verify_ct: stats
-            .speculator_stats
-            .as_ref()
-            .map(|speculator_stats| speculator_stats.num_decode_forward_passes),
+        spec_verify_ct: speculator.map(|speculator| speculator.num_decode_forward_passes),
+        spec_tokens_per_pass: speculator.map(|speculator| speculator.tokens_per_forward_pass),
+        spec_lookup_passes: speculator.and_then(|speculator| non_zero(speculator.num_lookup_passes)),
+        spec_lookup_accepted: speculator.and_then(|speculator| non_zero(speculator.num_lookup_tokens_accepted)),
+        spec_lookup_proposed: speculator.and_then(|speculator| non_zero(speculator.num_lookup_tokens_proposed)),
     }
 }
 
@@ -1059,6 +1306,19 @@ fn stream_error_response(error: &ChatSessionError) -> (Status, OaiErrorResponse)
 
 fn stream_error_body(error: &ChatSessionError) -> OaiErrorResponse {
     stream_error_response(error).1
+}
+
+/// How often a request queued behind another one proves the connection is alive: a newline
+/// for blocking responses, an SSE comment for streams. Milliseconds so tests can shorten it.
+static KEEPALIVE_PERIOD_MS: AtomicU64 = AtomicU64::new(3_000);
+
+fn keepalive_period() -> std::time::Duration {
+    std::time::Duration::from_millis(KEEPALIVE_PERIOD_MS.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+fn set_sse_keepalive_period_for_tests(period: std::time::Duration) {
+    KEEPALIVE_PERIOD_MS.store(u64::try_from(period.as_millis()).unwrap_or(u64::MAX).max(1), Ordering::Relaxed);
 }
 
 /// Longest the blocking path waits for generation to start or fail before it
@@ -1315,6 +1575,7 @@ async fn run_blocking(
     created: i64,
     prefix_cache: bool,
     parameter_types: ToolParameterTypes,
+    stop: Option<StopMatcher>,
     is_sidecar: bool,
     arbiter: Option<GpuPriorityArbiter>,
     sender: mpsc::UnboundedSender<Vec<u8>>,
@@ -1328,7 +1589,7 @@ async fn run_blocking(
     // what makes it drop the body receiver that `sender.closed()` observes. A
     // periodic newline — insignificant leading whitespace for the JSON body —
     // keeps forcing that write while the request queues and generates.
-    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(3));
+    let mut keepalive = tokio::time::interval(keepalive_period());
 
     // Each model session has its own mutex. Let the independent sidecar lane run
     // alongside the primary model; Metal command buffers use separate per-stream
@@ -1354,6 +1615,9 @@ async fn run_blocking(
             },
         }
     };
+    // From the full list: on a prefix-cache hit `input` holds only the new messages, and the
+    // tools message is not among them.
+    let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
     let input = match prepare_input(&session, messages, prefix_cache).await {
         Ok(input) => input,
         Err(error) => {
@@ -1371,6 +1635,7 @@ async fn run_blocking(
     // cannot be cancelled: racing each chunk against the channel closing
     // notices a disconnect mid-generation. Cancelling stops the backend at the
     // next token boundary and lets the session run its cancelled-turn cleanup.
+    let mut stop = stop.map(StopState::new);
     let stream = session.reply_with_stream(input, config).await;
     let mut final_replies = Vec::new();
     loop {
@@ -1397,6 +1662,19 @@ async fn run_blocking(
                 // can only be reported inside the committed 200 body.
                 early.started();
                 final_replies = replies;
+                // Stop sequences apply to the content text only. Text a bare-JSON tool call
+                // may still turn into (see `withhold_stream_text`) is not matched until the end.
+                if let (Some(stop), Some(reply)) = (stop.as_mut(), final_replies.last()) {
+                    let text = reply.message.text().unwrap_or_default();
+                    if !withhold_stream_text(has_tools, &text) {
+                        stop.feed(&text);
+                    }
+                    if stop.is_stopped() {
+                        // Generation is over as far as the client is concerned: stop the backend.
+                        cancel_and_drain(&stream).await;
+                        break;
+                    }
+                }
             },
             ChatSessionStreamChunk::ToolResults {
                 ..
@@ -1422,21 +1700,42 @@ async fn run_blocking(
         return;
     };
     early.started();
-    let tool_calls = reply_tool_calls(&reply.message, &parameter_types);
+    // Text withheld during generation (see above) and the final text are matched here, so a stop
+    // string in a reply that was not cut short still truncates it.
+    let stopped_text = stop.and_then(|mut stop| {
+        if !stop.is_stopped() {
+            stop.feed(&reply.message.text().unwrap_or_default());
+        }
+        stop.is_stopped().then_some(stop.released)
+    });
+    let stopped = stopped_text.is_some();
+    // A stop match ends the reply there: anything the model went on to write (tool calls
+    // included) is not part of the answer.
+    let tool_calls = if stopped { None } else { reply_tool_calls(&reply.message, &parameter_types) };
     // OpenAI sets content to null (not "") on tool call replies.
-    let content = reply.message.text().or_else(|| tool_calls.is_none().then(String::new));
-    let mut finish_reason = reply.finish_reason.as_ref().map(map_finish_reason).unwrap_or_else(|| "stop".to_string());
+    let content = match stopped_text {
+        Some(truncated) => Some(truncated),
+        None => reply.message.text().or_else(|| tool_calls.is_none().then(String::new)),
+    };
+    let mut finish_reason = if stopped {
+        "stop".to_string()
+    } else {
+        reply.finish_reason.as_ref().map(map_finish_reason).unwrap_or_else(|| "stop".to_string())
+    };
     // Calls the parser could not finalize must not execute as a partial batch.
     // OpenAI has no finish reason for this; providers signal terminal errors with
     // unrecognized reasons (pi maps them to a thrown provider error), so the turn
     // fails loudly instead of stalling on an absent or incomplete tool_calls array.
-    let has_unfinished_candidates =
-        reply.message.content.iter().any(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. }));
+    let has_unfinished_candidates = !stopped
+        && reply.message.content.iter().any(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. }));
     if finish_reason == "tool_calls" && (tool_calls.is_none() || has_unfinished_candidates) {
         finish_reason = "malformed_tool_call".to_string();
     }
-    let wrapped_arguments =
-        reply.message.tool_calls().iter().filter(|call| call.arguments.json.contains(UNPARSED_ARGUMENTS_KEY)).count();
+    let wrapped_arguments = if stopped {
+        0
+    } else {
+        reply.message.tool_calls().iter().filter(|call| call.arguments.json.contains(UNPARSED_ARGUMENTS_KEY)).count()
+    };
     let mut notes = Vec::new();
     if has_unfinished_candidates {
         notes.push("model generated unfinished tool call(s)".to_string());
@@ -1474,6 +1773,7 @@ async fn run_stream(
     created: i64,
     prefix_cache: bool,
     parameter_types: ToolParameterTypes,
+    stop: Option<StopMatcher>,
     is_sidecar: bool,
     arbiter: Option<GpuPriorityArbiter>,
     sender: mpsc::UnboundedSender<Event>,
@@ -1490,12 +1790,22 @@ async fn run_stream(
 
     // Same as the blocking path: don't start generating for a client that
     // disconnected while queued on the session.
-    let session = tokio::select! {
-        session = session.lock() => session,
-        () = sender.closed() => {
-            log.fail("client disconnected");
-            return;
-        },
+    // While queued, a periodic SSE comment (ignored by clients) keeps proxies and client read
+    // timeouts from dropping the idle connection, and makes Rocket notice a vanished client.
+    let period = keepalive_period();
+    let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let mut lock = std::pin::pin!(session.lock());
+    let session = loop {
+        tokio::select! {
+            session = &mut lock => break session,
+            () = sender.closed() => {
+                log.fail("client disconnected");
+                return;
+            },
+            _ = keepalive.tick() => {
+                let _ = sender.send(Event::comment(" keep-alive"));
+            },
+        }
     };
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
     let input = match prepare_input(&session, messages, prefix_cache).await {
@@ -1523,6 +1833,8 @@ async fn run_stream(
         None,
     )));
 
+    let mut stop = stop.map(StopState::new);
+    let mut stopped = false;
     let stream = session.reply_with_stream(input, config).await;
     let mut emitted = 0usize;
     let mut emitted_reasoning = 0usize;
@@ -1585,24 +1897,39 @@ async fn run_stream(
                 let text = reply.message.text().unwrap_or_default();
                 let start = (emitted..=text.len()).find(|&index| text.is_char_boundary(index)).unwrap_or(text.len());
                 if !withhold_stream_text(has_tools, &text) && text.len() > start {
-                    let delta = text[start..].to_string();
                     emitted = text.len();
-                    let sent = sender.send(Event::data(chunk_json(
-                        &id,
-                        &model,
-                        created,
-                        StreamDelta {
-                            content: Some(delta),
-                            ..StreamDelta::default()
-                        },
-                        None,
-                        None,
-                    )));
-                    if sent.is_err() {
-                        cancel_and_drain(&stream).await;
-                        log.fail("client disconnected");
-                        return;
+                    // With stop sequences only the released part is sent; the held-back tail
+                    // (a possible stop prefix) is released later or dropped on a match.
+                    let delta = match stop.as_mut() {
+                        Some(stop) => stop.feed(&text),
+                        None => text[start..].to_string(),
+                    };
+                    if !delta.is_empty() {
+                        let sent = sender.send(Event::data(chunk_json(
+                            &id,
+                            &model,
+                            created,
+                            StreamDelta {
+                                content: Some(delta),
+                                ..StreamDelta::default()
+                            },
+                            None,
+                            None,
+                        )));
+                        if sent.is_err() {
+                            cancel_and_drain(&stream).await;
+                            log.fail("client disconnected");
+                            return;
+                        }
                     }
+                }
+                if stop.as_ref().is_some_and(StopState::is_stopped) {
+                    // A stop string completed: nothing after it (further text, tool calls) is
+                    // part of the answer. Cancel the backend now instead of generating on.
+                    stopped = true;
+                    final_stats = Some(reply.stats.clone());
+                    cancel_and_drain(&stream).await;
+                    break;
                 }
 
                 let finished_count = reply.message.tool_calls().len();
@@ -1735,13 +2062,30 @@ async fn run_stream(
         // Text that was reclassified into tool calls is gone from it and stays suppressed.
         let start =
             (emitted..=final_text.len()).find(|&index| final_text.is_char_boundary(index)).unwrap_or(final_text.len());
-        if final_text.len() > start {
+        let mut tail = if final_text.len() > start {
+            final_text[start..].to_string()
+        } else {
+            String::new()
+        };
+        if let Some(stop) = stop.as_mut().filter(|_| !stopped) {
+            // The held-back possible stop prefix is part of the text only while the final
+            // message still contains it (it may have been reclassified into a tool call).
+            tail = if final_text.len() < emitted {
+                String::new()
+            } else {
+                let mut released = stop.feed(&final_text);
+                released.push_str(&stop.matcher.finish());
+                released
+            };
+            stopped = stop.is_stopped();
+        }
+        if !tail.is_empty() {
             let sent = sender.send(Event::data(chunk_json(
                 &id,
                 &model,
                 created,
                 StreamDelta {
-                    content: Some(final_text[start..].to_string()),
+                    content: Some(tail),
                     ..StreamDelta::default()
                 },
                 None,
@@ -1752,6 +2096,12 @@ async fn run_stream(
                 log.fail("client disconnected");
                 return;
             }
+        }
+        if stopped {
+            // A stop sequence ends the reply as a plain stop, whatever the backend reported.
+            finish_reason = "stop".to_string();
+            final_had_candidates = false;
+            wrapped_arguments = 0;
         }
         // Same guard as the blocking path: calls the parser could not finalize must not
         // execute as a partial batch, so the turn reports a malformed tool call instead of
@@ -1851,6 +2201,10 @@ pub async fn handle_chat_completions(
         tracing::info!("rejected: {message}");
         return invalid_request_response(param, "out_of_range", message);
     }
+    if let Some(n) = ignored_n(&request) {
+        warn_ignored_n_once(n);
+    }
+    let stop = StopMatcher::new(requested_stop_sequences(&request));
 
     let route = match resolve_route(request.model.as_deref(), chat) {
         Ok(route) => route,
@@ -1953,7 +2307,9 @@ pub async fn handle_chat_completions(
             return invalid_request_response("response_format", error.code(), error.message());
         },
     };
-    let messages = match build_messages_with_default_effort(&request, target.thinking_support, route.default_effort) {
+    // Last reader of the request's messages: move them instead of cloning every text part and image.
+    let oai_messages = std::mem::take(&mut request.messages);
+    let messages = match build_messages_owned(&request, oai_messages, target.thinking_support, route.default_effort) {
         Ok(messages) => messages,
         Err(error) => {
             let param = error.param();
@@ -1982,6 +2338,7 @@ pub async fn handle_chat_completions(
                 created,
                 target.prefix_cache,
                 parameter_types,
+                stop,
                 route.is_sidecar,
                 arbiter,
                 sender,
@@ -2006,6 +2363,7 @@ pub async fn handle_chat_completions(
                 created,
                 target.prefix_cache,
                 parameter_types,
+                stop,
                 route.is_sidecar,
                 arbiter,
                 sender,

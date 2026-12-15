@@ -1057,3 +1057,226 @@ fn log_body_text_borrows_unless_json_needs_normalizing() {
     assert!(matches!(log_body_text("{broken", true), std::borrow::Cow::Borrowed(_)));
     assert_eq!(log_body_text(r#"{ "a" : 1 }"#, true), r#"{"a":1}"#);
 }
+
+fn stats_with_speculator(speculator: Option<uzu::types::session::chat::ChatReplySpeculatorStats>) -> ChatReplyStats {
+    ChatReplyStats {
+        tokens_count_input: Some(10),
+        tokens_count_output: Some(5),
+        speculator_stats: speculator,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn usage_without_speculator_has_no_spec_fields() {
+    let usage = serde_json::to_value(usage_from_stats(&stats_with_speculator(None), false)).unwrap();
+    let object = usage.as_object().unwrap();
+    for key in ["spec_verify_ct", "spec_tokens_per_pass", "spec_lookup_passes", "spec_lookup_accepted", "spec_lookup_proposed"]
+    {
+        assert!(!object.contains_key(key), "{key} must be absent: {usage}");
+    }
+    assert_eq!(usage["total_tokens"], 15);
+}
+
+#[test]
+fn usage_reports_speculation_stats_additively() {
+    let speculator = uzu::types::session::chat::ChatReplySpeculatorStats {
+        tokens_per_forward_pass: 2.5,
+        num_decode_forward_passes: 40,
+        num_lookup_passes: 7,
+        num_lookup_tokens_proposed: 21,
+        num_lookup_tokens_accepted: 14,
+    };
+    let usage = serde_json::to_value(usage_from_stats(&stats_with_speculator(Some(speculator)), false)).unwrap();
+    assert_eq!(usage["spec_verify_ct"], 40);
+    assert_eq!(usage["spec_tokens_per_pass"], 2.5);
+    assert_eq!(usage["spec_lookup_passes"], 7);
+    assert_eq!(usage["spec_lookup_proposed"], 21);
+    assert_eq!(usage["spec_lookup_accepted"], 14);
+    // Existing fields are unchanged.
+    assert_eq!(usage["prompt_tokens"], 10);
+    assert_eq!(usage["completion_tokens"], 5);
+}
+
+#[test]
+fn usage_skips_lookup_counters_when_lookup_is_off() {
+    let speculator = uzu::types::session::chat::ChatReplySpeculatorStats {
+        tokens_per_forward_pass: 1.0,
+        num_decode_forward_passes: 5,
+        ..Default::default()
+    };
+    let usage = serde_json::to_value(usage_from_stats(&stats_with_speculator(Some(speculator)), false)).unwrap();
+    assert_eq!(usage["spec_verify_ct"], 5);
+    assert_eq!(usage["spec_tokens_per_pass"], 1.0);
+    for key in ["spec_lookup_passes", "spec_lookup_accepted", "spec_lookup_proposed"] {
+        assert!(usage.get(key).is_none(), "{key} must be skipped when zero: {usage}");
+    }
+}
+
+fn matcher(stops: &[&str]) -> StopMatcher {
+    StopMatcher::new(stops.iter().map(|stop| stop.to_string()).collect()).expect("non-empty stops")
+}
+
+/// Feeds `chunks` and returns (everything emitted, whether it stopped).
+fn run_matcher(
+    stops: &[&str],
+    chunks: &[&str],
+) -> (String, bool) {
+    let mut matcher = matcher(stops);
+    let mut out = String::new();
+    for chunk in chunks {
+        out.push_str(&matcher.push(chunk));
+        if matcher.is_stopped() {
+            break;
+        }
+    }
+    out.push_str(&matcher.finish());
+    (out, matcher.is_stopped())
+}
+
+#[test]
+fn stop_matcher_needs_non_empty_stops() {
+    assert!(StopMatcher::new(Vec::new()).is_none());
+    assert!(StopMatcher::new(vec![String::new()]).is_none());
+    assert!(StopMatcher::new(vec![String::new(), "x".to_string()]).is_some());
+}
+
+#[test]
+fn stop_matcher_truncates_before_the_first_stop() {
+    assert_eq!(run_matcher(&["END"], &["hello END world"]), ("hello ".to_string(), true));
+    assert_eq!(run_matcher(&["END"], &["END"]), (String::new(), true));
+    assert_eq!(run_matcher(&["END"], &["no stop here"]), ("no stop here".to_string(), false));
+}
+
+#[test]
+fn stop_matcher_handles_every_chunk_split_of_the_same_text() {
+    let text = "abc END def";
+    for split in 0..=text.len() {
+        let (head, tail) = text.split_at(split);
+        assert_eq!(run_matcher(&["END"], &[head, tail]), ("abc ".to_string(), true), "split at {split}");
+    }
+    // One character at a time.
+    let chars: Vec<String> = text.chars().map(String::from).collect();
+    let chunks: Vec<&str> = chars.iter().map(String::as_str).collect();
+    assert_eq!(run_matcher(&["END"], &chunks), ("abc ".to_string(), true));
+}
+
+#[test]
+fn stop_matcher_flushes_a_prefix_that_never_completes() {
+    assert_eq!(run_matcher(&["END"], &["ab", "EN"]), ("abEN".to_string(), false));
+    assert_eq!(run_matcher(&["END"], &["abE", "Nx"]), ("abENx".to_string(), false));
+}
+
+#[test]
+fn stop_matcher_holds_back_only_the_possible_prefix() {
+    let mut matcher = matcher(&["END"]);
+    assert_eq!(matcher.push("hello "), "hello ");
+    assert_eq!(matcher.push("E"), "");
+    assert_eq!(matcher.push("N"), "");
+    // "EN" turns out not to be a stop: both are released together with the new text.
+    assert_eq!(matcher.push("x"), "ENx");
+    assert_eq!(matcher.push("EN"), "");
+    assert_eq!(matcher.push("D!"), "");
+    assert!(matcher.is_stopped());
+    assert_eq!(matcher.finish(), "");
+}
+
+#[test]
+fn stop_matcher_handles_multiple_stops_and_picks_the_first_to_complete() {
+    assert_eq!(run_matcher(&["foo", "bar"], &["xx bar yy foo"]), ("xx ".to_string(), true));
+    assert_eq!(run_matcher(&["foo", "bar"], &["xx fo", "o bar"]), ("xx ".to_string(), true));
+    // Of two stops ending at the same place, the longer one (earlier start) wins.
+    assert_eq!(run_matcher(&["END", "ND"], &["a END"]), ("a ".to_string(), true));
+}
+
+#[test]
+fn stop_matcher_handles_overlapping_prefixes() {
+    // "aab" is only recognised after the held "aa" is re-examined against the next "b".
+    assert_eq!(run_matcher(&["aab"], &["aaaab"]), ("aa".to_string(), true));
+    assert_eq!(run_matcher(&["aab"], &["a", "a", "a", "a", "b"]), ("aa".to_string(), true));
+    assert_eq!(run_matcher(&["abab"], &["ababab"]), (String::new(), true));
+    assert_eq!(run_matcher(&["abab"], &["xababab"]), ("x".to_string(), true));
+    // A shorter stop completing inside a longer pending prefix stops at once.
+    assert_eq!(run_matcher(&["abcd", "c"], &["ab", "c", "d"]), ("ab".to_string(), true));
+    assert_eq!(run_matcher(&["```", "``"], &["x`", "`", "`"]), ("x".to_string(), true));
+}
+
+#[test]
+fn stop_matcher_handles_unicode() {
+    assert_eq!(run_matcher(&["终"], &["你好终止"]), ("你好".to_string(), true));
+    assert_eq!(run_matcher(&["🛑stop"], &["go 🛑", "st", "op more"]), ("go ".to_string(), true));
+    assert_eq!(run_matcher(&["ée"], &["caf", "é", "x"]), ("caféx".to_string(), false));
+    assert_eq!(run_matcher(&["ée"], &["cafée"]), ("caf".to_string(), true));
+    assert_eq!(run_matcher(&["\n\n"], &["para one\n", "\npara two"]), ("para one".to_string(), true));
+}
+
+#[test]
+fn stop_matcher_ignores_input_after_stopping() {
+    let mut matcher = matcher(&["x"]);
+    assert_eq!(matcher.push("ax"), "a");
+    assert_eq!(matcher.push("more"), "");
+    assert_eq!(matcher.finish(), "");
+}
+
+#[test]
+fn stop_value_parsing_follows_openai_semantics() {
+    let parse = |json: serde_json::Value| parse_stop_sequences(Some(&json));
+    assert_eq!(parse(serde_json::json!("END")), Ok(vec!["END".to_string()]));
+    assert_eq!(parse(serde_json::json!(["a", "b"])), Ok(vec!["a".to_string(), "b".to_string()]));
+    assert_eq!(parse(serde_json::json!("")), Ok(Vec::new()));
+    assert_eq!(parse(serde_json::json!(["", "a", ""])), Ok(vec!["a".to_string()]));
+    assert_eq!(parse(serde_json::json!(["a", "a"])), Ok(vec!["a".to_string()]));
+    assert_eq!(parse(serde_json::Value::Null), Ok(Vec::new()));
+    assert_eq!(parse_stop_sequences(None), Ok(Vec::new()));
+    assert!(parse(serde_json::json!(5)).is_err());
+    assert!(parse(serde_json::json!([1])).is_err());
+    assert!(parse(serde_json::json!({"a": 1})).is_err());
+    assert!(parse(serde_json::json!(["a", "b", "c", "d", "e"])).is_err());
+    assert!(parse(serde_json::json!(["a", "b", "c", "d"])).is_ok());
+}
+
+#[test]
+fn strict_stop_parsing_rejects_over_long_strings() {
+    let parse = |json: serde_json::Value| parse_stop_sequences(Some(&json));
+    let max = "a".repeat(256);
+    assert_eq!(parse(serde_json::json!(max.clone())), Ok(vec![max]));
+    assert!(parse(serde_json::json!("a".repeat(257))).is_err());
+    assert!(parse(serde_json::json!(["ok", "é".repeat(129)])).is_err(), "limit is in bytes");
+}
+
+#[test]
+fn lenient_stop_keeps_first_four_non_empty_and_skips_over_long_strings() {
+    let lenient = |json: &str| requested_stop_sequences(&request(json));
+    let strings = |stops: &[&str]| stops.iter().map(|stop| stop.to_string()).collect::<Vec<_>>();
+    assert_eq!(lenient(r#"{"messages":[],"stop":["", "a", "b", "c", "d", "e", "f"]}"#), strings(&["a", "b", "c", "d"]));
+    let long = "x".repeat(257);
+    assert_eq!(lenient(&format!(r#"{{"messages":[],"stop":["a", "{long}", "b"]}}"#)), strings(&["a", "b"]));
+    assert!(lenient(&format!(r#"{{"messages":[],"stop":"{long}"}}"#)).is_empty());
+    let max = "y".repeat(256);
+    assert_eq!(lenient(&format!(r#"{{"messages":[],"stop":"{max}"}}"#)), vec![max]);
+    // Duplicates do not use up the budget; an over-long entry does not either.
+    assert_eq!(lenient(&format!(r#"{{"messages":[],"stop":["a","a","{long}","b","c","d","e"]}}"#)), strings(&["a", "b", "c", "d"]));
+}
+
+#[test]
+fn n_greater_than_one_is_detected_for_the_ignored_warning() {
+    let ignored = |json: &str| ignored_n(&request(json));
+    assert_eq!(ignored(r#"{"messages":[],"n":3}"#), Some(3));
+    assert_eq!(ignored(r#"{"messages":[],"n":1}"#), None);
+    assert_eq!(ignored(r#"{"messages":[]}"#), None);
+    assert_eq!(ignored(r#"{"messages":[],"n":"2"}"#), None);
+}
+
+#[test]
+fn message_conversion_moves_text_and_images() {
+    let request = request(
+        r#"{"messages":[
+            {"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]},
+            {"role":"tool","tool_call_id":"c1","content":"result"}
+        ]}"#,
+    );
+    let expected = to_chat_messages(&request.messages);
+    let moved = into_chat_messages(request.messages);
+    assert_eq!(moved, expected);
+    assert!(matches!(moved[0].content.last(), Some(ChatContentBlock::Image { bytes }) if !bytes.is_empty()));
+}

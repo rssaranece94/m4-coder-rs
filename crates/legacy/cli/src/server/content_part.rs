@@ -17,14 +17,18 @@ where
         Some(serde_json::Value::String(text)) => Ok(vec![OaiContentPart::Text(text)]),
         Some(serde_json::Value::Array(parts)) => {
             let mut content = Vec::new();
-            for part in &parts {
+            // Parts are consumed so text moves out of the parsed value instead of being copied.
+            for mut part in parts {
                 match part.get("type").and_then(serde_json::Value::as_str) {
                     Some("text") => {
-                        let text = part.get("text").and_then(serde_json::Value::as_str).unwrap_or_default();
+                        let text = match part.get_mut("text").map(serde_json::Value::take) {
+                            Some(serde_json::Value::String(text)) => text,
+                            _ => String::new(),
+                        };
                         // Adjacent text parts form one text block.
                         match content.last_mut() {
-                            Some(OaiContentPart::Text(previous)) => previous.push_str(text),
-                            _ => content.push(OaiContentPart::Text(text.to_string())),
+                            Some(OaiContentPart::Text(previous)) => previous.push_str(&text),
+                            _ => content.push(OaiContentPart::Text(text)),
                         }
                     },
                     Some("image_url") => {

@@ -83,7 +83,8 @@ enum Commands {
         /// Largest accepted request body in MiB.
         #[arg(long, value_name = "N", default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=4096))]
         max_body_mb: u64,
-        /// Reject `n > 1` and non-empty `stop` with HTTP 400 instead of silently ignoring them.
+        /// Reject `n > 1` and malformed `stop` (not a string or array of at most 4 strings) with HTTP 400
+        /// instead of silently ignoring them. Valid `stop` sequences are always honoured.
         #[arg(long)]
         strict_openai_params: bool,
         /// Answer 429 when more than N coder requests are already waiting for the session
