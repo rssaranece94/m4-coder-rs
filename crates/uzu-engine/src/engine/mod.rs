@@ -44,7 +44,11 @@ impl<B: Backend> Engine<B> {
     pub async fn with_governor_config(config: MemoryGovernorConfig) -> Result<Arc<Self>, EngineNewError<B>> {
         let context = <B::Context as Context>::new().await.map_err(EngineNewError::Backend)?;
         let capture_span = CAPTURE_MATCHER.capture::<B>(&context, "")?;
-        let governor = MemoryGovernor::new(config);
+        let governor = if governor::per_engine_governor_requested() {
+            MemoryGovernor::new(config)
+        } else {
+            MemoryGovernor::new_process_shared(config)
+        };
         let weak_context = Arc::downgrade(&context);
         governor.attach_backend_probe(Arc::new(move || weak_context.upgrade().and_then(|ctx| ctx.current_memory_usage())));
 
@@ -55,7 +59,15 @@ impl<B: Backend> Engine<B> {
         }))
     }
 
-    /// Returns the engine's process-shared [`MemoryGovernor`].
+    /// Returns the engine's [`MemoryGovernor`].
+    ///
+    /// Reservation accounting is process-wide (shared with every other [`Engine`]
+    /// in the process); the config, stats and [`GpuPriorityArbiter`](governor::GpuPriorityArbiter)
+    /// are per engine.
+    ///
+    /// Kill switch: setting env `UZU_GOVERNOR_PER_ENGINE` to `1` or `true` before creating the
+    /// engine makes it use an isolated per-engine governor (the pre-process-wide behaviour).
+    /// Unset (default) means process-shared accounting.
     pub fn governor(&self) -> &Arc<MemoryGovernor> {
         &self.governor
     }

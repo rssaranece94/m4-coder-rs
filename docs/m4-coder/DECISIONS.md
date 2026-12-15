@@ -75,3 +75,15 @@
   7. **DFlash shapes validated at load** (`tree_budget >= 2`, depth bounds, `top_k/rank >= 1`, selector vocab == draft vocab, weaver weights present); unsupported speculator types return errors instead of `todo!()`. The shipped Ollama path configs are unaffected.
   8. **ThinkingGuard:** a one-time warning when `max_thinking_tokens` is set but the tokenizer has no single `</think>` token; only the root row of a speculative tree is forced (other rows keep the grammar mask), so `</think></think>` can no longer be emitted; an out-of-vocab close token yields a permissive mask, never uninitialised memory. The cap is soft by up to one speculative pass.
 - **Known limits:** metal-only code (`as_metal_buffer`) and the live ANE path were not compiled/exercised on the CPU-only dev host; verify on the M4 Pro (ANE prefill at 4096 and, with the override, 4097/≈4920 tokens against Metal parity). A grammar that is engaged during thinking still rejects a forced `</think>` (pre-existing). Rollback: revert the Phase 4 commits on `fix/phase4-ane`; `UZU_ANE_PREFILL_MAX_TOKENS` adjusts the ANE cap without a code change.
+
+## ADR-008: Process-Wide Memory Governor Accounting
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** On the M4 Pro, overlapping real-weight tests loaded two Qwen4 models (~20 GiB each) in one process and the second load died mid-way with a Metal command-buffer fault instead of a clean governor error. Each `Engine` built its own `MemoryGovernor`, loads reserve before allocating, and the device probe was ~0 for both, so both admissions passed. (The test overlap itself was fixed separately: the libtest-mimic harness ignored `RUST_TEST_THREADS`, and four Qwen4 tests skipped `GPU_MEM_TEST_LOCK`.)
+- **Decisions:**
+  1. **Accounting is process-wide; config, stats and GPU arbiter stay per engine.** `Engine::with_governor_config` uses `MemoryGovernor::new_process_shared`, whose reservations count in one static process total; admission checks `max(process_total, device_probe) + bytes` against the engine's own limits. Lock order: process lock, then governor state. `MemoryGovernor::new` stays isolated (unit tests).
+  2. **Chosen over one shared governor object** because engines may carry different configs and arbiters; production already shares a single engine, so server behaviour is unchanged.
+  3. **Safety net:** dropping a process-shared governor returns any orphaned (committed, never released) bytes to the process total.
+  4. **Kill switch:** `UZU_GOVERNOR_PER_ENGINE=1` restores isolated per-engine accounting without a code change.
+  5. `MemorySnapshot` gains `process_reserved_bytes` (additive); `effective_used_bytes` and pressure use it.
+- **Known limits:** the transient packed weight copies made while building MoE layers (`backends/metal/kernel/moe/mega.rs`) are still not reserved; an engine with a small custom limit can be refused because of another engine's reservations (intended). Rollback: revert the commit, or set `UZU_GOVERNOR_PER_ENGINE=1`.

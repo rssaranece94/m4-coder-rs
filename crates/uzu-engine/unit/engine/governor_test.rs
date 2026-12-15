@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 
+use std::sync::Barrier;
+
 use futures::executor::block_on;
 use uzu_engine_macros::uzu_test;
 
@@ -470,4 +472,235 @@ fn engine_initializes_governor_and_exposes_context() {
     let engine = block_on(Engine::<Cpu>::with_governor_config(cfg)).expect("cpu engine");
     assert_eq!(engine.governor().config(), cfg);
     assert_eq!(engine.current_memory_usage(), engine.context().current_memory_usage());
+}
+
+// ---- process-shared accounting ----
+//
+// NOTE: these tests assume serial execution (`RUST_TEST_THREADS=1`, the repo default, or
+// nextest). They also serialize among themselves via `PROCESS_TEST_LOCK`, but other tests
+// that create process-shared governors and hold reservations concurrently could still skew
+// the observed totals.
+//
+// These tests mutate the process-wide reservation total, so they are serialized
+// with a test-only mutex and assert on deltas against the total observed at start.
+
+static PROCESS_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn process_total() -> usize {
+    MemoryGovernor::new_process_shared(test_config()).snapshot().process_reserved_bytes
+}
+
+fn delta_since(base: usize) -> usize {
+    let now = process_total();
+    now.checked_sub(base).unwrap_or_else(|| {
+        panic!(
+            "process reserved total fell from {base} to {now}: another test released process-shared \
+             reservations concurrently (these tests require serial execution)"
+        )
+    })
+}
+
+/// Config whose wired limit is `base + 1000`, so the tests behave identically
+/// regardless of reservations other code holds in the process total.
+fn shared_config(base: usize) -> MemoryGovernorConfig {
+    MemoryGovernorConfig {
+        wired_limit_bytes: base + 1_000,
+        high_watermark_bytes: base + 700,
+        critical_watermark_bytes: base + 900,
+    }
+}
+
+#[uzu_test]
+fn process_shared_governors_see_each_others_reservations() {
+    let _serial = PROCESS_TEST_LOCK.lock();
+    let base = process_total();
+    let cfg = shared_config(base);
+    let g1 = MemoryGovernor::new_process_shared(cfg);
+    let g2 = MemoryGovernor::new_process_shared(cfg);
+
+    let guard1 = g1.try_reserve("m1", ModelRole::MainCoder, 800).unwrap();
+    assert_eq!(delta_since(base), 800);
+    assert_eq!(g2.snapshot().logical_reserved_bytes, 0);
+    assert_eq!(g2.snapshot().effective_used_bytes, base + 800);
+
+    let err = g2.try_reserve("m2", ModelRole::MainCoder, 300).unwrap_err();
+    assert!(matches!(err, MemoryGovernorError::WouldExceedWiredCap { .. }), "{err:?}");
+    assert_eq!(delta_since(base), 800, "refused reserve must not change the total");
+
+    drop(guard1);
+    assert_eq!(process_total(), base);
+    let guard2 = g2.try_reserve("m2", ModelRole::MainCoder, 300).unwrap();
+    assert_eq!(delta_since(base), 300);
+    drop(guard2);
+    assert_eq!(process_total(), base);
+}
+
+#[uzu_test]
+fn process_shared_release_model_and_release_decrement_process_total() {
+    let _serial = PROCESS_TEST_LOCK.lock();
+    let base = process_total();
+    let gov = MemoryGovernor::new_process_shared(shared_config(base));
+    gov.try_reserve("a", ModelRole::MainCoder, 400).unwrap().commit();
+    gov.try_reserve("a", ModelRole::KvCache, 100).unwrap().commit();
+    gov.try_reserve("b", ModelRole::Sidecar, 50).unwrap().commit();
+    assert_eq!(delta_since(base), 550);
+
+    gov.release("a", ModelRole::KvCache, 999);
+    assert_eq!(delta_since(base), 450);
+    gov.release_model("a");
+    assert_eq!(delta_since(base), 50);
+    gov.release_model("a");
+    gov.release("zzz", ModelRole::KvCache, 10);
+    assert_eq!(delta_since(base), 50);
+    gov.release_model("b");
+    assert_eq!(process_total(), base);
+}
+
+#[uzu_test]
+fn process_shared_snapshot_pressure_uses_process_total() {
+    let _serial = PROCESS_TEST_LOCK.lock();
+    let base = process_total();
+    let cfg = shared_config(base);
+    let g1 = MemoryGovernor::new_process_shared(cfg);
+    let g2 = MemoryGovernor::new_process_shared(cfg);
+    let _held = g1.try_reserve("m1", ModelRole::MainCoder, 750).unwrap();
+    let snap = g2.snapshot();
+    assert_eq!(snap.logical_reserved_bytes, 0);
+    assert_eq!(snap.process_reserved_bytes, base + 750);
+    assert_eq!(snap.effective_used_bytes, base + 750);
+    assert_eq!(snap.pressure, MemoryPressureLevel::HighWatermark);
+    assert!(g2.needs_compaction());
+}
+
+#[uzu_test]
+fn process_shared_concurrent_reserves_never_exceed_limit() {
+    const THREADS_PER_GOVERNOR: usize = 8;
+    const CHUNK: usize = 100;
+    let _serial = PROCESS_TEST_LOCK.lock();
+    let base = process_total();
+    let cfg = shared_config(base);
+    let governors = [MemoryGovernor::new_process_shared(cfg), MemoryGovernor::new_process_shared(cfg)];
+    let barrier = Arc::new(Barrier::new(THREADS_PER_GOVERNOR * 2));
+    let admitted = Arc::new(AtomicUsize::new(0));
+
+    let handles: Vec<_> = (0..THREADS_PER_GOVERNOR * 2)
+        .map(|i| {
+            let gov = Arc::clone(&governors[i % 2]);
+            let barrier = Arc::clone(&barrier);
+            let admitted = Arc::clone(&admitted);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut held = Vec::new();
+                for _ in 0..4 {
+                    if let Ok(guard) = gov.try_reserve(&format!("m{i}"), ModelRole::MainCoder, CHUNK) {
+                        admitted.fetch_add(CHUNK, Ordering::SeqCst);
+                        held.push(guard);
+                    }
+                }
+                held
+            })
+        })
+        .collect();
+    let held: Vec<_> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+
+    // 64 attempts of 100 bytes against a 1000-byte budget: exactly 10 fit.
+    assert_eq!(admitted.load(Ordering::SeqCst), 1_000);
+    assert_eq!(held.len(), 10);
+    assert_eq!(delta_since(base), 1_000);
+    drop(held);
+    assert_eq!(process_total(), base);
+}
+
+#[uzu_test]
+fn plain_governors_remain_isolated() {
+    let _serial = PROCESS_TEST_LOCK.lock();
+    let base = process_total();
+    let cfg = test_config();
+    let g1 = MemoryGovernor::new(cfg);
+    let g2 = MemoryGovernor::new(cfg);
+    let _a = g1.try_reserve("m1", ModelRole::MainCoder, 800).unwrap();
+    let _b = g2.try_reserve("m2", ModelRole::MainCoder, 800).unwrap();
+    assert_eq!(g1.snapshot().logical_reserved_bytes, 800);
+    assert_eq!(g2.snapshot().logical_reserved_bytes, 800);
+    assert_eq!(process_total(), base, "plain governors must not touch the process total");
+}
+
+#[uzu_test]
+fn engines_share_process_accounting() {
+    let _serial = PROCESS_TEST_LOCK.lock();
+    let base = process_total();
+    let cfg = shared_config(base);
+    let e1 = block_on(Engine::<Cpu>::with_governor_config(cfg)).expect("cpu engine 1");
+    let e2 = block_on(Engine::<Cpu>::with_governor_config(cfg)).expect("cpu engine 2");
+    let guard = e1.governor().try_reserve("big", ModelRole::MainCoder, 800).unwrap();
+    assert_eq!(e2.governor().snapshot().process_reserved_bytes, base + 800);
+    assert!(matches!(
+        e2.governor().try_reserve("big2", ModelRole::MainCoder, 300),
+        Err(MemoryGovernorError::WouldExceedWiredCap { .. })
+    ));
+    drop(guard);
+    assert!(e2.governor().try_reserve("big2", ModelRole::MainCoder, 300).is_ok());
+}
+
+#[uzu_test]
+fn dropping_process_shared_governor_returns_orphaned_reservations() {
+    let _serial = PROCESS_TEST_LOCK.lock();
+    let base = process_total();
+    let gov = MemoryGovernor::new_process_shared(shared_config(base));
+    gov.try_reserve("orphan", ModelRole::MainCoder, 300).unwrap().commit();
+    assert_eq!(delta_since(base), 300);
+    drop(gov);
+    assert_eq!(process_total(), base);
+
+    // Isolated governors never touch the process total, including on drop.
+    let plain = MemoryGovernor::new(test_config());
+    plain.try_reserve("orphan", ModelRole::MainCoder, 300).unwrap().commit();
+    drop(plain);
+    assert_eq!(process_total(), base);
+}
+
+#[uzu_test]
+fn process_shared_admission_uses_max_of_process_total_and_probe() {
+    let _serial = PROCESS_TEST_LOCK.lock();
+    let base = process_total();
+    let cfg = shared_config(base);
+    let probe_bytes = Arc::new(AtomicUsize::new(0));
+
+    let gov = MemoryGovernor::new_process_shared(cfg);
+    let probe_ref = Arc::clone(&probe_bytes);
+    gov.attach_backend_probe(Arc::new(move || Some(probe_ref.load(Ordering::Relaxed))));
+    let other = MemoryGovernor::new_process_shared(cfg);
+
+    // Case A: probe (base + 800) is larger than the process total (base + 100).
+    let _held = other.try_reserve("other", ModelRole::MainCoder, 100).unwrap();
+    probe_bytes.store(base + 800, Ordering::Relaxed);
+    assert_eq!(gov.snapshot().effective_used_bytes, base + 800);
+    assert!(matches!(
+        gov.try_reserve("a", ModelRole::MainCoder, 300),
+        Err(MemoryGovernorError::WouldExceedWiredCap { projected_bytes, .. }) if projected_bytes == base + 1_100
+    ));
+    drop(gov.try_reserve("a", ModelRole::MainCoder, 200).expect("800 + 200 fits exactly"));
+
+    // Case B: process total (base + 800) is larger than the probe (base + 100).
+    let _more = other.try_reserve("other2", ModelRole::MainCoder, 700).unwrap();
+    probe_bytes.store(base + 100, Ordering::Relaxed);
+    assert_eq!(gov.snapshot().effective_used_bytes, base + 800);
+    assert!(matches!(
+        gov.try_reserve("b", ModelRole::MainCoder, 300),
+        Err(MemoryGovernorError::WouldExceedWiredCap { projected_bytes, .. }) if projected_bytes == base + 1_100
+    ));
+    drop(gov.try_reserve("b", ModelRole::MainCoder, 200).expect("800 + 200 fits exactly"));
+}
+
+#[uzu_test]
+fn per_engine_env_value_parsing() {
+    use super::per_engine_governor_from_env_value as parse;
+    assert!(!parse(None));
+    assert!(!parse(Some("")));
+    assert!(!parse(Some("0")));
+    assert!(!parse(Some("false")));
+    assert!(!parse(Some("yes")));
+    assert!(parse(Some("1")));
+    assert!(parse(Some("true")));
+    assert!(parse(Some(" TRUE ")));
 }

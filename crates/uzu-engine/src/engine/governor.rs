@@ -50,6 +50,29 @@ fn warn_once(
     }
 }
 
+static WARNED_PER_ENGINE: AtomicBool = AtomicBool::new(false);
+/// Env kill switch: `1`/`true` makes [`Engine`](super::Engine) governors use isolated accounting.
+pub(crate) const PER_ENGINE_GOVERNOR_ENV: &str = "UZU_GOVERNOR_PER_ENGINE";
+
+/// Pure parser for [`PER_ENGINE_GOVERNOR_ENV`]: only `1` or `true` (case-insensitive, trimmed) enable it.
+pub(crate) fn per_engine_governor_from_env_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Reads [`PER_ENGINE_GOVERNOR_ENV`]; logs once when per-engine mode is active.
+pub(crate) fn per_engine_governor_requested() -> bool {
+    let enabled = per_engine_governor_from_env_value(std::env::var(PER_ENGINE_GOVERNOR_ENV).ok().as_deref());
+    if enabled {
+        warn_once(&WARNED_PER_ENGINE, || {
+            format!("uzu: {PER_ENGINE_GOVERNOR_ENV} set; each Engine uses an isolated memory governor (no process-wide accounting)")
+        });
+    }
+    enabled
+}
+
 fn fmt_gib(bytes: usize) -> String {
     let text = format!("{:.2}", bytes as f64 / GIB as f64);
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
@@ -449,7 +472,11 @@ pub enum MemoryGovernorError {
 /// Point-in-time view of logical reservations, backend allocations, and pressure state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySnapshot {
+    /// Bytes reserved through this governor only.
     pub logical_reserved_bytes: usize,
+    /// Logical bytes counted for admission: the process-wide total for a
+    /// process-shared governor, otherwise equal to `logical_reserved_bytes`.
+    pub process_reserved_bytes: usize,
     pub backend_allocated_bytes: usize,
     pub effective_used_bytes: usize,
     pub wired_limit_bytes: usize,
@@ -509,15 +536,40 @@ impl Drop for MemoryReservationGuard {
     }
 }
 
+/// Process-scope total of logical bytes reserved by every process-shared governor.
+///
+/// Lock order (everywhere): this lock first, then a governor's `state` lock.
+/// Never take this lock while holding a `state` lock. The backend probe is
+/// always called before either lock is taken.
+static PROCESS_RESERVED: Mutex<usize> = Mutex::new(0);
+
 #[derive(Default)]
 struct GovernorState {
     logical_reserved_bytes: usize,
     per_model_roles: HashMap<String, HashMap<ModelRole, usize>>,
 }
 
+impl Drop for MemoryGovernor {
+    /// Safety net: a governor only drops once no guard holds its `Arc`, so anything still
+    /// reserved is orphaned (e.g. committed and never released). Return it to the process total.
+    fn drop(&mut self) {
+        if !self.process_shared {
+            return;
+        }
+        let orphaned = self.state.get_mut().logical_reserved_bytes;
+        if orphaned > 0 {
+            let mut total = PROCESS_RESERVED.lock();
+            *total = total.saturating_sub(orphaned);
+        }
+    }
+}
+
 /// Coordinates memory reservations and GPU scheduling priority across loaded models.
 pub struct MemoryGovernor {
     config: MemoryGovernorConfig,
+    /// When true, reservations are also counted in [`PROCESS_RESERVED`] and admission
+    /// is checked against that process-wide total instead of this governor's own.
+    process_shared: bool,
     state: Mutex<GovernorState>,
     backend_probe: Mutex<Option<BackendMemoryProbe>>,
     arbiter: GpuPriorityArbiter,
@@ -526,8 +578,27 @@ pub struct MemoryGovernor {
 impl MemoryGovernor {
     /// Creates a new governor wrapped in an [`Arc`] with the supplied budget configuration.
     pub fn new(config: MemoryGovernorConfig) -> Arc<Self> {
+        Self::build(config, false)
+    }
+
+    /// Creates a governor whose reservations are counted in a process-wide total
+    /// shared by every governor created through this constructor.
+    ///
+    /// Admission checks `max(process_total, backend_probe) + bytes` against this
+    /// governor's own limits, atomically. Config, stats and the
+    /// [`GpuPriorityArbiter`] stay per governor. Lock order: process total, then
+    /// governor state.
+    pub fn new_process_shared(config: MemoryGovernorConfig) -> Arc<Self> {
+        Self::build(config, true)
+    }
+
+    fn build(
+        config: MemoryGovernorConfig,
+        process_shared: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
+            process_shared,
             state: Mutex::new(GovernorState::default()),
             backend_probe: Mutex::new(None),
             arbiter: GpuPriorityArbiter::new(),
@@ -561,9 +632,11 @@ impl MemoryGovernor {
         bytes: usize,
     ) -> Result<MemoryReservationGuard, MemoryGovernorError> {
         let backend_allocated_bytes = self.probe_backend_allocated_bytes();
+        let mut process_total = self.lock_process_total();
         let mut state = self.state.lock();
 
-        let current_effective = state.logical_reserved_bytes.max(backend_allocated_bytes);
+        let accounted = process_total.as_deref().copied().unwrap_or(state.logical_reserved_bytes);
+        let current_effective = accounted.max(backend_allocated_bytes);
         let projected_bytes = current_effective.saturating_add(bytes);
 
         if bytes > 0 {
@@ -585,6 +658,9 @@ impl MemoryGovernor {
             }
 
             state.logical_reserved_bytes = state.logical_reserved_bytes.saturating_add(bytes);
+            if let Some(total) = process_total.as_deref_mut() {
+                *total = total.saturating_add(bytes);
+            }
             let roles = state.per_model_roles.entry(model_id.to_owned()).or_default();
             let entry = roles.entry(role).or_insert(0);
             *entry = entry.saturating_add(bytes);
@@ -610,6 +686,7 @@ impl MemoryGovernor {
         if bytes == 0 {
             return;
         }
+        let mut process_total = self.lock_process_total();
         let mut state = self.state.lock();
         let Some(roles) = state.per_model_roles.get_mut(model_id) else {
             return;
@@ -626,6 +703,9 @@ impl MemoryGovernor {
             state.per_model_roles.remove(model_id);
         }
         state.logical_reserved_bytes = state.logical_reserved_bytes.saturating_sub(released);
+        if let Some(total) = process_total.as_deref_mut() {
+            *total = total.saturating_sub(released);
+        }
     }
 
     /// Releases all reservations associated with `model_id`.
@@ -633,20 +713,26 @@ impl MemoryGovernor {
         &self,
         model_id: &str,
     ) {
+        let mut process_total = self.lock_process_total();
         let mut state = self.state.lock();
         let Some(roles) = state.per_model_roles.remove(model_id) else {
             return;
         };
         let total: usize = roles.values().copied().fold(0usize, usize::saturating_add);
         state.logical_reserved_bytes = state.logical_reserved_bytes.saturating_sub(total);
+        if let Some(process_total) = process_total.as_deref_mut() {
+            *process_total = process_total.saturating_sub(total);
+        }
     }
 
     /// Captures a consistent snapshot of current memory usage and pressure.
     pub fn snapshot(&self) -> MemorySnapshot {
         let backend_allocated_bytes = self.probe_backend_allocated_bytes();
+        let process_total = self.lock_process_total();
         let state = self.state.lock();
         let logical_reserved_bytes = state.logical_reserved_bytes;
-        let effective_used_bytes = logical_reserved_bytes.max(backend_allocated_bytes);
+        let process_reserved_bytes = process_total.as_deref().copied().unwrap_or(logical_reserved_bytes);
+        let effective_used_bytes = process_reserved_bytes.max(backend_allocated_bytes);
         let pressure = self.pressure_for(effective_used_bytes);
         let per_model_bytes = state
             .per_model_roles
@@ -659,6 +745,7 @@ impl MemoryGovernor {
 
         MemorySnapshot {
             logical_reserved_bytes,
+            process_reserved_bytes,
             backend_allocated_bytes,
             effective_used_bytes,
             wired_limit_bytes: self.config.wired_limit_bytes,
@@ -690,6 +777,12 @@ impl MemoryGovernor {
     /// Returns the GPU priority arbiter shared by models governed by this instance.
     pub fn arbiter(&self) -> &GpuPriorityArbiter {
         &self.arbiter
+    }
+
+    /// Locks the process-wide total when this governor is process-shared.
+    /// Must be taken before `self.state` (see [`PROCESS_RESERVED`]).
+    fn lock_process_total(&self) -> Option<parking_lot::MutexGuard<'static, usize>> {
+        self.process_shared.then(|| PROCESS_RESERVED.lock())
     }
 
     fn probe_backend_allocated_bytes(&self) -> usize {
