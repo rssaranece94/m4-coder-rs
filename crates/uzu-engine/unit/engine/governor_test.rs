@@ -10,7 +10,8 @@ use futures::executor::block_on;
 use uzu_engine_macros::uzu_test;
 
 use super::{
-    GpuPriorityArbiter, MemoryGovernor, MemoryGovernorConfig, MemoryGovernorError, MemoryPressureLevel, ModelRole,
+    GpuPriorityArbiter, MemoryGovernor, MemoryGovernorConfig, MemoryGovernorConfigError, MemoryGovernorError,
+    MemoryPressureLevel, ModelRole,
 };
 use crate::{
     backends::{common::Context, cpu::Cpu},
@@ -40,20 +41,203 @@ fn config_defaults_and_host_fallback_are_ordered() {
     assert!(host_cfg.critical_watermark_bytes < host_cfg.wired_limit_bytes);
 }
 
-#[uzu_test]
-fn host_config_uses_conservative_limit_when_sysctl_is_zero() {
-    let cfg = MemoryGovernorConfig::from_iogpu_wired_limit_mb(0);
-    assert_eq!(cfg.wired_limit_bytes, 35 * 1024 * 1024 * 1024 + 1024 * 1024 * 1024 / 2);
-    assert_eq!(cfg.high_watermark_bytes, (cfg.wired_limit_bytes as u128 * 11 / 12) as usize);
-    assert_eq!(cfg.critical_watermark_bytes, (cfg.wired_limit_bytes as u128 * 20 / 21) as usize);
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+
+fn gib(value: f64) -> usize {
+    (value * GIB as f64) as usize
+}
+
+fn assert_invariants(
+    cfg: MemoryGovernorConfig,
+    ram: Option<u64>,
+) {
+    assert!(cfg.high_watermark_bytes < cfg.critical_watermark_bytes, "{cfg:?}");
+    assert!(cfg.critical_watermark_bytes <= cfg.wired_limit_bytes, "{cfg:?}");
+    if let Some(ram) = ram {
+        assert!(cfg.wired_limit_bytes as u64 <= ram / 8 * 7, "{cfg:?} ram={ram}");
+    }
 }
 
 #[uzu_test]
-fn host_config_uses_explicit_sysctl_limit() {
-    let cfg = MemoryGovernorConfig::from_iogpu_wired_limit_mb(43_008);
-    assert_eq!(cfg.wired_limit_bytes, 42 * 1024 * 1024 * 1024);
-    assert_eq!(cfg.high_watermark_bytes, 41_339_060_224);
-    assert_eq!(cfg.critical_watermark_bytes, 42_949_672_960);
+fn host_48gb_with_sysctl_43008_matches_m4_pro_preset_exactly() {
+    let cfg = MemoryGovernorConfig::from_host_values(Some(48 * GIB), Some(43_008), None);
+    assert_eq!(cfg, MemoryGovernorConfig::m4_pro_48gb());
+    assert_eq!(cfg.wired_limit_bytes, gib(42.0));
+    assert_eq!(cfg.high_watermark_bytes, gib(38.5));
+    assert_eq!(cfg.critical_watermark_bytes, gib(40.0));
+}
+
+#[uzu_test]
+fn sysctl_zero_uses_fraction_of_ram_not_fixed_35_5_gib() {
+    // 48 GiB: 0.75 * 48 = 36 GiB (today's fixed value was 35.5 GiB).
+    let cfg = MemoryGovernorConfig::from_host_values(Some(48 * GIB), Some(0), None);
+    assert_eq!(cfg.wired_limit_bytes, gib(36.0));
+    assert_eq!(cfg.high_watermark_bytes, (cfg.wired_limit_bytes as u128 * 11 / 12) as usize);
+    assert_eq!(cfg.critical_watermark_bytes, (cfg.wired_limit_bytes as u128 * 20 / 21) as usize);
+
+    // 18 GiB (this machine): 13.5 GiB, never the 35.5 GiB that caused swapping.
+    let cfg = MemoryGovernorConfig::from_host_values(Some(18 * GIB), Some(0), None);
+    assert_eq!(cfg.wired_limit_bytes, gib(13.5));
+    assert_invariants(cfg, Some(18 * GIB));
+}
+
+#[uzu_test]
+fn limits_table_for_common_host_sizes() {
+    for (ram_gib, zero_gib, set_mb, set_gib) in [
+        (18u64, 13.5, 43_008u64, 15.75),
+        (24, 18.0, 43_008, 21.0),
+        (36, 27.0, 43_008, 31.5),
+        (48, 36.0, 43_008, 42.0),
+        (128, 96.0, 43_008, 42.0),
+    ] {
+        let ram = ram_gib * GIB;
+        let zero = MemoryGovernorConfig::from_host_values(Some(ram), Some(0), None);
+        let set = MemoryGovernorConfig::from_host_values(Some(ram), Some(set_mb), None);
+        println!(
+            "TABLE ram={ram_gib}GiB sysctl0 wired={:.2} high={:.2} crit={:.2} | sysctl{set_mb} wired={:.2} high={:.2} \
+             crit={:.2}",
+            zero.wired_limit_bytes as f64 / GIB as f64,
+            zero.high_watermark_bytes as f64 / GIB as f64,
+            zero.critical_watermark_bytes as f64 / GIB as f64,
+            set.wired_limit_bytes as f64 / GIB as f64,
+            set.high_watermark_bytes as f64 / GIB as f64,
+            set.critical_watermark_bytes as f64 / GIB as f64,
+        );
+        assert_eq!(zero.wired_limit_bytes, gib(zero_gib), "ram={ram_gib}");
+        assert_eq!(set.wired_limit_bytes, gib(set_gib), "ram={ram_gib}");
+        assert_invariants(zero, Some(ram));
+        assert_invariants(set, Some(ram));
+    }
+}
+
+#[uzu_test]
+fn env_override_above_ram_is_clamped_and_overrides_sysctl() {
+    let ram = 18 * GIB;
+    let cfg = MemoryGovernorConfig::from_host_values(Some(ram), Some(8_192), Some(43_008));
+    assert_eq!(cfg.wired_limit_bytes, gib(15.75));
+    assert_invariants(cfg, Some(ram));
+
+    // A sane env value below the clamp wins over the sysctl value.
+    let cfg = MemoryGovernorConfig::from_host_values(Some(ram), Some(43_008), Some(8_192));
+    assert_eq!(cfg.wired_limit_bytes, 8_192 * MIB);
+}
+
+#[uzu_test]
+fn sysctl_above_ram_is_clamped() {
+    let cfg = MemoryGovernorConfig::from_host_values(Some(24 * GIB), Some(1_000_000), None);
+    assert_eq!(cfg.wired_limit_bytes, gib(21.0));
+    assert_invariants(cfg, Some(24 * GIB));
+}
+
+#[uzu_test]
+fn unknown_ram_does_not_clamp_explicit_values_but_defaults_use_48gb_fallback() {
+    // Explicit sysctl / env values are used as given.
+    let explicit = MemoryGovernorConfig::from_host_values(None, Some(43_008), None);
+    assert_eq!(explicit, MemoryGovernorConfig::m4_pro_48gb());
+    let huge_sysctl = MemoryGovernorConfig::from_host_values(None, Some(100 * 1024), None);
+    assert_eq!(huge_sysctl.wired_limit_bytes, 100 * 1024 * MIB);
+    let huge_env = MemoryGovernorConfig::from_host_values(None, Some(0), Some(100 * 1024));
+    assert_eq!(huge_env.wired_limit_bytes, 100 * 1024 * MIB);
+
+    // The 48 GiB fallback is only used for the sysctl=0 default derivation.
+    let zero = MemoryGovernorConfig::from_host_values(None, Some(0), None);
+    assert_eq!(zero.wired_limit_bytes, gib(36.0));
+    assert_eq!(MemoryGovernorConfig::from_host_values(None, None, None), zero);
+    assert_invariants(zero, None);
+}
+
+#[uzu_test]
+fn constructor_with_unknown_ram_matches_host_values_and_does_not_clamp() {
+    let ctor = MemoryGovernorConfig::with_wired_limit_bytes_for_ram(gib(100.0), None);
+    let host = MemoryGovernorConfig::from_host_values(None, Some(100 * 1024), None);
+    assert_eq!(ctor, host);
+    assert_eq!(ctor.wired_limit_bytes, gib(100.0));
+}
+
+#[uzu_test]
+fn every_warning_message_is_producible_independently() {
+    let messages = [
+        MemoryGovernorConfig::ram_unknown_warning(),
+        MemoryGovernorConfig::wired_clamp_warning(gib(42.0), gib(15.75), 18 * GIB),
+        MemoryGovernorConfig::zero_wired_warning(),
+        MemoryGovernorConfig::sysctl_zero_warning(Some(18 * GIB)),
+        MemoryGovernorConfig::requested_clamp_warning("UZU_WIRED_LIMIT_MB", 43_008, 18 * GIB, gib(15.75)),
+    ];
+    for (i, a) in messages.iter().enumerate() {
+        assert!(a.starts_with("[memory] WARNING:"), "{a}");
+        for b in &messages[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    assert!(messages[3].contains("16128") && messages[4].contains("16128 MB"));
+}
+
+#[uzu_test]
+fn default_uses_host_detection_and_is_clamped_to_ram() {
+    let cfg = MemoryGovernorConfig::default();
+    assert_eq!(cfg, MemoryGovernorConfig::from_host_or_default());
+    assert_invariants(cfg, MemoryGovernorConfig::detect_host_ram_bytes());
+}
+
+#[uzu_test]
+fn with_wired_limit_bytes_for_ram_clamps_to_fraction_of_ram() {
+    let cfg = MemoryGovernorConfig::with_wired_limit_bytes_for_ram(gib(42.0), Some(18 * GIB));
+    assert_eq!(cfg.wired_limit_bytes, gib(15.75));
+    assert_invariants(cfg, Some(18 * GIB));
+    let small = MemoryGovernorConfig::with_wired_limit_bytes_for_ram(64 * MIB, Some(18 * GIB));
+    assert_eq!(small.wired_limit_bytes, 64 * MIB);
+}
+
+#[uzu_test]
+fn try_with_limits_validates_ordering_and_ram() {
+    let ok = MemoryGovernorConfig::try_with_limits(1_000, 700, 900, None).unwrap();
+    assert_eq!(ok, test_config());
+
+    assert_eq!(
+        MemoryGovernorConfig::try_with_limits(0, 0, 0, None).unwrap_err(),
+        MemoryGovernorConfigError::ZeroWiredLimit
+    );
+    assert!(matches!(
+        MemoryGovernorConfig::try_with_limits(1_000, 900, 900, None).unwrap_err(),
+        MemoryGovernorConfigError::HighNotBelowCritical { .. }
+    ));
+    assert!(matches!(
+        MemoryGovernorConfig::try_with_limits(1_000, 700, 1_001, None).unwrap_err(),
+        MemoryGovernorConfigError::CriticalAboveWired { .. }
+    ));
+    // critical == wired is allowed.
+    assert!(MemoryGovernorConfig::try_with_limits(1_000, 700, 1_000, None).is_ok());
+
+    let ram = 18 * GIB;
+    assert!(matches!(
+        MemoryGovernorConfig::try_with_limits(gib(42.0), gib(38.5), gib(40.0), Some(ram)).unwrap_err(),
+        MemoryGovernorConfigError::WiredAboveRam { .. }
+    ));
+    assert!(MemoryGovernorConfig::try_with_limits(gib(13.0), gib(11.0), gib(12.0), Some(ram)).is_ok());
+}
+
+#[uzu_test]
+fn validate_flags_invalid_struct_literals() {
+    let bad = MemoryGovernorConfig {
+        wired_limit_bytes: 100,
+        high_watermark_bytes: 90,
+        critical_watermark_bytes: 80,
+    };
+    assert!(bad.validate(None).is_err());
+    assert!(test_config().validate(None).is_ok());
+}
+
+#[uzu_test]
+fn warning_text_derives_values_from_ram() {
+    let text = MemoryGovernorConfig::sysctl_zero_warning(Some(48 * GIB));
+    assert!(text.contains("iogpu.wired_limit_mb=43008"), "{text}");
+    assert!(text.contains("42 GiB"), "{text}");
+    let text = MemoryGovernorConfig::sysctl_zero_warning(Some(18 * GIB));
+    assert!(text.contains("iogpu.wired_limit_mb=16128"), "{text}");
+    assert!(text.contains("15.75 GiB"), "{text}");
+    assert!(text.contains("13.5 GiB"), "{text}");
+    assert!(!text.contains("43008") && !text.contains("42 GiB"), "{text}");
 }
 
 #[uzu_test]

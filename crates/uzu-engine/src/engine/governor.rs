@@ -12,7 +12,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -25,8 +25,35 @@ const MIB: usize = 1024 * 1024;
 const DEFAULT_WIRED_LIMIT_BYTES: usize = 42 * GIB;
 const DEFAULT_HIGH_WATERMARK_BYTES: usize = 41_339_060_224;
 const DEFAULT_CRITICAL_WATERMARK_BYTES: usize = 42_949_672_960;
-const CONSERVATIVE_WIRED_LIMIT_BYTES: usize = 35 * GIB + GIB / 2;
 const WIRED_LIMIT_ENV: &str = "UZU_WIRED_LIMIT_MB";
+const IOGPU_WIRED_LIMIT_SYSCTL: &str = "iogpu.wired_limit_mb";
+/// Largest share of physical RAM the wired limit may take (matches 42 GiB of 48 GiB).
+pub const MAX_WIRED_FRACTION_OF_RAM: f64 = 0.875;
+/// Estimate of the macOS default GPU wired cap (used when `iogpu.wired_limit_mb` is 0).
+pub const DEFAULT_GPU_WIRED_FRACTION_OF_RAM: f64 = 0.75;
+/// RAM assumed when `hw.memsize` cannot be read (e.g. non-macOS): the 48 GiB reference host.
+const FALLBACK_RAM_BYTES: u64 = 48 * GIB as u64;
+
+static WARNED_SYSCTL_ZERO: AtomicBool = AtomicBool::new(false);
+static WARNED_RAM_UNKNOWN: AtomicBool = AtomicBool::new(false);
+static WARNED_SYSCTL_CLAMP: AtomicBool = AtomicBool::new(false);
+static WARNED_ENV_CLAMP: AtomicBool = AtomicBool::new(false);
+static WARNED_LIMIT_CLAMP: AtomicBool = AtomicBool::new(false);
+static WARNED_LIMIT_ZERO: AtomicBool = AtomicBool::new(false);
+
+fn warn_once(
+    flag: &AtomicBool,
+    message: impl FnOnce() -> String,
+) {
+    if !flag.swap(true, Ordering::Relaxed) {
+        eprintln!("{}", message());
+    }
+}
+
+fn fmt_gib(bytes: usize) -> String {
+    let text = format!("{:.2}", bytes as f64 / GIB as f64);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
 
 /// Probe callback returning the backend's current allocated byte count.
 pub type BackendMemoryProbe = Arc<dyn Fn() -> Option<usize> + Send + Sync>;
@@ -52,11 +79,51 @@ impl MemoryGovernorConfig {
         }
     }
 
+    /// Maximum wired limit allowed for `ram_bytes` of physical RAM
+    /// (`MAX_WIRED_FRACTION_OF_RAM`).
+    pub fn max_wired_limit_bytes_for_ram(ram_bytes: u64) -> usize {
+        (ram_bytes as f64 * MAX_WIRED_FRACTION_OF_RAM) as usize
+    }
+
+    /// Estimated macOS default GPU wired cap for `ram_bytes` of RAM
+    /// (`DEFAULT_GPU_WIRED_FRACTION_OF_RAM`).
+    pub fn default_gpu_wired_limit_bytes_for_ram(ram_bytes: u64) -> usize {
+        (ram_bytes as f64 * DEFAULT_GPU_WIRED_FRACTION_OF_RAM) as usize
+    }
+
     /// Derives watermarks proportionally from a given wired limit in bytes.
+    ///
+    /// Reads `hw.memsize` via sysctl (side effect), clamps the limit to
+    /// `MAX_WIRED_FRACTION_OF_RAM` (0.875) x RAM and prints a one-time warning to stderr when
+    /// it clamps. If RAM cannot be read the value is used unclamped (with a one-time warning).
+    /// For the fixed 48 GiB profile use [`Self::m4_pro_48gb`] instead.
     pub fn with_wired_limit_bytes(wired_limit_bytes: usize) -> Self {
-        if wired_limit_bytes == DEFAULT_WIRED_LIMIT_BYTES {
-            return Self::m4_pro_48gb();
+        Self::with_wired_limit_bytes_for_ram(wired_limit_bytes, Self::detect_host_ram_bytes())
+    }
+
+    /// Like [`Self::with_wired_limit_bytes`] with an explicit RAM size (`None` = unknown RAM: no clamping, one-time warning).
+    pub fn with_wired_limit_bytes_for_ram(
+        wired_limit_bytes: usize,
+        ram_bytes: Option<u64>,
+    ) -> Self {
+        let mut wired = wired_limit_bytes;
+        if let Some(ram) = ram_bytes.filter(|ram| *ram > 0) {
+            let max = Self::max_wired_limit_bytes_for_ram(ram);
+            if wired > max {
+                warn_once(&WARNED_LIMIT_CLAMP, || Self::wired_clamp_warning(wired, max, ram));
+                wired = max;
+            }
+        } else {
+            warn_once(&WARNED_RAM_UNKNOWN, Self::ram_unknown_warning);
         }
+        if wired == 0 {
+            warn_once(&WARNED_LIMIT_ZERO, Self::zero_wired_warning);
+        }
+        Self::derive_from_wired(wired)
+    }
+
+    /// Derives watermarks from `wired_limit_bytes` without clamping.
+    fn derive_from_wired(wired_limit_bytes: usize) -> Self {
         // Preserve the 42 GiB profile ratios: 11/12 (~38.5 GiB) and 20/21 (~40.0 GiB).
         let high_watermark_bytes = ((wired_limit_bytes as u128 * 11) / 12) as usize;
         let critical_watermark_bytes = ((wired_limit_bytes as u128 * 20) / 21) as usize;
@@ -67,53 +134,228 @@ impl MemoryGovernorConfig {
         }
     }
 
-    /// Reads `iogpu.wired_limit_mb` from the host, using `UZU_WIRED_LIMIT_MB`
-    /// as an explicit override and a conservative 35.5 GiB budget when the
-    /// host reports zero.
+    /// Fallible constructor: returns an error instead of clamping when
+    /// `high < critical <= wired_limit <= MAX_WIRED_FRACTION_OF_RAM * ram` is violated.
+    /// `ram_bytes = None` skips the RAM check.
+    pub fn try_with_limits(
+        wired_limit_bytes: usize,
+        high_watermark_bytes: usize,
+        critical_watermark_bytes: usize,
+        ram_bytes: Option<u64>,
+    ) -> Result<Self, MemoryGovernorConfigError> {
+        let config = Self {
+            wired_limit_bytes,
+            high_watermark_bytes,
+            critical_watermark_bytes,
+        };
+        config.validate(ram_bytes)?;
+        Ok(config)
+    }
+
+    /// Checks `0 < high < critical <= wired_limit <= MAX_WIRED_FRACTION_OF_RAM * ram`.
+    /// `ram_bytes = None` skips the RAM check.
+    pub fn validate(
+        &self,
+        ram_bytes: Option<u64>,
+    ) -> Result<(), MemoryGovernorConfigError> {
+        if self.wired_limit_bytes == 0 {
+            return Err(MemoryGovernorConfigError::ZeroWiredLimit);
+        }
+        if self.high_watermark_bytes >= self.critical_watermark_bytes {
+            return Err(MemoryGovernorConfigError::HighNotBelowCritical {
+                high_watermark_bytes: self.high_watermark_bytes,
+                critical_watermark_bytes: self.critical_watermark_bytes,
+            });
+        }
+        if self.critical_watermark_bytes > self.wired_limit_bytes {
+            return Err(MemoryGovernorConfigError::CriticalAboveWired {
+                critical_watermark_bytes: self.critical_watermark_bytes,
+                wired_limit_bytes: self.wired_limit_bytes,
+            });
+        }
+        if let Some(ram) = ram_bytes.filter(|ram| *ram > 0) {
+            let max = Self::max_wired_limit_bytes_for_ram(ram);
+            if self.wired_limit_bytes > max {
+                return Err(MemoryGovernorConfigError::WiredAboveRam {
+                    wired_limit_bytes: self.wired_limit_bytes,
+                    max_wired_bytes: max,
+                    ram_bytes: ram,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Physical RAM in bytes from `sysctl hw.memsize`; `None` when unavailable (e.g. non-macOS).
+    pub(crate) fn detect_host_ram_bytes() -> Option<u64> {
+        read_hw_memsize()
+    }
+
+    /// Reads `iogpu.wired_limit_mb` and physical RAM from the host, using
+    /// `UZU_WIRED_LIMIT_MB` as an explicit override. Values are clamped to
+    /// `MAX_WIRED_FRACTION_OF_RAM` of RAM; a zero sysctl falls back to an estimate of the
+    /// macOS default GPU wired cap (`DEFAULT_GPU_WIRED_FRACTION_OF_RAM` of RAM).
     pub fn from_host_or_default() -> Self {
-        if let Ok(value) = std::env::var(WIRED_LIMIT_ENV) {
-            match value.parse::<usize>() {
-                Ok(limit_mb) => {
-                    return Self::from_iogpu_wired_limit_mb(limit_mb);
-                },
+        let env_mb = match std::env::var(WIRED_LIMIT_ENV) {
+            Ok(value) => match value.parse::<u64>() {
+                Ok(limit_mb) => Some(limit_mb),
                 Err(error) => {
                     eprintln!(
                         "[memory] Ignoring invalid {WIRED_LIMIT_ENV}={value:?}: {error}; probing \
                          iogpu.wired_limit_mb"
                     );
+                    None
                 },
-            }
-        }
-
-        Self::from_iogpu_wired_limit_mb(read_iogpu_wired_limit_mb().unwrap_or(0))
+            },
+            Err(_) => None,
+        };
+        Self::from_host_values(Self::detect_host_ram_bytes(), read_iogpu_wired_limit_mb().map(|mb| mb as u64), env_mb)
     }
 
-    fn from_iogpu_wired_limit_mb(limit_mb: usize) -> Self {
-        if limit_mb == 0 {
-            eprintln!(
-                "[memory] WARNING: iogpu.wired_limit_mb is 0 (macOS reboot default). \
-                 Run `sudo sysctl iogpu.wired_limit_mb=43008` to enable the full 42 GiB budget. \
-                 Using the conservative 35.5 GiB limit for this process; set \
-                 {WIRED_LIMIT_ENV}=43008 to override explicitly for benchmarking."
-            );
-            return Self::with_wired_limit_bytes(CONSERVATIVE_WIRED_LIMIT_BYTES);
+    /// Deterministic core of [`Self::from_host_or_default`]. `env_mb` takes precedence over
+    /// `iogpu_mb`; `None`/0 selects the default-GPU-cap estimate.
+    ///
+    /// With known RAM, explicit values above `MAX_WIRED_FRACTION_OF_RAM` x RAM are clamped.
+    /// With unknown RAM (`None`), explicit values are NOT clamped and a one-time warning is
+    /// printed; the 48 GiB fallback is used only to derive the sysctl=0 default.
+    pub(crate) fn from_host_values(
+        ram_bytes: Option<u64>,
+        iogpu_mb: Option<u64>,
+        env_mb: Option<u64>,
+    ) -> Self {
+        let known_ram = ram_bytes.filter(|ram| *ram > 0);
+        if known_ram.is_none() {
+            warn_once(&WARNED_RAM_UNKNOWN, Self::ram_unknown_warning);
         }
 
-        Self::with_wired_limit_bytes(limit_mb.saturating_mul(MIB))
+        let (requested_mb, source, flag) = match (env_mb, iogpu_mb) {
+            (Some(mb), _) => (mb, WIRED_LIMIT_ENV, &WARNED_ENV_CLAMP),
+            (None, mb) => (mb.unwrap_or(0), IOGPU_WIRED_LIMIT_SYSCTL, &WARNED_SYSCTL_CLAMP),
+        };
+
+        if requested_mb == 0 {
+            warn_once(&WARNED_SYSCTL_ZERO, || Self::sysctl_zero_warning(known_ram));
+            let ram = known_ram.unwrap_or(FALLBACK_RAM_BYTES);
+            let max_bytes = Self::max_wired_limit_bytes_for_ram(ram);
+            let default_bytes = Self::default_gpu_wired_limit_bytes_for_ram(ram).min(max_bytes);
+            return Self::derive_from_wired(default_bytes);
+        }
+
+        let requested_bytes = usize::try_from(requested_mb).unwrap_or(usize::MAX).saturating_mul(MIB);
+        if let Some(ram) = known_ram {
+            let max_bytes = Self::max_wired_limit_bytes_for_ram(ram);
+            if requested_bytes > max_bytes {
+                warn_once(flag, || Self::requested_clamp_warning(source, requested_mb, ram, max_bytes));
+                return Self::derive_from_wired(max_bytes);
+            }
+        }
+        Self::derive_from_wired(requested_bytes)
+    }
+
+    pub(crate) fn ram_unknown_warning() -> String {
+        format!(
+            "[memory] WARNING: could not read hw.memsize; wired limits are NOT clamped to RAM (assuming {} GiB only \
+             for the {IOGPU_WIRED_LIMIT_SYSCTL}=0 default).",
+            fmt_gib(FALLBACK_RAM_BYTES as usize)
+        )
+    }
+
+    pub(crate) fn wired_clamp_warning(
+        wired: usize,
+        max: usize,
+        ram: u64,
+    ) -> String {
+        format!(
+            "[memory] WARNING: wired limit {} GiB exceeds {} GiB (87.5% of {} GiB RAM); clamping.",
+            fmt_gib(wired),
+            fmt_gib(max),
+            fmt_gib(ram as usize)
+        )
+    }
+
+    pub(crate) fn zero_wired_warning() -> String {
+        "[memory] WARNING: wired limit is 0; every reservation will be refused.".to_owned()
+    }
+
+    pub(crate) fn requested_clamp_warning(
+        source: &str,
+        requested_mb: u64,
+        ram: u64,
+        max_bytes: usize,
+    ) -> String {
+        format!(
+            "[memory] WARNING: {source}={requested_mb} MB exceeds 87.5% of physical RAM ({} GiB); clamping to {} MB \
+             ({} GiB). Use a value <= {} MB.",
+            fmt_gib(ram as usize),
+            max_bytes / MIB,
+            fmt_gib(max_bytes),
+            max_bytes / MIB
+        )
+    }
+
+    /// Warning shown when `iogpu.wired_limit_mb` is 0, with figures derived from `ram_bytes`.
+    pub(crate) fn sysctl_zero_warning(ram_bytes: Option<u64>) -> String {
+        let ram = ram_bytes.filter(|ram| *ram > 0).unwrap_or(FALLBACK_RAM_BYTES);
+        let max_bytes = Self::max_wired_limit_bytes_for_ram(ram);
+        let default_bytes = Self::default_gpu_wired_limit_bytes_for_ram(ram);
+        let suggested_mb = max_bytes / MIB;
+        let assumed = if ram_bytes.is_some() {
+            ""
+        } else {
+            " (physical RAM unknown; assuming 48 GiB)"
+        };
+        format!(
+            "[memory] WARNING: {IOGPU_WIRED_LIMIT_SYSCTL} is 0 (macOS reboot default). Run `sudo sysctl \
+             {IOGPU_WIRED_LIMIT_SYSCTL}={suggested_mb}` to enable the full {} GiB budget (87.5% of {} GiB \
+             RAM){assumed}. Using the conservative {} GiB limit (75% of RAM) for this process; set \
+             {WIRED_LIMIT_ENV}={suggested_mb} to override explicitly for benchmarking.",
+            fmt_gib(max_bytes),
+            fmt_gib(ram as usize),
+            fmt_gib(default_bytes),
+        )
     }
 }
 
+/// Invalid memory budget configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MemoryGovernorConfigError {
+    #[error("wired limit must be non-zero")]
+    ZeroWiredLimit,
+    #[error("high watermark {high_watermark_bytes} must be below critical watermark {critical_watermark_bytes}")]
+    HighNotBelowCritical {
+        high_watermark_bytes: usize,
+        critical_watermark_bytes: usize,
+    },
+    #[error("critical watermark {critical_watermark_bytes} must not exceed wired limit {wired_limit_bytes}")]
+    CriticalAboveWired {
+        critical_watermark_bytes: usize,
+        wired_limit_bytes: usize,
+    },
+    #[error("wired limit {wired_limit_bytes} exceeds the allowed {max_wired_bytes} bytes for {ram_bytes} bytes of RAM")]
+    WiredAboveRam {
+        wired_limit_bytes: usize,
+        max_wired_bytes: usize,
+        ram_bytes: u64,
+    },
+}
+
 impl Default for MemoryGovernorConfig {
+    /// Host-detected budget, equivalent to [`MemoryGovernorConfig::from_host_or_default`].
+    ///
+    /// Reads `hw.memsize`, `iogpu.wired_limit_mb` and `UZU_WIRED_LIMIT_MB` (side effects:
+    /// sysctl calls and one-time warnings on stderr) and clamps the wired limit to
+    /// `MAX_WIRED_FRACTION_OF_RAM` (0.875) x RAM. This is safer on smaller Macs than a fixed
+    /// 48 GiB profile. Use [`MemoryGovernorConfig::m4_pro_48gb`] for the fixed preset.
     fn default() -> Self {
-        Self::m4_pro_48gb()
+        Self::from_host_or_default()
     }
 }
 
 #[cfg(target_os = "macos")]
-fn read_iogpu_wired_limit_mb() -> Option<usize> {
+fn read_sysctl_u64(name: &[u8]) -> Option<u64> {
     use std::ffi::CStr;
 
-    let name = CStr::from_bytes_with_nul(b"iogpu.wired_limit_mb\0").ok()?;
+    let name = CStr::from_bytes_with_nul(name).ok()?;
     let mut buf = [0u8; 8];
     let mut len = buf.len();
     // SAFETY: `name` is NUL-terminated and `buf` is writable for `len` bytes.
@@ -124,20 +366,29 @@ fn read_iogpu_wired_limit_mb() -> Option<usize> {
         return None;
     }
     match len {
-        4 => {
-            let value = i32::from_ne_bytes(buf[..4].try_into().ok()?);
-            usize::try_from(value).ok()
-        },
-        8 => {
-            let value = i64::from_ne_bytes(buf);
-            usize::try_from(value).ok()
-        },
+        4 => u64::try_from(i32::from_ne_bytes(buf[..4].try_into().ok()?)).ok(),
+        8 => u64::try_from(i64::from_ne_bytes(buf)).ok(),
         _ => None,
     }
 }
 
+#[cfg(target_os = "macos")]
+fn read_iogpu_wired_limit_mb() -> Option<usize> {
+    usize::try_from(read_sysctl_u64(b"iogpu.wired_limit_mb\0")?).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn read_hw_memsize() -> Option<u64> {
+    read_sysctl_u64(b"hw.memsize\0").filter(|bytes| *bytes > 0)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn read_iogpu_wired_limit_mb() -> Option<usize> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_hw_memsize() -> Option<u64> {
     None
 }
 
