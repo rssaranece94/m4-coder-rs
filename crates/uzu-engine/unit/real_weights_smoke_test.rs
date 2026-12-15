@@ -592,12 +592,12 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
     let scratch_bytes = 870 * 1024 * 1024;
 
     let gov = MemoryGovernor::new(MemoryGovernorConfig::m4_pro_48gb());
-    gov.try_reserve("qwen4", ModelRole::MainCoder, qwen4_wired_weights as usize).unwrap();
-    gov.try_reserve("lfm3", ModelRole::Sidecar, lfm3_wired_weights as usize).unwrap();
-    gov.try_reserve("ple", ModelRole::PleCache, DEFAULT_HOT_ROW_CACHE_BYTES).unwrap();
-    gov.try_reserve("ckpts", ModelRole::DeltaNetCheckpoints, deltanet_ckpts_bytes).unwrap();
-    gov.try_reserve("scratch", ModelRole::ScratchArena, scratch_bytes).unwrap();
-    gov.try_reserve("kv", ModelRole::KvCache, qsa_1m_kv_bytes + lfm3_64k_kv_bytes).unwrap();
+    gov.try_reserve("qwen4", ModelRole::MainCoder, qwen4_wired_weights as usize).unwrap().commit();
+    gov.try_reserve("lfm3", ModelRole::Sidecar, lfm3_wired_weights as usize).unwrap().commit();
+    gov.try_reserve("ple", ModelRole::PleCache, DEFAULT_HOT_ROW_CACHE_BYTES).unwrap().commit();
+    gov.try_reserve("ckpts", ModelRole::DeltaNetCheckpoints, deltanet_ckpts_bytes).unwrap().commit();
+    gov.try_reserve("scratch", ModelRole::ScratchArena, scratch_bytes).unwrap().commit();
+    gov.try_reserve("kv", ModelRole::KvCache, qsa_1m_kv_bytes + lfm3_64k_kv_bytes).unwrap().commit();
     let snap = gov.snapshot();
 
     eprintln!(
@@ -1024,12 +1024,12 @@ fn gate5_dual_model_coresident_soak_test() {
         let active_baseline = gov.snapshot().effective_used_bytes;
         pressure_gov
             .try_reserve("qwen4+lfm3", ModelRole::MainCoder, active_baseline)
-            .expect("account live co-resident baseline");
+            .expect("account live co-resident baseline").commit();
         let headroom_to_watermark = gov.config().high_watermark_bytes.saturating_sub(active_baseline);
         let sim_kv_512k_bytes = headroom_to_watermark + (128 * 1024 * 1024);
         pressure_gov
             .try_reserve("qwen4-512k-sim", ModelRole::KvCache, sim_kv_512k_bytes)
-            .expect("reserve KV pressure above 38.5 GiB high watermark but under 42 GiB cap");
+            .expect("reserve KV pressure above 38.5 GiB high watermark but under 42 GiB cap").commit();
         assert!(pressure_gov.needs_compaction(), "38.5 GiB high watermark must trigger compaction");
 
         // 6. Trigger LFM3 SESSION_STATE.md summarization + < 5 ms Anchor C0 rewind + sparse KV unmap.

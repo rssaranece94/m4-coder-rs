@@ -59,6 +59,16 @@ Execution rule: **Never advance past a phase until its verification gate passes 
 - [x] **Track 6C:** Isolated dynamic ANE backend (`--features ane` + `--enable-ane-lfm3`) for LFM3 batched prefill (`B >= 32`) via `dlopen`/`objc2`, L1-tiled `IOSurface` zero-copy bridge, Orion `S ∈ {64, 256, 512}` bucket templates, per-token FP16 rescaling, and `GpuPriorityArbiter::acquire_sidecar_ane()`:
   - **Gate 6C:** `gate6c_ane_linear_1x1_microtest` (`cos >= 0.999993`), `gate6c_ane_lfm3_parity_and_leak_test` (**`seq=256 cos_all=0.999503`**, **`seq=2048 cos_all=0.999705`**, `220x` eval `compiles 15->15`, `rss 22956->22956 MB`), and `gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128` (**`lfm3_4k_ane = 11.02s (371.8 tok/s)`**, **`qwen4_concurrent = 77.75 tok/s`**, `drop = -23.5% < 10%`, `23.01 GiB` wired). Gate 5 re-verified (`22.16->24.57 GiB`, `1225 µs` `Anchor C0` rewind).
 
+## WP-1..WP-7: Integration Hardening & Hermes Delivery
+- [x] **WP-1:** LFM3 sidecar thinking defaults are disabled with a zero token budget while explicit overrides remain honored.
+- [x] **WP-2:** Live prefix divergence and compaction use radix checkpoints/Anchor C0, with bounded sidecar episode input.
+- [x] **WP-3:** Paged NVFP4/Asymmetric-WHT KV layouts and sliding-window allocation are wired into live attention.
+- [x] **WP-4:** OpenAI penalties, strict tool grammar, required tool choice, LRU caches, runner flags, and tool-role image handling are closed.
+- [x] **WP-5:** MemoryGovernor reservations, RAII guards, sidecar concurrency, and ANE IOSurface accounting are hardened.
+- [x] **WP-6:** ANE bounds, DFlash guards, Ollama loader defaults, mmap lifetime, PLE shard lookup, and build hygiene are fixed.
+- [x] **WP-7:** A versioned Hermes configuration, executable dual-model launcher, Rocket E2E harness, and synchronized operator documentation are delivered.
+- **Gate WP-7:** PASSED — `cargo test -p cli hermes_e2e` (5 passed, 0 failed) and `bash -n scripts/run-m4-coder-server.sh` (exit 0).
+
 ---
 
 ## Live Progress Log

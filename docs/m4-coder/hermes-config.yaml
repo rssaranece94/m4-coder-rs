@@ -1,0 +1,40 @@
+# Hermes Agent CLI configuration for the local m4-coder-rs server.
+#
+# The primary provider is OpenAI-compatible. The route aliases
+# qwen4-coder-fast and qwen4-coder-deep use the same local Qwen4 model with
+# different thinking presets.
+providers:
+  openai:
+    base_url: http://127.0.0.1:8000/v1
+    api_key: local
+
+model:
+  provider: openai
+  name: qwen4-coder
+
+# Non-thinking preset for Qwen4: presence_penalty: 1.5 reduces repetition
+# without requiring a separate reasoning channel.
+presets:
+  non-thinking:
+    model: qwen4-coder
+    temperature: 0.7
+    top_p: 0.95
+    presence_penalty: 1.5
+    enable_thinking: false
+
+auxiliary:
+  compression:
+    enabled: true
+    threshold: 0.50
+    provider: openai
+    model: lfm3-sidecar
+  web:
+    provider: openai
+    model: lfm3-sidecar
+  triage:
+    provider: openai
+    model: lfm3-sidecar
+
+# The local LFM3 route is text-only. Tool-role image_url parts are rejected
+# explicitly rather than silently discarded.
+supports_vision_tool_messages: false

@@ -556,7 +556,7 @@ mod tests {
             high_watermark_bytes: 800,
             critical_watermark_bytes: 950,
         });
-        gov.try_reserve("qwen4", ModelRole::MainCoder, 850).unwrap();
+        let _guard = gov.try_reserve("qwen4", ModelRole::MainCoder, 850).unwrap();
         assert!(gov.needs_compaction());
 
         let mut msgs = vec![

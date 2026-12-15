@@ -106,14 +106,14 @@ impl Instance {
     ) -> Result<Option<usize>, ChatSessionError> {
         match self {
             Instance::Token(session) => session.rewind_prefix(messages).await,
-            Instance::Message(_) => Ok(None),
+            Instance::Message(session) => session.rewind_prefix(messages).await,
         }
     }
 
     fn take_backend_state(&mut self) -> Option<Box<dyn shoji::traits::State>> {
         match self {
             Instance::Token(session) => Some(session.take_backend_state()),
-            Instance::Message(_) => None,
+            Instance::Message(session) => Some(session.take_backend_state()),
         }
     }
 
@@ -126,7 +126,10 @@ impl Instance {
                 session.put_backend_state(state);
                 true
             },
-            Instance::Message(_) => false,
+            Instance::Message(session) => {
+                session.put_backend_state(state);
+                true
+            },
         }
     }
 

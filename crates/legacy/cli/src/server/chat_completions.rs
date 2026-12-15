@@ -715,7 +715,7 @@ fn build_reply_config_with_budget(
         if supports_thinking(thinking_support) {
             requested_effort.and_then(thinking_budget_for_effort).or(route_default_budget)
         } else {
-            None
+            route_default_budget
         }
     });
     Ok(config.with_max_thinking_tokens(thinking_budget))
@@ -1693,3 +1693,7 @@ pub async fn handle_chat_completions(
 #[cfg(test)]
 #[path = "../../unit/server/chat_completions_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../unit/server/hermes_e2e_test.rs"]
+mod hermes_e2e_tests;

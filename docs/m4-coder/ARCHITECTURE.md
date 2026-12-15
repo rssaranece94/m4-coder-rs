@@ -26,11 +26,11 @@ Target cap: **`42.0 GiB` wired GPU limit (`43008 MiB`)**, hard active runtime wa
 | `Qwen4-35B-A3B` 4-bit trunk | `~19.60 GiB` | `MiraiM` / `UD-IQ4_XS` / `NVFP4` |
 | `Qwen4` PLE DRAM hot-bigram LRU cache | `0.25 GiB` | Fronts `11.5 GiB` NVMe-streamed PLE table |
 | `Qwen4` MTP `blk.40` | `0.38 GiB` | `K=3` draft head |
-| `Qwen4` live FP32 DeltaNet state (30 layers) | `0.062 GiB` | `61.88 MiB` (`ssm_state + conv_state`) |
+| `Qwen4` live FP32 DeltaNet state (30 layers) | `0.061 GiB` | `62.81 MiB` (`96 KiB conv + 2.00 MiB ssm` per layer) |
 | `Qwen4` static scratch arena | `0.65 GiB` | Pre-allocated forward-pass workspace |
 | `LFM3-1.7B Q8_0` weights + scratch | `2.05 GiB` | `1.85 GiB` weights + `0.20 GiB` scratch |
 | `LFM3` 64K Asymmetric Hadamard KV | `0.56 GiB` | `K=Q8_0, V=Q3/Q4` on 6 global layers |
-| 16 hot FP32 DeltaNet checkpoints | `0.97 GiB` | `16 × 61.88 MiB` in wired GPU memory |
+| 16 hot FP32 DeltaNet checkpoints | `0.981 GiB` | `1,005.00 MiB` (`16 × 62.81 MiB`) in wired GPU memory |
 | **Fixed Baseline (Co-Resident)** | **`24.52 GiB`** | Leaves `17.48 GiB` before 42 GiB cap (`13.98 GiB` before 38.5 GiB watermark) |
 | `Qwen4` KV + FP8 Indexer @ 512K | `3.78 GiB` | NVFP4 KV + FP8 Indexer (+10% page padding) |
 | `Qwen4` KV + FP8 Indexer @ 1M | `7.56 GiB` | Total `~32.08 GiB` (< `38.5 GiB` watermark) |

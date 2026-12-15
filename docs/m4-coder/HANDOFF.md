@@ -1,6 +1,6 @@
 # `m4-coder-rs` — Complete Status, Plan & Resume Handoff
 
-**Last updated:** 2026-12-13  
+**Last updated:** 2026-12-15
 **Repo:** `/Users/saran/Code/m4-coder-rs` (fork of `trymirai/uzu` `v0.7.14`, commit `085b9a33`)  
 **Target Hardware:** Apple M4 Pro (14-core CPU, 20-core Apple9 GPU, 48 GiB unified LPDDR5X, 273 GB/s), macOS 27.2.1 (`arm64`), Xcode 27.2.
 
@@ -33,6 +33,13 @@
 ---
 
 ## 2. What Is Completed
+
+### WP-1..WP-7 Integration Delivery (**COMPLETE**)
+- Live server hardening covers LFM3 thinking defaults, radix/Anchor C0 rewind, paged KV layouts, OpenAI sampling/tool compatibility, MemoryGovernor and ANE accounting, Ollama/build hygiene, and the Hermes integration layer.
+- [`hermes-config.yaml`](./hermes-config.yaml) is the version-controlled Hermes Agent template. It uses `qwen4-coder` at `http://127.0.0.1:8000/v1`, routes auxiliary work to `lfm3-sidecar`, enables compression at `0.50`, and records Qwen4's `presence_penalty: 1.5` non-thinking preset.
+- [`run-m4-coder-server.sh`](../../scripts/run-m4-coder-server.sh) checks the wired-memory limit and launches Qwen4 + DFlash2 + LFM3 with ANE.
+- [`hermes_e2e_test.rs`](../../crates/legacy/cli/unit/server/hermes_e2e_test.rs) exercises `/v1/models`, sidecar thinking/content, sampling penalties, strict required tools, and Anchor C0 compaction through Rocket with a lightweight backend.
+- The benchmark harness remains at [`scripts/benchmarks/`](../../scripts/benchmarks/); run it on AC power and preserve model/manifest paths with reports.
 
 ### Baseline & Local Docs
 - Cloned `rssaranece94/m4-coder-rs` (`uzu v0.7.14`), ran `cargo fetch` (all crates cached offline including `mtl-rs v0.5.4`, `objc2-metal v0.3.2`, `xgrammar-rs v0.2.8`).
@@ -193,11 +200,11 @@ Phases 0–4 (Gates 0–4), Pre-Phase-5, and **Phase 5A** are complete.
 - `encodable_block/transformer.rs` (`TransformerState`) & `engine/language_model/state.rs` (`LanguageModelState`)
 
 **Exact Requirements:**
-1. **`SnapshotableMixerState` trait:** Implement `snapshot` / `restore` / `byte_size` on `DeltaNetState` (`ssm_state` + `conv_state`, `61.88 MiB` across 30 Qwen4 layers), `ShortConvState`, `AttentionState`, `NGramInjectionState`, `TransformerState`, `LanguageModelState`.
+1. **`SnapshotableMixerState` trait:** Implement `snapshot` / `restore` / `byte_size` on `DeltaNetState` (`ssm_state` + `conv_state`, `62.81 MiB` across 30 Qwen4 layers), `ShortConvState`, `AttentionState`, `NGramInjectionState`, `TransformerState`, `LanguageModelState`.
 2. **`UnifiedRadixCache`:** Content-hashed Radix tree sharing 256 KiB sparse KV pages across turns/sessions + longest-common-prefix matching in `LanguageModelStream`.
 3. **Tiered Async FP32 DeltaNet Checkpoint Ring:**
    - Pin checkpoints automatically at: (a) **Anchor `C0`** (`System + Sorted Tools + Static Repo Map`, never evicted), (b) turn boundaries every 8K–16K tokens, (c) retry/branch junctions, (d) frontier.
-   - Keep **16 hot checkpoints in wired GPU memory (`0.97 GiB`)** via `MemoryGovernor` (`ModelRole::DeltaNetCheckpoints`).
+   - Keep **16 hot checkpoints in wired GPU memory (`0.981 GiB`)** via `MemoryGovernor` (`ModelRole::DeltaNetCheckpoints`).
    - Stream cold checkpoints asynchronously through a **2-slot staging ring** (dedicated Metal blit/compute queue + `MTLSharedEvent`) to pageable host RAM outside the 42 GiB wired cap with zero prefill stall.
 - **Gate 3:** 20-turn 512K-equivalent coding session simulation with 3 mid-session tool-call retries verifying bit-exact state resumption from nearest checkpoint and `< 2.5 s` delta TTFT.
 
@@ -294,7 +301,7 @@ Phases 0–4 (Gates 0–4), Pre-Phase-5, and **Phase 5A** are complete.
 
 ## 4. Dual-Model Server Launch Quickstart
 
-All Phases 0–6 are implemented. To run the co-resident dual-model coding server on M4 Pro 48 GB (connect AC power for full GPU clocks; add `--features ane` and `--enable-ane-lfm3` for ANE LFM3 batched prefill, and `--drafter-model` for DFlash2 speculative decoding):
+All Phases 0–7 are implemented. To run the co-resident dual-model coding server on M4 Pro 48 GB (connect AC power for full GPU clocks; add `--features ane` and `--enable-ane-lfm3` for ANE LFM3 batched prefill, and `--drafter-model` for DFlash2 speculative decoding):
 
 ```bash
 sudo sysctl iogpu.wired_limit_mb=43008

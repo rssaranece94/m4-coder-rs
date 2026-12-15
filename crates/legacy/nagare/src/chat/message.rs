@@ -40,6 +40,31 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn take_backend_state(&mut self) -> Box<dyn State> {
+        std::mem::replace(&mut self.state, Box::new(EmptyState))
+    }
+
+    pub(crate) fn put_backend_state(
+        &mut self,
+        state: Box<dyn State>,
+    ) {
+        self.state = state;
+    }
+
+    pub async fn rewind_prefix(
+        &mut self,
+        messages: &[ChatMessage],
+    ) -> Result<Option<usize>, ChatSessionError> {
+        let target_tokens = (0..messages.len()).map(|index| index as u64).collect::<Vec<_>>();
+        let Some(control) = self.state.session_control() else {
+            return Ok(None);
+        };
+        control
+            .rewind_or_match(&target_tokens)
+            .map(|report| Some(report.replay_start))
+            .map_err(ChatSessionError::backend)
+    }
+
     pub fn stream<'a>(
         &'a mut self,
         input: &'a Vec<ChatMessage>,
@@ -64,3 +89,7 @@ impl Session {
         true
     }
 }
+
+struct EmptyState;
+
+impl State for EmptyState {}

@@ -447,7 +447,16 @@ fn response_format_composes_with_sampling_options() {
     assert_eq!(
         greedy.sampling_policy,
         uzu::types::basic::SamplingPolicy::Custom {
-            method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
+            method: SamplingMethod::Greedy {
+                temperature: None,
+                top_k: None,
+                top_p: None,
+                min_p: None,
+                repetition_penalty: None,
+                suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None
+            },
         }
     );
 }
@@ -506,7 +515,16 @@ fn sampling_temperature_modes_cover_default_stochastic_and_greedy() {
     assert_eq!(
         reply_config(r#"{"messages":[],"temperature":0.0}"#).sampling_policy,
         uzu::types::basic::SamplingPolicy::Custom {
-            method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
+            method: SamplingMethod::Greedy {
+                temperature: None,
+                top_k: None,
+                top_p: None,
+                min_p: None,
+                repetition_penalty: None,
+                suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None
+            },
         }
     );
 }
@@ -807,10 +825,11 @@ fn presence_and_frequency_penalties_validate_and_propagate() {
         assert_eq!(error.0, param);
     }
 
-    let config = reply_config(
-        r#"{"messages":[],"temperature":0.7,"presence_penalty":1.5,"frequency_penalty":-0.25}"#,
-    );
-    let uzu::types::basic::SamplingPolicy::Custom { method } = config.sampling_policy else {
+    let config = reply_config(r#"{"messages":[],"temperature":0.7,"presence_penalty":1.5,"frequency_penalty":-0.25}"#);
+    let uzu::types::basic::SamplingPolicy::Custom {
+        method,
+    } = config.sampling_policy
+    else {
         panic!("expected custom sampling policy");
     };
     let SamplingMethod::Stochastic {

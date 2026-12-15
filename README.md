@@ -107,6 +107,12 @@ Run a primary coding model with a speculative drafter alongside an ANE-offloaded
 - `--sidecar-model` — loads a second model exposed under the `lfm3-sidecar` alias on an independent concurrent request lane.
 - `--enable-ane-lfm3` — routes fresh LFM3 sidecar prefills (`>= 32` tokens) through the Apple Neural Engine and hands off KV/convolution state to Metal for decode (requires building with `--features ane`).
 
+For the checked-in M4 Pro setup, build the release CLI and run [`scripts/run-m4-coder-server.sh`](./scripts/run-m4-coder-server.sh). The launcher checks `iogpu.wired_limit_mb`, prints the exact `sudo sysctl iogpu.wired_limit_mb=43008` command when it is `0`, and starts Qwen4 + DFlash2 + LFM3 on `127.0.0.1:8000`.
+
+Hermes Agent users can use [`docs/m4-coder/hermes-config.yaml`](./docs/m4-coder/hermes-config.yaml): it points the primary OpenAI-compatible provider at the local server, routes compression/web/triage to `lfm3-sidecar`, enables compression at `0.50`, and records the Qwen4 non-thinking `presence_penalty: 1.5` preset.
+
+Benchmark commands and report conventions are documented in [`scripts/benchmarks/README.md`](./scripts/benchmarks/README.md). Run benchmark sessions on AC power and retain the exact model manifest paths and generated reports.
+
 It exposes the following endpoints, available both at the root and under `/v1`:
 
 - `POST /v1/chat/completions` — chat completions, with streaming when `"stream": true`. Honors `temperature`, `top_p`, `top_k`, `max_tokens`, and `seed` (omitted `temperature`/`top_p` resolve to `0.7` / `0.95`; `temperature: 0.0` runs greedy decoding). Requests without a `seed` use the one passed with `--seed`, or a random one.
