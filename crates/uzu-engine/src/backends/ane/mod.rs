@@ -22,6 +22,10 @@ pub const ANE_PREFILL_MIN_BATCH: u32 = 32;
 /// Bucketed Orion MIL sequence lengths compiled once per template (`S in {64, 256, 512}`).
 pub const ANE_SEQ_BUCKETS: [u32; 3] = [64, 256, 512];
 
+#[cfg(all(test, feature = "ane", target_os = "macos"))]
+#[path = "../../../unit/backends/ane/iosurface_bridge_test.rs"]
+mod tests;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AneError {
     #[error("ANE unavailable: {0}")]

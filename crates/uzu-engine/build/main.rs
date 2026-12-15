@@ -22,15 +22,13 @@ mod cpu;
 fn main() -> anyhow::Result<ExitCode> {
     println!("cargo::rerun-if-changed=build");
 
-    if envs::build_always() {
-        println!("cargo::rerun-if-changed=/var/empty/hack_nonexistent_file_to_always_rerun");
-    }
+    envs::build_always();
 
     let target_os = env::var("CARGO_CFG_TARGET_OS")?;
 
     println!("cargo::rustc-check-cfg=cfg(backend, values(\"metal\", \"vulkan\", \"webgpu\", \"cpu\"))");
 
-    let backend_metal = cfg!(feature = "metal") && matches!(target_os.as_ref(), "macos" | "ios" | "tvos" | "visionos");
+    let backend_metal = cfg!(feature = "metal") && target_os == "macos";
     if backend_metal {
         println!("cargo::rustc-cfg=backend=\"metal\"");
     }

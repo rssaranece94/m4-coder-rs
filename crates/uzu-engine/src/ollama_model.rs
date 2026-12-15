@@ -118,7 +118,8 @@ fn detect_linear_spec(
         .get(blob_key)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {blob_key} in blob")))?;
     let quant_type = meta.get("quant_type").map(String::as_str);
-    let group_size: u32 = meta.get("group_size").and_then(|s| s.parse().ok()).unwrap_or(32);
+    let default_group_size = if quant_type == Some("nvfp4") { 16 } else { 32 };
+    let group_size: u32 = meta.get("group_size").and_then(|s| s.parse().ok()).unwrap_or(default_group_size);
     let out_dim = *w_meta.shape.first().unwrap_or(&0) as u32;
 
     match (w_meta.dtype.as_str(), quant_type) {
@@ -1106,6 +1107,7 @@ fn translate_qwen4<B: Backend>(
 fn translate_lfm3<B: Backend>(
     manifest: &OllamaManifest,
     cfg_bytes: &[u8],
+    force_full_rope_for_ollama_mlx: bool,
     provider: &mut VirtualParameterProvider<'_, B>,
 ) -> std::io::Result<LanguageModelConfig> {
     let hf: HfLfm3Config =
@@ -1270,10 +1272,12 @@ fn translate_lfm3<B: Backend>(
                 } else {
                     full_rope
                 };
-                // Note: Ollama MLX LFM3 full_attention uses full head_dim (128) pairing across 0..128;
-                // 64/64 greedy parity vs Ollama is locked with head_dim = hf.head_dim.
-                let _ = rope_params.partial_rotary_factor;
-                let rope_dim = hf.head_dim;
+                let rope_dim = if force_full_rope_for_ollama_mlx {
+                    hf.head_dim
+                } else {
+                    let partial_rotary_factor = rope_params.partial_rotary_factor.unwrap_or(0.5);
+                    (hf.head_dim as f32 * partial_rotary_factor).round() as u32
+                };
                 let rope_theta = rope_params.rope_theta.unwrap_or(10_000.0);
 
                 let body = AnyTokenMixerConfig::AttentionConfig(AttentionConfig {
@@ -1796,7 +1800,7 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
 
     let mut provider = VirtualParameterProvider::<B>::new(manifest.clone(), engine.context().as_ref());
     let config = match model_type {
-        "lfm3" => translate_lfm3(&manifest, &cfg_bytes, &mut provider)?,
+        "lfm3" => translate_lfm3(&manifest, &cfg_bytes, manifest.runner.as_deref() == Some("mlx"), &mut provider)?,
         "qwen4_moe" | "qwen4_moe_text" => {
             translate_qwen4(&manifest, &cfg_val, &mut provider, engine.governor().clone())?
         },
@@ -2361,3 +2365,7 @@ fn build_ollama_ane_lfm3(
         prefill_count: std::sync::atomic::AtomicUsize::new(0),
     }))
 }
+
+#[cfg(test)]
+#[path = "../unit/ollama_model_test.rs"]
+mod tests;

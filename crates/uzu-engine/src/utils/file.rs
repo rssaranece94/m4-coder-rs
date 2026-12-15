@@ -217,7 +217,7 @@ pub fn start_read_targets_at(mut reads: Vec<(ReadTarget, u64, Vec<u8>)>) -> Pend
         let source = match target {
             ReadTarget::File(file) => ReadSource::File(Arc::as_ptr(file)),
             #[cfg(unix)]
-            ReadTarget::Mmap(region) => ReadSource::Mmap(Arc::as_ptr(region)),
+            ReadTarget::Mmap(region) => ReadSource::Mmap(Arc::clone(region)),
         };
         Read {
             source,
@@ -323,11 +323,10 @@ impl IoPool {
     }
 }
 
-#[derive(Clone, Copy)]
 enum ReadSource {
     File(*const std::fs::File),
     #[cfg(unix)]
-    Mmap(*const MmapRegion),
+    Mmap(Arc<MmapRegion>),
 }
 
 struct Read {
@@ -381,14 +380,14 @@ impl ReadJob {
         if !self.failed.load(Ordering::Relaxed) {
             let read = &self.reads[index];
             let buffer = unsafe { std::slice::from_raw_parts_mut(read.buffer, read.len) };
-            let result = match read.source {
+            let result = match &read.source {
                 // SAFETY: see `unsafe impl Sync for ReadJob`, `index` was claimed by this thread only.
-                ReadSource::File(file) => read_one(unsafe { &*file }, read.offset, buffer),
+                ReadSource::File(file) => read_one(unsafe { &**file }, read.offset, buffer),
                 #[cfg(unix)]
                 ReadSource::Mmap(region) => {
                     let rel_offset = usize::try_from(read.offset)
                         .map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof));
-                    rel_offset.and_then(|off| unsafe { &*region }.read_slice(off, buffer))
+                    rel_offset.and_then(|off| region.read_slice(off, buffer))
                 },
             };
             if let Err(error) = result {

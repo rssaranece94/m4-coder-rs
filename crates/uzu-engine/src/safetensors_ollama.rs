@@ -120,10 +120,19 @@ impl OllamaManifest {
         let blobs_dir = match blobs_dir {
             Some(p) => p.to_path_buf(),
             None => manifest_path
-                .ancestors()
-                .nth(5)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cannot infer ollama blobs dir"))?
-                .join("blobs"),
+                .parent()
+                .into_iter()
+                .flat_map(Path::ancestors)
+                .find_map(|ancestor| {
+                    let candidate = ancestor.join("blobs");
+                    candidate.is_dir().then_some(candidate)
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("cannot find an ancestor directory containing blobs for {}", manifest_path.display()),
+                    )
+                })?,
         };
 
         let mut layers_by_name = HashMap::with_capacity(parsed.layers.len());
@@ -468,11 +477,23 @@ impl OllamaShardedPleTable {
         dst: &mut [u8],
     ) -> io::Result<()> {
         assert_eq!(dst.len(), row_elems * 2, "BF16 output slice length mismatch");
-        let rows_per_shard = self.shards[0].num_rows;
-        let shard_idx = (global_row as usize) / rows_per_shard;
-        let row_idx = (global_row as usize) % rows_per_shard;
+        let global_row = global_row as usize;
+        let mut row_offset = 0usize;
+        let (shard_idx, row_idx) = self
+            .shards
+            .iter()
+            .enumerate()
+            .find_map(|(shard_idx, shard)| {
+                let shard_end = row_offset.checked_add(shard.num_rows)?;
+                if global_row < shard_end {
+                    Some((shard_idx, global_row - row_offset))
+                } else {
+                    row_offset = shard_end;
+                    None
+                }
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PLE global row out of range"))?;
         let shard = &self.shards[shard_idx];
-        assert!(row_idx < shard.num_rows, "PLE shard row out of range");
         assert_eq!(shard.code_row_bytes * 2, row_elems, "NVFP4 code row width mismatch");
         assert_eq!(shard.scale_row_bytes * 16, row_elems, "NVFP4 scale row width mismatch");
 
@@ -542,6 +563,10 @@ pub fn parse_blob_dtype(dtype: &str) -> Option<DataType> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "metal"))]
 #[path = "../unit/real_weights_smoke_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../unit/safetensors_ollama_test.rs"]
+mod unit_tests;

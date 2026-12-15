@@ -69,6 +69,21 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     Weaver(#[from] WeaverNewError<B>),
     #[error("confidence head error: {0}")]
     ConfidenceHead(#[from] ConfidenceHeadError<B>),
+    #[error("invalid DFlash candidate selector: {0}")]
+    InvalidCandidateSelector(String),
+}
+
+fn validate_candidate_selector_bounds(
+    rank: u32,
+    top_k: u32,
+) -> Result<(), String> {
+    if rank > 512 {
+        return Err(format!("rank {rank} exceeds DFlashCandidateSelect threadgroup capacity 512"));
+    }
+    if top_k > 32 {
+        return Err(format!("top_k {top_k} exceeds DFlashCandidateSelect threadgroup capacity 32"));
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
@@ -276,6 +291,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
         let candidate_selector = match &config.candidate_selector_config {
             Some(sel) => {
+                validate_candidate_selector_bounds(sel.rank, sel.top_k)
+                    .map_err(DFlashSpeculatorLoadError::InvalidCandidateSelector)?;
                 let sel_tree = speculator_tree.subtree("candidate_selector");
                 let hidden_projection = <dyn Linear<B>>::new(
                     config.draft_config.model_dim,

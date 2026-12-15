@@ -1,6 +1,6 @@
 use uzu_engine_macros::uzu_test;
 
-use super::{DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape};
+use super::{DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape, validate_candidate_selector_bounds};
 
 fn weaver_shape(construction_method: &str) -> DFlashTfmTreeShape {
     serde_json::from_str(&format!(
@@ -51,4 +51,11 @@ fn weaver_shape_prune_sigma_round_trips() {
         let json = serde_json::to_string(&shape).unwrap();
         assert_eq!(serde_json::from_str::<DFlashTfmTreeShape>(&json).unwrap(), shape, "{json}");
     }
+}
+
+#[uzu_test]
+fn wp6_dflash_candidate_selector_bounds_reject_oversized_buffers() {
+    assert!(validate_candidate_selector_bounds(513, 32).is_err());
+    assert!(validate_candidate_selector_bounds(512, 33).is_err());
+    assert!(validate_candidate_selector_bounds(512, 32).is_ok());
 }

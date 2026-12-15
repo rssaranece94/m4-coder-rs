@@ -90,7 +90,9 @@ unsafe impl Sync for AneIoSurface {}
 impl AneIoSurface {
     /// Creates an `IOSurface` with `byte_len` bytes (`width = bytes, height = 1`).
     pub fn new(byte_len: usize) -> Result<Self, AneError> {
-        let alloc_bytes = byte_len.max(64);
+        const ANE_IOSURFACE_MIN_BYTES: usize = 49_152;
+
+        let alloc_bytes = byte_len.max(ANE_IOSURFACE_MIN_BYTES);
         unsafe {
             let width_v = alloc_bytes as i64;
             let height_v: i64 = 1;
@@ -230,6 +232,7 @@ impl AneIoSurface {
         bucket_seq: usize,
         token_scales: &[f32],
     ) {
+        assert!(active_seq <= bucket_seq, "active sequence length {active_seq} exceeds bucket {bucket_seq}");
         self.write_f16(|dst| {
             let dst = &mut dst[..channels * bucket_seq];
             // Zero only the trailing padding columns per channel instead of the whole surface twice.
