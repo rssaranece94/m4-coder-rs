@@ -905,8 +905,50 @@ fn overflow_text_without_the_variant_stays_a_backend_error() {
     let body =
         serde_json::to_value(stream_error_body(&ChatSessionError::backend("Context overflow"))).expect("serializable");
     assert_eq!(body["error"]["code"], "backend_error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["param"], serde_json::Value::Null);
     assert_eq!(body["error"]["message"], "Context overflow");
+    assert_eq!(stream_error_response(&ChatSessionError::backend("Context overflow")).0, Status::BadRequest);
+}
+
+#[test]
+fn request_caused_session_errors_are_400_and_genuine_backend_faults_are_500() {
+    for error in [
+        ChatSessionError::UnsupportedModel {},
+        ChatSessionError::ToolTurnLimitExceeded {
+            limit: 3,
+        },
+        ChatSessionError::UnableToPerformOperationInCurrentState {},
+    ] {
+        let (status, body) = stream_error_response(&error);
+        assert_eq!(status, Status::BadRequest, "{error}");
+        assert_eq!(body.error.kind, "invalid_request_error", "{error}");
+    }
+    let (status, body) = stream_error_response(&ChatSessionError::Backend {
+        error: BackendError::Backend {
+            message: "kernel failed".to_string(),
+        },
+    });
+    assert_eq!(status, Status::InternalServerError);
+    assert_eq!(body.error.kind, "server_error");
+}
+
+#[tokio::test]
+async fn blocking_status_wait_times_out_without_an_early_failure() {
+    let (_keep_open, receiver) = oneshot::channel::<EarlyOutcome>();
+    let outcome = await_early_failure(receiver, std::time::Duration::from_millis(20)).await;
+    assert!(outcome.is_none());
+
+    let (started_tx, started_rx) = oneshot::channel::<EarlyOutcome>();
+    started_tx.send(EarlyOutcome::Started).ok();
+    assert!(await_early_failure(started_rx, std::time::Duration::from_secs(1)).await.is_none());
+
+    let (failed_tx, failed_rx) = oneshot::channel::<EarlyOutcome>();
+    let body = oai_error_body(Status::BadRequest, "context_length_exceeded", "too big");
+    failed_tx.send(EarlyOutcome::Failed(Status::BadRequest, body)).ok();
+    let (status, body) = await_early_failure(failed_rx, std::time::Duration::from_secs(1)).await.unwrap();
+    assert_eq!(status, Status::BadRequest);
+    assert_eq!(body.error.code.as_deref(), Some("context_length_exceeded"));
 }
 
 #[test]

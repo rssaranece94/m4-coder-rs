@@ -116,6 +116,21 @@ impl BackendInstance for ScriptedMessageInstance {
     ) -> Pin<Box<dyn InstanceStream<Item = Result<Self::StreamOutput, Error>, Metrics = Self::StreamMetrics> + Send + 'a>>
     {
         *self.last_config.lock().unwrap() = Some(config.clone());
+        let forced_error: Option<Error> = input.iter().find_map(|message| {
+            let text = message.text().unwrap_or_default();
+            if text.contains("FORCE_OVERFLOW") {
+                Some(Box::new(shoji::types::basic::BackendError::ContextOverflow {}) as Error)
+            } else if text.contains("FORCE_BACKEND_FAILURE") {
+                Some(Box::new(shoji::types::basic::BackendError::Backend {
+                    message: "scripted backend failure".to_string(),
+                }) as Error)
+            } else {
+                None
+            }
+        });
+        if let Some(error) = forced_error {
+            return Box::pin(NoMetricsStream::new(futures_util::stream::once(async move { Err(error) })));
+        }
         let has_tools = input.iter().any(|message| !message.tool_namespaces().is_empty());
         let output = if has_tools {
             Output {
@@ -253,6 +268,7 @@ async fn test_chat_state() -> (ChatState, ScriptedCounters, ScriptedCounters) {
             arbiter: None,
             governor: None,
             tool_filter_cache: Arc::new(std::sync::Mutex::new(ToolOutputFilterCache::default())),
+            episode_summary_cache: Arc::new(std::sync::Mutex::new(EpisodeSummaryCache::default())),
             compactor: CompactorConfig::default(),
         },
         coder_counters,
@@ -417,4 +433,66 @@ async fn compaction_uses_anchor_c0_rewind_without_reset() {
     assert_eq!(coder_counters.compact_calls.load(Ordering::SeqCst), 1);
     assert_eq!(coder_counters.rewind_calls.load(Ordering::SeqCst), 1);
     assert_eq!(coder_counters.reset_calls.load(Ordering::SeqCst), reset_before);
+}
+
+async fn post_chat_raw(
+    client: &Client,
+    body: serde_json::Value,
+) -> (Status, serde_json::Value) {
+    let response =
+        client.post("/v1/chat/completions").header(ContentType::JSON).body(body.to_string()).dispatch().await;
+    let status = response.status();
+    let text = response.into_string().await.unwrap();
+    (status, serde_json::from_str(text.trim()).unwrap_or_else(|error| panic!("body is not JSON ({error}): {text}")))
+}
+
+#[tokio::test]
+async fn blocking_context_overflow_returns_400_with_openai_error_json() {
+    let (client, _, _) = client().await;
+    let (status, body) = post_chat_raw(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "stream": false,
+            "messages": [{"role": "user", "content": "FORCE_OVERFLOW"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest);
+    assert_eq!(body["error"]["code"], "context_length_exceeded");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["param"], "messages");
+}
+
+#[tokio::test]
+async fn blocking_backend_failure_returns_500_server_error() {
+    let (client, _, _) = client().await;
+    let (status, body) = post_chat_raw(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "stream": false,
+            "messages": [{"role": "user", "content": "FORCE_BACKEND_FAILURE"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::InternalServerError);
+    assert_eq!(body["error"]["code"], "backend_error");
+    assert_eq!(body["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn blocking_success_still_returns_200() {
+    let (client, _, _) = client().await;
+    let (status, body) = post_chat_raw(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "stream": false,
+            "messages": [{"role": "user", "content": "hello"}]
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    assert_eq!(body["choices"][0]["message"]["content"], "coder answer");
 }

@@ -33,33 +33,19 @@ pub const DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS: usize = 2_000;
 pub const DEFAULT_COMPACTION_TOKEN_THRESHOLD: usize = 393_216;
 
 const MAX_FILTER_CACHE_ENTRIES: usize = 512;
+const MAX_SUMMARY_CACHE_ENTRIES: usize = 64;
+/// Rough per-image token cost used only for the compaction trigger.
+const IMAGE_TOKEN_ESTIMATE: usize = 1_024;
 const RECENT_KEEP_MESSAGES: usize = 4;
 const MAX_SIDECAR_INPUT_CHARS: usize = 48_000;
 
 trait EpisodeCompactionSession: Sync {
-    fn current_token_count(&self) -> BoxFuture<'_, Option<usize>>;
     fn compact_to_anchor_c0(&self) -> BoxFuture<'_, Result<Option<SessionCompactionReport>, String>>;
     fn reset(&self) -> BoxFuture<'_, Result<(), String>>;
     fn mark_checkpoint_rewound(&self) -> BoxFuture<'_, ()>;
 }
 
 impl EpisodeCompactionSession for ChatModelSession {
-    fn current_token_count(&self) -> BoxFuture<'_, Option<usize>> {
-        Box::pin(async move {
-            let session = self.session.lock().await;
-            session
-                .with_backend_state_blocking(|state| {
-                    state
-                        .session_control()
-                        .map(|control| control.current_token_count())
-                        .ok_or_else(|| "chat backend has no token counter".to_string())
-                })
-                .await
-                .ok()
-                .flatten()
-        })
-    }
-
     fn compact_to_anchor_c0(&self) -> BoxFuture<'_, Result<Option<SessionCompactionReport>, String>> {
         Box::pin(async move {
             let session = self.session.lock().await;
@@ -146,6 +132,107 @@ impl ToolOutputFilterCache {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+}
+
+/// Remembers summaries of compacted middle segments across requests. The OpenAI API is
+/// stateless, so clients resend the raw history every turn; keyed by (message count, hash
+/// of those messages), this lets later turns reuse the identical summary prefix.
+#[derive(Default)]
+pub struct EpisodeSummaryCache {
+    entries: HashMap<(usize, u64), String>,
+    order: Vec<(usize, u64)>,
+}
+
+impl EpisodeSummaryCache {
+    fn insert(
+        &mut self,
+        key: (usize, u64),
+        summary: String,
+    ) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|candidate| *candidate != key);
+        } else if self.entries.len() >= MAX_SUMMARY_CACHE_ENTRIES
+            && let Some(evict) = self.order.first().copied()
+        {
+            self.order.remove(0);
+            self.entries.remove(&evict);
+        }
+        self.order.push(key);
+        self.entries.insert(key, summary);
+    }
+
+    /// Finds the longest remembered compacted middle that `messages` begins with, given the
+    /// cumulative prefix hashes of `messages` (`prefix_hashes[i]` covers `messages[..=i]`).
+    /// Returns (message_count, summary). Cheap: no hashing happens here.
+    fn longest_prefix_match(
+        &self,
+        prefix_hashes: &[u64],
+    ) -> Option<(usize, String)> {
+        self.entries
+            .iter()
+            .filter(|((count, hash), _)| *count > 0 && prefix_hashes.get(*count - 1) == Some(hash))
+            .max_by_key(|((count, _), _)| *count)
+            .map(|((count, _), summary)| (*count, summary.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn hash_message(message: &OaiMessage) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    message.role.hash(&mut hasher);
+    message.content.len().hash(&mut hasher);
+    for part in &message.content {
+        match part {
+            OaiContentPart::Text(text) => {
+                0u8.hash(&mut hasher);
+                text.hash(&mut hasher);
+            },
+            OaiContentPart::Image(bytes) => {
+                1u8.hash(&mut hasher);
+                bytes.hash(&mut hasher);
+            },
+        }
+    }
+    message.reasoning_content.hash(&mut hasher);
+    match &message.tool_calls {
+        Some(calls) => {
+            calls.len().hash(&mut hasher);
+            for call in calls {
+                call.id.hash(&mut hasher);
+                call.function.name.hash(&mut hasher);
+                call.function.arguments.hash(&mut hasher);
+            }
+        },
+        None => usize::MAX.hash(&mut hasher),
+    }
+    message.tool_call_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// `result[i]` hashes `messages[..=i]` (previous prefix hash chained with each message hash).
+fn cumulative_prefix_hashes(messages: &[OaiMessage]) -> Vec<u64> {
+    let mut previous = 0u64;
+    messages
+        .iter()
+        .map(|message| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            previous.hash(&mut hasher);
+            hash_message(message).hash(&mut hasher);
+            previous = hasher.finish();
+            previous
+        })
+        .collect()
+}
+
+const SESSION_STATE_PREFIX: &str = "SESSION_STATE.md (compacted by lfm3-sidecar):\n";
+
+fn is_session_state_message(message: &OaiMessage) -> bool {
+    message.role == "user"
+        && matches!(message.content.first(), Some(OaiContentPart::Text(text)) if text.starts_with(SESSION_STATE_PREFIX))
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -314,9 +401,19 @@ fn estimate_messages_tokens(messages: &[OaiMessage]) -> usize {
     messages
         .iter()
         .map(|m| {
-            let content_tokens = estimate_token_count(&m.text());
+            let content_tokens: usize = m
+                .content
+                .iter()
+                .map(|part| match part {
+                    OaiContentPart::Text(text) => estimate_token_count(text),
+                    OaiContentPart::Image(_) => IMAGE_TOKEN_ESTIMATE,
+                })
+                .sum();
             let reasoning_tokens = m.reasoning_content.as_deref().map_or(0, estimate_token_count);
-            content_tokens + reasoning_tokens + 8
+            let tool_call_tokens: usize = m.tool_calls.iter().flatten().map(|call| {
+                estimate_token_count(&call.function.name) + estimate_token_count(&call.function.arguments) + 4
+            }).sum();
+            content_tokens + reasoning_tokens + tool_call_tokens + 8
         })
         .sum()
 }
@@ -358,6 +455,27 @@ fn bound_sidecar_input(text: &str) -> String {
     format!("{head}{marker}{tail}")
 }
 
+/// Result of `maybe_compact_episodes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactionOutcome {
+    /// Messages were left as they were.
+    None,
+    /// A remembered summary replaced an already-compacted prefix; no new summary or coder rewind.
+    ReusedCachedSummary,
+    /// A new summary was produced and the coder was rewound; carries the summary text.
+    Compacted(String),
+}
+
+#[cfg(test)]
+impl CompactionOutcome {
+    fn compacted_summary(self) -> Option<String> {
+        match self {
+            Self::Compacted(summary) => Some(summary),
+            _ => None,
+        }
+    }
+}
+
 /// Checks whether `MemoryGovernor` crossed the high watermark (`38.5 GiB`) or the
 /// session exceeded `config.compaction_token_threshold`, and when triggered, summarizes
 /// completed middle episodes into `SESSION_STATE.md` while keeping Anchor `C0` and the
@@ -368,14 +486,16 @@ pub async fn maybe_compact_episodes(
     sidecar: Option<&ChatModelSession>,
     arbiter: Option<&GpuPriorityArbiter>,
     governor: Option<&MemoryGovernor>,
+    summary_cache: Option<&Arc<Mutex<EpisodeSummaryCache>>>,
     config: CompactorConfig,
-) -> Option<String> {
+) -> CompactionOutcome {
     maybe_compact_episodes_with_control(
         messages,
         coder.map(|coder| coder as &dyn EpisodeCompactionSession),
         sidecar,
         arbiter,
         governor,
+        summary_cache,
         config,
     )
     .await
@@ -387,29 +507,74 @@ async fn maybe_compact_episodes_with_control(
     sidecar: Option<&ChatModelSession>,
     arbiter: Option<&GpuPriorityArbiter>,
     governor: Option<&MemoryGovernor>,
+    summary_cache: Option<&Arc<Mutex<EpisodeSummaryCache>>>,
     config: CompactorConfig,
-) -> Option<String> {
-    let watermark_hit = governor.is_some_and(MemoryGovernor::needs_compaction);
-    let actual_token_count = if let Some(coder) = coder {
-        coder.current_token_count().await
+) -> CompactionOutcome {
+    let anchor_end = messages.iter().take_while(|m| m.role == "system" || m.role == "developer").count();
+
+    // Replay remembered compactions first so repeated client turns keep an identical
+    // anchor + summary prefix (prefix-cache friendly) and avoid re-summarising.
+    let mut reused_cached_summary = false;
+    if let Some(cache) = summary_cache {
+        for _ in 0..MAX_SUMMARY_CACHE_ENTRIES {
+            // Hash outside the lock; the lock only covers the lookup.
+            let prefix_hashes = cumulative_prefix_hashes(&messages[anchor_end..]);
+            let hit = cache.lock().unwrap().longest_prefix_match(&prefix_hashes);
+            let Some((count, summary)) = hit else {
+                break;
+            };
+            if count == 1 && is_session_state_message(&messages[anchor_end]) {
+                break;
+            }
+            messages.splice(anchor_end..anchor_end + count, [session_state_message(&summary)]);
+            reused_cached_summary = true;
+        }
+    }
+    let unchanged = if reused_cached_summary {
+        CompactionOutcome::ReusedCachedSummary
     } else {
-        None
+        CompactionOutcome::None
     };
-    let token_count = actual_token_count.unwrap_or_else(|| estimate_messages_tokens(messages));
+
+    // The trigger is this request's own size, not the shared session's count left over
+    // from whichever request ran previously.
+    let token_count = estimate_messages_tokens(messages);
     let token_budget_hit = token_count >= config.compaction_token_threshold;
+    let watermark_hit = governor.is_some_and(MemoryGovernor::needs_compaction)
+        && token_count >= config.compaction_token_threshold / 4;
     if !watermark_hit && !token_budget_hit {
-        return None;
+        return unchanged;
     }
 
-    let anchor_end = messages.iter().take_while(|m| m.role == "system" || m.role == "developer").count();
     if messages.len() <= anchor_end + RECENT_KEEP_MESSAGES + 1 {
-        return None;
+        return unchanged;
     }
-    let tail_start = messages.len() - RECENT_KEEP_MESSAGES;
+    let mut tail_start = messages.len() - RECENT_KEEP_MESSAGES;
+    // Never start the kept tail on a tool result whose assistant tool_calls message
+    // would be summarised away.
+    while tail_start > anchor_end && messages[tail_start].role == "tool" {
+        tail_start -= 1;
+    }
+    if tail_start <= anchor_end {
+        return unchanged;
+    }
     let middle = &messages[anchor_end..tail_start];
-    if middle.is_empty() {
-        return None;
-    }
+
+    // Produce the summary BEFORE touching the coder session: a failed summary must not
+    // leave the coder rewound while the client history is unchanged.
+    let Some(sidecar) = sidecar else {
+        static WARNED_NO_SIDECAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED_NO_SIDECAR.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!("skipping episode compaction: no lfm3-sidecar available to summarize (logged once)");
+        }
+        return unchanged;
+    };
+    let episodes_text = format_episodes_for_summary(middle);
+    let prompt = build_session_state_compaction_prompt(&episodes_text);
+    let Some(summary) = run_sidecar_prompt(sidecar, arbiter, prompt, 768).await else {
+        tracing::warn!("skipping episode compaction: lfm3-sidecar produced no summary");
+        return unchanged;
+    };
 
     if let Some(coder) = coder {
         let compacted = coder.compact_to_anchor_c0().await;
@@ -427,35 +592,34 @@ async fn maybe_compact_episodes_with_control(
                 // A cold session reset is reserved for the case where no usable
                 // Anchor C0 checkpoint is available through the backend.
                 if coder.reset().await.is_err() {
-                    return None;
+                    return unchanged;
                 }
                 tracing::warn!("Anchor C0 unavailable; reset coder session before episode compaction");
             },
         }
     }
 
-    let episodes_text = format_episodes_for_summary(middle);
-    let summary = if let Some(sc) = sidecar {
-        let prompt = build_session_state_compaction_prompt(&episodes_text);
-        run_sidecar_prompt(sc, arbiter, prompt, 768).await.unwrap_or_else(|| {
-            format!("Compacted {} messages:\n{}", middle.len(), truncate_chars(&episodes_text, 2_000))
-        })
-    } else {
-        format!("SESSION_STATE.md (compacted {} messages):\n{}", middle.len(), truncate_chars(&episodes_text, 2_000))
-    };
+    if let Some(cache) = summary_cache {
+        let key = (middle.len(), cumulative_prefix_hashes(middle).last().copied().unwrap_or(0));
+        cache.lock().unwrap().insert(key, summary.clone());
+    }
 
     let mut compacted = Vec::with_capacity(anchor_end + 1 + RECENT_KEEP_MESSAGES);
     compacted.extend(messages[..anchor_end].iter().cloned());
-    compacted.push(OaiMessage {
+    compacted.push(session_state_message(&summary));
+    compacted.extend(messages[tail_start..].iter().cloned());
+    *messages = compacted;
+    CompactionOutcome::Compacted(summary)
+}
+
+fn session_state_message(summary: &str) -> OaiMessage {
+    OaiMessage {
         role: "user".to_string(),
-        content: vec![OaiContentPart::Text(format!("SESSION_STATE.md (compacted by lfm3-sidecar):\n{summary}"))],
+        content: vec![OaiContentPart::Text(format!("{SESSION_STATE_PREFIX}{summary}"))],
         reasoning_content: None,
         tool_calls: None,
         tool_call_id: None,
-    });
-    compacted.extend(messages[tail_start..].iter().cloned());
-    *messages = compacted;
-    Some(summary)
+    }
 }
 
 #[cfg(test)]
@@ -494,7 +658,6 @@ mod tests {
     }
 
     struct TestEpisodeSession {
-        token_count: usize,
         report: SessionCompactionReport,
         compact_calls: AtomicUsize,
         reset_calls: AtomicUsize,
@@ -502,10 +665,6 @@ mod tests {
     }
 
     impl EpisodeCompactionSession for TestEpisodeSession {
-        fn current_token_count(&self) -> BoxFuture<'_, Option<usize>> {
-            Box::pin(async move { Some(self.token_count) })
-        }
-
         fn compact_to_anchor_c0(&self) -> BoxFuture<'_, Result<Option<SessionCompactionReport>, String>> {
             Box::pin(async move {
                 self.compact_calls.fetch_add(1, Ordering::SeqCst);
@@ -558,67 +717,41 @@ mod tests {
         });
         let _guard = gov.try_reserve("qwen4", ModelRole::MainCoder, 850).unwrap();
         assert!(gov.needs_compaction());
+        let (sidecar, _calls) = fake_sidecar(Some("WATERMARK_SUMMARY")).await;
 
-        let mut msgs = vec![
-            oai_msg("system", "Anchor C0 system + tools"),
-            oai_msg("user", "episode 1 start"),
-            oai_msg("assistant", "episode 1 work"),
-            oai_msg("tool", "episode 1 test ok"),
-            oai_msg("user", "recent user"),
-            oai_msg("assistant", "recent assistant"),
-            oai_msg("tool", "recent tool"),
-            oai_msg("user", "current question"),
-        ];
-        let summary = maybe_compact_episodes(&mut msgs, None, None, None, Some(&gov), CompactorConfig::default())
+        let mut msgs = long_history();
+        // Request is ~1.2k tokens: far below the threshold but above threshold/4.
+        let config = config_with_threshold(2_000);
+        let summary = maybe_compact_episodes(&mut msgs, None, Some(&sidecar), None, Some(&gov), None, config)
             .await
-            .expect("watermark must trigger compaction");
-        assert!(summary.contains("SESSION_STATE.md"));
-        assert_eq!(msgs[0].text(), "Anchor C0 system + tools");
-        assert!(msgs[1].text().contains("SESSION_STATE.md"));
+            .compacted_summary().expect("watermark must trigger compaction");
+        assert_eq!(summary, "WATERMARK_SUMMARY");
+        assert_eq!(msgs[0].text(), "stable system");
+        assert!(msgs[1].text().starts_with("SESSION_STATE.md (compacted by lfm3-sidecar):\n"));
         assert_eq!(msgs.last().unwrap().text(), "current question");
         assert_eq!(msgs.len(), 6);
     }
 
     #[tokio::test]
-    async fn session_control_count_triggers_anchor_c0_compaction_without_reset() {
-        let coder = TestEpisodeSession {
-            token_count: 10_000,
-            report: SessionCompactionReport {
-                pre_compaction_tokens: 10_000,
-                anchor_c0_tokens: 512,
-                reclaimed_sparse_bytes: 4096,
-                rewind_elapsed_us: 82,
-            },
-            compact_calls: AtomicUsize::new(0),
-            reset_calls: AtomicUsize::new(0),
-            rewound_marks: AtomicUsize::new(0),
-        };
-        let mut messages = vec![
-            oai_msg("system", "stable system + tools + repo map"),
-            oai_msg("user", "episode 1 start"),
-            oai_msg("assistant", "episode 1 work"),
-            oai_msg("tool", "episode 1 test ok"),
-            oai_msg("user", "recent user"),
-            oai_msg("assistant", "recent assistant"),
-            oai_msg("tool", "recent tool"),
-            oai_msg("user", "current question"),
-        ];
+    async fn oversized_request_triggers_anchor_c0_compaction_without_reset() {
+        let coder = test_coder(10_000);
+        let (sidecar, _calls) = fake_sidecar(Some("SIDECAR_SUMMARY")).await;
+        let mut messages = long_history();
         let original_count = messages.len();
         let summary = maybe_compact_episodes_with_control(
             &mut messages,
             Some(&coder),
+            Some(&sidecar),
             None,
             None,
             None,
-            CompactorConfig {
-                tool_filter_threshold_tokens: usize::MAX,
-                compaction_token_threshold: 9_000,
-            },
+            config_with_threshold(500),
         )
         .await
-        .expect("actual session token count should trigger compaction");
+        .compacted_summary()
+        .expect("request size over the threshold should trigger compaction");
 
-        assert!(summary.contains("SESSION_STATE.md"));
+        assert_eq!(summary, "SIDECAR_SUMMARY");
         assert_eq!(coder.compact_calls.load(Ordering::SeqCst), 1);
         assert_eq!(coder.rewound_marks.load(Ordering::SeqCst), 1);
         assert_eq!(coder.reset_calls.load(Ordering::SeqCst), 0, "successful Anchor C0 restore must avoid reset");
@@ -626,6 +759,568 @@ mod tests {
         assert_eq!(messages[1].role, "user");
         assert!(messages[1].text().contains("SESSION_STATE.md"));
         assert_eq!(messages.last().unwrap().text(), "current question");
+    }
+
+    // ---- Fake sidecar (a real ChatSession over a scripted backend) ----
+
+    struct FakeSidecarInstance {
+        reply: Option<String>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Clone for FakeSidecarInstance {
+        fn clone(&self) -> Self {
+            Self {
+                reply: self.reply.clone(),
+                calls: self.calls.clone(),
+            }
+        }
+    }
+
+    struct FakeState;
+    impl shoji::traits::backend::State for FakeState {}
+
+    impl shoji::traits::backend::Instance for FakeSidecarInstance {
+        type StreamConfig = shoji::types::session::chat::ChatReplyConfig;
+        type StreamInput = Vec<shoji::types::session::chat::ChatMessage>;
+        type StreamOutput = shoji::traits::backend::chat_message::Output;
+        type StreamMetrics = Option<std::convert::Infallible>;
+
+        fn state(
+            &self
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Box<dyn shoji::traits::backend::State>, shoji::traits::backend::Error>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move { Ok(Box::new(FakeState) as Box<dyn shoji::traits::backend::State>) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _input: &'a Self::StreamInput,
+            _state: &'a mut dyn shoji::traits::backend::State,
+            _config: Self::StreamConfig,
+            _cancel_token: tokio_util::sync::CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn shoji::traits::backend::InstanceStream<
+                        Item = Result<Self::StreamOutput, shoji::traits::backend::Error>,
+                        Metrics = Self::StreamMetrics,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let item: Result<Self::StreamOutput, shoji::traits::backend::Error> = match &self.reply {
+                Some(text) => Ok(shoji::traits::backend::chat_message::Output {
+                    text: Some(text.clone()),
+                    finish_reason: Some(shoji::types::session::chat::ChatReplyFinishReason::Stop),
+                    ..Default::default()
+                }),
+                None => Err("scripted sidecar failure".into()),
+            };
+            Box::pin(shoji::traits::backend::NoMetricsStream::new(futures_util::stream::once(async move { item })))
+        }
+
+        fn peak_memory_usage(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    struct FakeSidecarBackend {
+        instance: FakeSidecarInstance,
+    }
+
+    impl shoji::traits::Backend for FakeSidecarBackend {
+        fn identifier(&self) -> String {
+            "fake-sidecar".to_string()
+        }
+
+        fn version(&self) -> String {
+            "1".to_string()
+        }
+
+        fn as_chat_via_message_capable(&self) -> Option<&dyn shoji::traits::backend::chat_message::Backend> {
+            Some(self)
+        }
+    }
+
+    impl shoji::traits::backend::chat_message::Backend for FakeSidecarBackend {
+        fn instance(
+            &self,
+            _reference: String,
+            _config: shoji::types::session::chat::ChatConfig,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Box<dyn shoji::traits::backend::chat_message::Instance>,
+                            shoji::traits::backend::Error,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(Box::new(self.instance.clone()) as Box<dyn shoji::traits::backend::chat_message::Instance>)
+            })
+        }
+    }
+
+    async fn fake_sidecar(reply: Option<&str>) -> (ChatModelSession, Arc<AtomicUsize>) {
+        use shoji::types::{
+            model::{Model, ModelAccessibility, ModelSource, ModelSpecialization},
+            session::chat::ChatConfig,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(FakeSidecarBackend {
+            instance: FakeSidecarInstance {
+                reply: reply.map(str::to_string),
+                calls: calls.clone(),
+            },
+        });
+        let model = Model::external(
+            "fake".into(),
+            "fake".into(),
+            "Fake".into(),
+            "fake".into(),
+            "Fake".into(),
+            "1".into(),
+            vec![ModelSpecialization::Chat {
+                supports_vision: false,
+            }],
+            ModelAccessibility::OnDevice {
+                source: ModelSource::Filesystem {
+                    path: String::new(),
+                },
+            },
+            None,
+        );
+        let session = ChatSession::new(backend, ChatConfig::default(), model, None).await.unwrap();
+        (
+            ChatModelSession {
+                model_name: "lfm3-test".to_string(),
+                session: Arc::new(AsyncMutex::new(session)),
+                thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
+                prefix_cache: true,
+            },
+            calls,
+        )
+    }
+
+    // `token_count` is the (now irrelevant) stale session count the previous request left behind.
+    fn test_coder(token_count: usize) -> TestEpisodeSession {
+        TestEpisodeSession {
+            report: SessionCompactionReport {
+                pre_compaction_tokens: token_count as u32,
+                anchor_c0_tokens: 512,
+                reclaimed_sparse_bytes: 4096,
+                rewind_elapsed_us: 82,
+            },
+            compact_calls: AtomicUsize::new(0),
+            reset_calls: AtomicUsize::new(0),
+            rewound_marks: AtomicUsize::new(0),
+        }
+    }
+
+    fn config_with_threshold(threshold: usize) -> CompactorConfig {
+        CompactorConfig {
+            tool_filter_threshold_tokens: usize::MAX,
+            compaction_token_threshold: threshold,
+        }
+    }
+
+    fn big(
+        role: &str,
+        tag: &str,
+    ) -> OaiMessage {
+        oai_msg(role, &format!("{tag} {}", "word ".repeat(400)))
+    }
+
+    fn long_history() -> Vec<OaiMessage> {
+        vec![
+            oai_msg("system", "stable system"),
+            big("user", "episode-1-user"),
+            big("assistant", "episode-1-assistant"),
+            big("tool", "episode-1-tool"),
+            oai_msg("user", "recent user"),
+            oai_msg("assistant", "recent assistant"),
+            oai_msg("tool", "recent tool"),
+            oai_msg("user", "current question"),
+        ]
+    }
+
+    // A1: the trigger is this request's own size, not the shared session's previous count.
+    #[tokio::test]
+    async fn a1_small_request_is_not_compacted_when_previous_session_count_was_huge() {
+        let coder = test_coder(1_000_000);
+        let (sidecar, _calls) = fake_sidecar(Some("S")).await;
+        let mut messages = vec![
+            oai_msg("system", "sys"),
+            oai_msg("user", "a"),
+            oai_msg("assistant", "b"),
+            oai_msg("user", "c"),
+            oai_msg("assistant", "d"),
+            oai_msg("user", "e"),
+            oai_msg("assistant", "f"),
+            oai_msg("user", "g"),
+        ];
+        let before = messages.len();
+        let out = maybe_compact_episodes_with_control(
+            &mut messages,
+            Some(&coder),
+            Some(&sidecar),
+            None,
+            None,
+            None,
+            config_with_threshold(9_000),
+        )
+        .await;
+        assert!(out == CompactionOutcome::None);
+        assert_eq!(messages.len(), before);
+        assert_eq!(coder.compact_calls.load(Ordering::SeqCst), 0, "tiny request must not rewind the coder");
+    }
+
+    #[tokio::test]
+    async fn a1_big_request_compacts_even_when_previous_session_count_was_small() {
+        let coder = test_coder(10);
+        let (sidecar, _calls) = fake_sidecar(Some("S1")).await;
+        let mut messages = long_history();
+        let out = maybe_compact_episodes_with_control(
+            &mut messages,
+            Some(&coder),
+            Some(&sidecar),
+            None,
+            None,
+            None,
+            config_with_threshold(500),
+        )
+        .await;
+        assert_eq!(out, CompactionOutcome::Compacted("S1".to_string()));
+        assert_eq!(coder.compact_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a1_watermark_ignores_tiny_requests() {
+        let gov = MemoryGovernor::new(MemoryGovernorConfig {
+            wired_limit_bytes: 1000,
+            high_watermark_bytes: 800,
+            critical_watermark_bytes: 950,
+        });
+        let _guard = gov.try_reserve("qwen4", ModelRole::MainCoder, 850).unwrap();
+        assert!(gov.needs_compaction());
+        let (sidecar, calls) = fake_sidecar(Some("S")).await;
+        let mut msgs = vec![
+            oai_msg("system", "sys"),
+            oai_msg("user", "a"),
+            oai_msg("assistant", "b"),
+            oai_msg("user", "c"),
+            oai_msg("assistant", "d"),
+            oai_msg("user", "e"),
+            oai_msg("assistant", "f"),
+            oai_msg("user", "g"),
+        ];
+        let out = maybe_compact_episodes(
+            &mut msgs,
+            None,
+            Some(&sidecar),
+            None,
+            Some(&gov),
+            None,
+            CompactorConfig::default(),
+        )
+        .await;
+        assert!(out == CompactionOutcome::None, "request far below threshold/4 must not be compacted on watermark");
+        assert_eq!(msgs.len(), 8);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    // A2: the kept tail must not begin with a tool result whose tool_calls message was summarised.
+    #[tokio::test]
+    async fn a2_tail_start_moves_back_to_the_assistant_that_issued_the_tool_calls() {
+        let (sidecar, _calls) = fake_sidecar(Some("S")).await;
+        let mut messages = vec![
+            oai_msg("system", "sys"),
+            big("user", "old-user"),
+            big("assistant", "old-assistant"),
+            big("user", "u2"),
+            big("assistant", "assistant-with-calls"), // index 4
+            oai_msg("tool", "tool-1"),                // index 5  (tail_start naively = 8-4 = 4?)
+            oai_msg("tool", "tool-2"),
+            oai_msg("tool", "tool-3"),
+            oai_msg("user", "current"),
+        ];
+        // len 9, KEEP 4 => naive tail_start = 5 (a tool message).
+        let out = maybe_compact_episodes_with_control(
+            &mut messages,
+            None,
+            Some(&sidecar),
+            None,
+            None,
+            None,
+            config_with_threshold(100),
+        )
+        .await;
+        assert!(matches!(out, CompactionOutcome::Compacted(_)));
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[1].role, "user");
+        assert!(messages[1].text().starts_with("SESSION_STATE.md (compacted by lfm3-sidecar):\n"));
+        assert_ne!(messages[2].role, "tool", "kept tail must not start on an orphaned tool result");
+        assert!(messages[2].text().contains("assistant-with-calls"));
+    }
+
+    #[tokio::test]
+    async fn a2_empty_middle_after_moving_tail_back_does_not_compact() {
+        let (sidecar, calls) = fake_sidecar(Some("S")).await;
+        let mut messages = vec![
+            oai_msg("system", "sys"),
+            big("assistant", "assistant-with-calls"), // index 1
+            big("tool", "tool-1"),
+            big("tool", "tool-2"),
+            big("tool", "tool-3"),
+            big("tool", "tool-4"),
+            big("user", "current"),
+        ];
+        // len 7, naive tail_start = 3 (tool) -> moves back to 1 == anchor_end => middle empty.
+        let out = maybe_compact_episodes_with_control(
+            &mut messages,
+            None,
+            Some(&sidecar),
+            None,
+            None,
+            None,
+            config_with_threshold(100),
+        )
+        .await;
+        assert!(out == CompactionOutcome::None);
+        assert_eq!(messages.len(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    // A3: never substitute raw text for a summary and never rewind the coder without one.
+    #[tokio::test]
+    async fn a3_no_sidecar_skips_compaction_and_leaves_coder_untouched() {
+        let coder = test_coder(1_000_000);
+        let mut messages = long_history();
+        let before: Vec<String> = messages.iter().map(OaiMessage::text).collect();
+        let out = maybe_compact_episodes_with_control(
+            &mut messages,
+            Some(&coder),
+            None,
+            None,
+            None,
+            None,
+            config_with_threshold(500),
+        )
+        .await;
+        assert!(out == CompactionOutcome::None);
+        assert_eq!(messages.iter().map(OaiMessage::text).collect::<Vec<_>>(), before);
+        assert_eq!(coder.compact_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(coder.reset_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(coder.rewound_marks.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a3_failed_sidecar_summary_skips_compaction_and_does_not_rewind_coder() {
+        let coder = test_coder(1_000_000);
+        let (sidecar, calls) = fake_sidecar(None).await;
+        let mut messages = long_history();
+        let before: Vec<String> = messages.iter().map(OaiMessage::text).collect();
+        let out = maybe_compact_episodes_with_control(
+            &mut messages,
+            Some(&coder),
+            Some(&sidecar),
+            None,
+            None,
+            None,
+            config_with_threshold(500),
+        )
+        .await;
+        assert!(calls.load(Ordering::SeqCst) >= 1, "sidecar must have been attempted");
+        assert!(out == CompactionOutcome::None);
+        assert_eq!(messages.iter().map(OaiMessage::text).collect::<Vec<_>>(), before);
+        assert_eq!(coder.compact_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(coder.reset_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(coder.rewound_marks.load(Ordering::SeqCst), 0);
+    }
+
+    // A4: a remembered compaction is replayed on the next (stateless) request without a new rewind.
+    #[tokio::test]
+    async fn a4_second_request_reuses_cached_summary_without_new_sidecar_call_or_rewind() {
+        let coder = test_coder(1_000_000);
+        let (sidecar, calls) = fake_sidecar(Some("CACHED_SUMMARY")).await;
+        let cache = Arc::new(Mutex::new(EpisodeSummaryCache::default()));
+        let config = config_with_threshold(500);
+
+        let original = long_history();
+        let mut turn1 = original.clone();
+        let first = maybe_compact_episodes_with_control(
+            &mut turn1,
+            Some(&coder),
+            Some(&sidecar),
+            None,
+            None,
+            Some(&cache),
+            config,
+        )
+        .await;
+        assert_eq!(first, CompactionOutcome::Compacted("CACHED_SUMMARY".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coder.compact_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        // Client resends the full raw history plus new turns.
+        let mut turn2 = original.clone();
+        turn2.push(oai_msg("assistant", "answer"));
+        turn2.push(oai_msg("user", "next question"));
+        let second = maybe_compact_episodes_with_control(
+            &mut turn2,
+            Some(&coder),
+            Some(&sidecar),
+            None,
+            None,
+            Some(&cache),
+            config,
+        )
+        .await;
+        assert!(second == CompactionOutcome::ReusedCachedSummary);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no second sidecar call");
+        assert_eq!(coder.compact_calls.load(Ordering::SeqCst), 1, "no second rewind");
+        assert_eq!(coder.rewound_marks.load(Ordering::SeqCst), 1);
+        // Same anchor + summary prefix as turn 1.
+        assert_eq!(turn2[0].text(), turn1[0].text());
+        assert_eq!(turn2[1].text(), turn1[1].text());
+        assert!(turn2[1].text().starts_with("SESSION_STATE.md (compacted by lfm3-sidecar):\nCACHED_SUMMARY"));
+        assert_eq!(turn2.last().unwrap().text(), "next question");
+        assert!(turn2.len() < original.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn a4_cache_hit_below_threshold_applies_summary_without_rewinding() {
+        let coder = test_coder(1_000_000);
+        let (sidecar, calls) = fake_sidecar(Some("CACHED_SUMMARY")).await;
+        let cache = Arc::new(Mutex::new(EpisodeSummaryCache::default()));
+        let original = long_history();
+        let mut turn1 = original.clone();
+        maybe_compact_episodes_with_control(
+            &mut turn1,
+            Some(&coder),
+            Some(&sidecar),
+            None,
+            None,
+            Some(&cache),
+            config_with_threshold(500),
+        )
+        .await
+        .compacted_summary()
+        .unwrap();
+
+        // Large threshold: the request after applying the cached summary is under budget.
+        let mut turn2 = original.clone();
+        turn2.push(oai_msg("user", "more"));
+        let out = maybe_compact_episodes_with_control(
+            &mut turn2,
+            Some(&coder),
+            Some(&sidecar),
+            None,
+            None,
+            Some(&cache),
+            config_with_threshold(500_000),
+        )
+        .await;
+        assert!(out == CompactionOutcome::ReusedCachedSummary);
+        assert!(turn2[1].text().contains("CACHED_SUMMARY"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coder.compact_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn with_image(
+        mut message: OaiMessage,
+        bytes: Vec<u8>,
+    ) -> OaiMessage {
+        message.content.push(OaiContentPart::Image(bytes));
+        message
+    }
+
+    #[tokio::test]
+    async fn histories_differing_only_by_an_image_do_not_share_a_cached_summary() {
+        let coder = test_coder(10);
+        let (sidecar, calls) = fake_sidecar(Some("IMG_SUMMARY")).await;
+        let cache = Arc::new(Mutex::new(EpisodeSummaryCache::default()));
+        let config = config_with_threshold(500);
+
+        let mut history_a = long_history();
+        history_a[1] = with_image(history_a[1].clone(), vec![1, 2, 3]);
+        let mut history_b = long_history();
+        history_b[1] = with_image(history_b[1].clone(), vec![9, 9, 9]);
+
+        let mut a = history_a.clone();
+        let first =
+            maybe_compact_episodes_with_control(&mut a, Some(&coder), Some(&sidecar), None, None, Some(&cache), config)
+                .await;
+        assert!(matches!(first, CompactionOutcome::Compacted(_)));
+        let mut b = history_b.clone();
+        let second =
+            maybe_compact_episodes_with_control(&mut b, Some(&coder), Some(&sidecar), None, None, Some(&cache), config)
+                .await;
+        assert!(matches!(second, CompactionOutcome::Compacted(_)), "different image must not reuse the summary");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // The identical image history still hits.
+        let mut again = history_a.clone();
+        let third = maybe_compact_episodes_with_control(
+            &mut again,
+            Some(&coder),
+            Some(&sidecar),
+            None,
+            None,
+            Some(&cache),
+            config_with_threshold(500_000),
+        )
+        .await;
+        assert_eq!(third, CompactionOutcome::ReusedCachedSummary);
+    }
+
+    #[tokio::test]
+    async fn replay_skips_a_cached_single_session_state_message_instead_of_looping() {
+        let state_message = session_state_message("S");
+        let cache = Arc::new(Mutex::new(EpisodeSummaryCache::default()));
+        cache.lock().unwrap().insert((1, cumulative_prefix_hashes(&[state_message.clone()])[0]), "S".to_string());
+        let mut messages = vec![oai_msg("system", "sys"), state_message, oai_msg("user", "q")];
+        let out = maybe_compact_episodes_with_control(
+            &mut messages,
+            None,
+            None,
+            None,
+            None,
+            Some(&cache),
+            config_with_threshold(500_000),
+        )
+        .await;
+        assert_eq!(out, CompactionOutcome::None);
+        assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn token_estimate_counts_tool_call_arguments_and_images() {
+        let plain = oai_msg("assistant", "calling");
+        let mut with_calls = plain.clone();
+        with_calls.tool_calls = Some(vec![crate::server::chat_tool_calls::OaiToolCall {
+            index: None,
+            id: "call_1".to_string(),
+            kind: "function".to_string(),
+            function: crate::server::chat_tool_calls::OaiFunctionCall {
+                name: "write_file".to_string(),
+                arguments: "word ".repeat(1_000),
+            },
+        }]);
+        let base = estimate_messages_tokens(std::slice::from_ref(&plain));
+        assert!(estimate_messages_tokens(&[with_calls]) >= base + 1_000);
+        assert!(estimate_messages_tokens(&[with_image(plain, vec![0; 16])]) >= base + IMAGE_TOKEN_ESTIMATE);
     }
 
     #[test]

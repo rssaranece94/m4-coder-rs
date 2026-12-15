@@ -13,7 +13,7 @@ use rocket::{
     serde::json::Json,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::Instrument;
 use uzu::{
@@ -36,7 +36,10 @@ use crate::{
             coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
             to_tool_call, tool_call_result_block, tool_choice_is_required, tool_parameter_types, withhold_stream_text,
         },
-        compactor::{CompactorConfig, ToolOutputFilterCache, maybe_compact_episodes, maybe_filter_tool_outputs},
+        compactor::{
+            CompactionOutcome, CompactorConfig, EpisodeSummaryCache, ToolOutputFilterCache, maybe_compact_episodes,
+            maybe_filter_tool_outputs,
+        },
         content_part::{OaiContentPart, deserialize_message_content},
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
         request_info::RequestInfo,
@@ -64,6 +67,7 @@ pub struct ChatState {
     pub arbiter: Option<GpuPriorityArbiter>,
     pub governor: Option<Arc<MemoryGovernor>>,
     pub tool_filter_cache: Arc<std::sync::Mutex<ToolOutputFilterCache>>,
+    pub episode_summary_cache: Arc<std::sync::Mutex<EpisodeSummaryCache>>,
     pub compactor: CompactorConfig,
 }
 
@@ -859,8 +863,10 @@ fn oai_error_body(
 }
 
 /// OpenAI clients compact the conversation on context_length_exceeded, so an
-/// overflow must not reach them as a generic backend_error.
-fn stream_error_body(error: &ChatSessionError) -> OaiErrorResponse {
+/// overflow must not reach them as a generic backend_error. Only genuine backend or
+/// internal faults are 500 (SDKs retry those); request-caused and unclassified errors
+/// stay 400.
+fn stream_error_response(error: &ChatSessionError) -> (Status, OaiErrorResponse) {
     match error {
         ChatSessionError::Backend {
             error: BackendError::ContextOverflow {},
@@ -871,9 +877,93 @@ fn stream_error_body(error: &ChatSessionError) -> OaiErrorResponse {
                 "Input exceeds the context window of this model",
             );
             body.error.param = Some("messages".to_string());
-            body
+            (Status::BadRequest, body)
         },
-        _ => oai_error_body(Status::BadRequest, "backend_error", &error.to_string()),
+        ChatSessionError::Backend {
+            error:
+                BackendError::Backend {
+                    ..
+                }
+                | BackendError::Capture {
+                    ..
+                }
+                | BackendError::Decoder {
+                    ..
+                }
+                | BackendError::TrieAccept {
+                    ..
+                }
+                | BackendError::Speculator {
+                    ..
+                },
+        }
+        | ChatSessionError::Loading {
+            ..
+        }
+        | ChatSessionError::NoResponse {} => (
+            Status::InternalServerError,
+            oai_error_body(Status::InternalServerError, "backend_error", &error.to_string()),
+        ),
+        // UnsupportedModel, ToolTurnLimitExceeded, wrong-state operations, grammar and
+        // generic backend errors (e.g. image sent to a non-vision model) are caused by the request.
+        _ => (Status::BadRequest, oai_error_body(Status::BadRequest, "backend_error", &error.to_string())),
+    }
+}
+
+fn stream_error_body(error: &ChatSessionError) -> OaiErrorResponse {
+    stream_error_response(error).1
+}
+
+/// Longest the blocking path waits for generation to start or fail before it
+/// commits a 200 response (kept alive with whitespace) and reports any later
+/// error in the body.
+const BLOCKING_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// First observable outcome of a blocking request, reported by `run_blocking`
+/// before the HTTP status is committed.
+enum EarlyOutcome {
+    Started,
+    Failed(Status, OaiErrorResponse),
+}
+
+/// One-shot early-outcome reporter. After the first report, errors go to the
+/// response body as before.
+struct EarlyStatus(Option<oneshot::Sender<EarlyOutcome>>);
+
+impl EarlyStatus {
+    fn started(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(EarlyOutcome::Started);
+        }
+    }
+
+    fn fail(
+        &mut self,
+        sender: &mpsc::UnboundedSender<Vec<u8>>,
+        status: Status,
+        body: OaiErrorResponse,
+    ) {
+        match self.0.take() {
+            Some(tx) => {
+                // The handler stopped waiting (timeout): the 200 is committed, so use the body.
+                if let Err(EarlyOutcome::Failed(_, body)) = tx.send(EarlyOutcome::Failed(status, body)) {
+                    send_error_body(sender, &body);
+                }
+            },
+            None => send_error_body(sender, &body),
+        }
+    }
+}
+
+/// Waits up to `wait` for the blocking task's early outcome. `Some((status, body))` means
+/// the request failed before generation started and should be answered with that status.
+async fn await_early_failure(
+    receiver: oneshot::Receiver<EarlyOutcome>,
+    wait: std::time::Duration,
+) -> Option<(Status, OaiErrorResponse)> {
+    match tokio::time::timeout(wait, receiver).await {
+        Ok(Ok(EarlyOutcome::Failed(status, body))) => Some((status, body)),
+        _ => None,
     }
 }
 
@@ -1081,8 +1171,10 @@ async fn run_blocking(
     is_sidecar: bool,
     arbiter: Option<GpuPriorityArbiter>,
     sender: mpsc::UnboundedSender<Vec<u8>>,
+    early: oneshot::Sender<EarlyOutcome>,
     log: RequestLog,
 ) {
+    let mut early = EarlyStatus(Some(early));
     // A blocking response writes nothing until generation finishes, and Rocket
     // only discovers a vanished client through a failed socket write, which is
     // what makes it drop the body receiver that `sender.closed()` observes. A
@@ -1118,7 +1210,11 @@ async fn run_blocking(
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
-            send_error_body(&sender, &oai_error_body(Status::InternalServerError, "backend_error", &error.to_string()));
+            early.fail(
+                &sender,
+                Status::InternalServerError,
+                oai_error_body(Status::InternalServerError, "backend_error", &error.to_string()),
+            );
             return;
         },
     };
@@ -1149,6 +1245,9 @@ async fn run_blocking(
             ChatSessionStreamChunk::Replies {
                 replies,
             } => {
+                // Prefill finished and the first output arrived: errors from here on
+                // can only be reported inside the committed 200 body.
+                early.started();
                 final_replies = replies;
             },
             ChatSessionStreamChunk::ToolResults {
@@ -1158,7 +1257,8 @@ async fn run_blocking(
                 error,
             } => {
                 log.fail(&error.to_string());
-                send_error_body(&sender, &stream_error_body(&error));
+                let (status, body) = stream_error_response(&error);
+                early.fail(&sender, status, body);
                 return;
             },
         }
@@ -1166,9 +1266,14 @@ async fn run_blocking(
 
     let Some(reply) = final_replies.last() else {
         log.fail("no response generated");
-        send_error_body(&sender, &oai_error_body(Status::InternalServerError, "no_response", "No response generated"));
+        early.fail(
+            &sender,
+            Status::InternalServerError,
+            oai_error_body(Status::InternalServerError, "no_response", "No response generated"),
+        );
         return;
     };
+    early.started();
     let tool_calls = reply_tool_calls(&reply.message, &parameter_types);
     // OpenAI sets content to null (not "") on tool call replies.
     let content = reply.message.text().or_else(|| tool_calls.is_none().then(String::new));
@@ -1587,18 +1692,24 @@ pub async fn handle_chat_completions(
         if filtered > 0 {
             tracing::info!(filtered_tool_outputs = filtered, "compressed oversized tool outputs");
         }
-        if maybe_compact_episodes(
+        match maybe_compact_episodes(
             &mut request.messages,
             Some(target),
             chat.sidecar.as_ref(),
             arbiter.as_ref(),
             chat.governor.as_deref(),
+            Some(&chat.episode_summary_cache),
             chat.compactor,
         )
         .await
-        .is_some()
         {
-            tracing::info!("compacted older episodes into SESSION_STATE.md anchored at C0");
+            CompactionOutcome::Compacted(_) => {
+                tracing::info!("compacted older episodes into SESSION_STATE.md anchored at C0");
+            },
+            CompactionOutcome::ReusedCachedSummary => {
+                tracing::debug!("reused cached SESSION_STATE.md summary for previously compacted episodes");
+            },
+            CompactionOutcome::None => {},
         }
     }
     let log = RequestLog::start(
@@ -1665,6 +1776,7 @@ pub async fn handle_chat_completions(
     } else {
         let session = Arc::clone(&target.session);
         let (sender, receiver) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (early_sender, early_receiver) = oneshot::channel::<EarlyOutcome>();
         tokio::spawn(
             run_blocking(
                 session,
@@ -1678,14 +1790,20 @@ pub async fn handle_chat_completions(
                 route.is_sidecar,
                 arbiter,
                 sender,
+                early_sender,
                 log,
             )
             .in_current_span(),
         );
+        // A failure before generation starts (context overflow, prefill error) still gets
+        // its real HTTP status. A long queue or prefill falls through to the committed 200.
+        if let Some((status, body)) = await_early_failure(early_receiver, BLOCKING_STATUS_WAIT).await {
+            return ChatCompletionResult::Error(status::Custom(status, Json(body)));
+        }
         let body: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>> = Box::pin(UnboundedReceiverStream::new(receiver));
         // Hand the body to Rocket immediately so it can write keepalives and
-        // drop the receiver when the client disconnects. Any backend error
-        // occurs after the 200 response is committed and is sent in the body.
+        // drop the receiver when the client disconnects. A backend error after
+        // generation started (or after the status wait) is sent in the 200 body.
         ChatCompletionResult::Json(Status::Ok, ByteStream::from(body))
     }
 }

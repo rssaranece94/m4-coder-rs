@@ -18,3 +18,18 @@
 - **Status:** Accepted
 - **Context:** Currently, `UzuChatTokenBackendInstance::new` instantiates a fresh `uzu_engine::Engine<B>` per model, creating isolated `MetalContext` / `MetalHeaps` / `BlockAllocator` instances.
 - **Decision:** Introduce a shared `MemoryGovernor` inside `uzu_engine::Engine` (and share one `Arc<Engine>` across models in `UzuLlmBackend` and the multi-model server) enforcing the 42.0 GiB wired cap and 38.5 GiB active watermark, plus priority GPU arbitration so `Qwen4` decode preempts `LFM3` background compaction/filtering.
+
+## ADR-004: Phase 1 Correctness Fixes — Design Choices
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** Code review of WP-1..WP-7 found correctness bugs in the thinking-token cap, server-side episode compaction, non-streaming error status, and drafter memory accounting. The OpenAI API is stateless (clients such as Hermes resend full history every turn), while the server holds one shared session per model.
+- **Decisions:**
+  1. **ThinkingGuard counts per job, not per call site.** `ResolvedJob` carries a `guard_observed` flag; every observation goes through `ResolvedJob::observe_with`. Call-site booleans were tried first and missed re-entry of already-resolved jobs into `get_and_queue_pass`.
+  2. **Compaction triggers on the request's own size**, not the shared session's previous token count. The memory-watermark trigger additionally requires the request to be at least `threshold / 4` tokens so small unrelated requests never rewind the coder.
+  3. **No sidecar summary ⇒ no compaction.** The old head-truncation fallback silently replaced history with its oldest 2,000 chars. The summary is produced before the coder is rewound, so a failed summary leaves the session untouched.
+  4. **Compacted middles are remembered** (`EpisodeSummaryCache`, 64 entries, keyed by message count + cumulative prefix hash over role/parts incl. images/tool calls). The next turn replays the cached summary so the prompt prefix stays byte-stable for the radix cache; only a *new* summary rewinds the coder.
+  5. **Non-streaming requests wait up to `BLOCKING_STATUS_WAIT` (10 s) for an early outcome** so early failures get real HTTP status (400 `context_length_exceeded`, 500 `server_error`). After the wait, the previous 200 + keepalive behaviour is kept so long queues don't hit client read timeouts.
+  6. **Error classification:** genuine backend faults (`Backend`, `Capture`, `Decoder`, `TrieAccept`, `Speculator`, `Loading`, `NoResponse`) → 500; everything else stays 400 (previous behaviour), because OpenAI SDKs auto-retry 5xx.
+  7. **Standalone MTP drafters no longer reserve governor memory**, since they are validated but not executed; a warning says speculation is disabled. Uses `eprintln!` because `uzu-engine` has no `tracing` dependency (adding one needs approval).
+  8. **`UZU_REQUIRE_REAL_WEIGHTS=1`** turns missing real-weight manifests into test failures; default behaviour (skip) is unchanged.
+- **Known limits:** ThinkingGuard wiring and the 10 s fallback are covered by helper-level tests only; real-weight / Metal verification must run on the M4 Pro host. Rollback: revert the Phase 1 commits on `fix/phase1-correctness`.

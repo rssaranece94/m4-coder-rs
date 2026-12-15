@@ -17,7 +17,7 @@ use crate::{
         chat_completions::{
             CODER_DEEP_MODEL, CODER_DEFAULT_MODEL, CODER_FAST_MODEL, ChatModelSession, SIDECAR_MODEL_ALIAS,
         },
-        compactor::{CompactorConfig, ToolOutputFilterCache},
+        compactor::{CompactorConfig, EpisodeSummaryCache, ToolOutputFilterCache},
         handle_chat_completions, handle_decisions, handle_models, handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
     },
@@ -211,6 +211,7 @@ pub async fn run_server(
             arbiter,
             governor,
             tool_filter_cache: Arc::new(std::sync::Mutex::new(ToolOutputFilterCache::default())),
+            episode_summary_cache: Arc::new(std::sync::Mutex::new(EpisodeSummaryCache::default())),
             compactor: CompactorConfig::default(),
         };
         let rocket = rocket
