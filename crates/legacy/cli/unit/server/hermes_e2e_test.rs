@@ -131,6 +131,17 @@ impl BackendInstance for ScriptedMessageInstance {
         if let Some(error) = forced_error {
             return Box::pin(NoMetricsStream::new(futures_util::stream::once(async move { Err(error) })));
         }
+        if input.iter().any(|message| message.text().unwrap_or_default().contains("FORCE_STREAM_TOOL_ERROR")) {
+            // A candidate whose name changes mid-stream makes ToolCallStreamer fail.
+            let candidate = |name: &str| Output {
+                tool_calls: vec![ToolCallState::Candidate(format!("<function={name}>\n"))],
+                ..Default::default()
+            };
+            return Box::pin(NoMetricsStream::new(futures_util::stream::iter(vec![
+                Ok(candidate("alpha")),
+                Ok(candidate("beta")),
+            ])));
+        }
         let has_tools = input.iter().any(|message| !message.tool_namespaces().is_empty());
         let output = if has_tools {
             Output {
@@ -258,18 +269,22 @@ async fn test_chat_state() -> (ChatState, ScriptedCounters, ScriptedCounters) {
                     supported: crate::common::thinking::ReasoningEffortSet::ALL,
                 },
                 prefix_cache: true,
+                context_length: None,
             },
             sidecar: Some(ChatModelSession {
                 model_name: "lfm3-test".to_string(),
                 session: Arc::new(tokio::sync::Mutex::new(sidecar)),
                 thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
                 prefix_cache: true,
+                context_length: None,
             }),
             arbiter: None,
             governor: None,
             tool_filter_cache: Arc::new(std::sync::Mutex::new(ToolOutputFilterCache::default())),
             episode_summary_cache: Arc::new(std::sync::Mutex::new(EpisodeSummaryCache::default())),
             compactor: CompactorConfig::default(),
+            options: ChatOptions::default(),
+            queued_requests: Arc::new(AtomicUsize::new(0)),
         },
         coder_counters,
         sidecar_counters,
@@ -278,6 +293,10 @@ async fn test_chat_state() -> (ChatState, ScriptedCounters, ScriptedCounters) {
 
 async fn client() -> (Client, ScriptedCounters, ScriptedCounters) {
     let (state, coder_counters, sidecar_counters) = test_chat_state().await;
+    (client_with_state(state).await, coder_counters, sidecar_counters)
+}
+
+async fn client_with_state(state: ChatState) -> Client {
     let rocket = rocket::build()
         .manage(ServerState {
             model_name: CODER_DEFAULT_MODEL.to_string(),
@@ -290,7 +309,7 @@ async fn client() -> (Client, ScriptedCounters, ScriptedCounters) {
         })
         .manage(state)
         .mount("/v1", rocket::routes![handle_models, handle_chat_completions]);
-    (Client::tracked(rocket).await.unwrap(), coder_counters, sidecar_counters)
+    Client::tracked(rocket).await.unwrap()
 }
 
 async fn post_chat(
@@ -495,4 +514,316 @@ async fn blocking_success_still_returns_200() {
     .await;
     assert_eq!(status, Status::Ok);
     assert_eq!(body["choices"][0]["message"]["content"], "coder answer");
+}
+
+fn last_token_limit(counters: &ScriptedCounters) -> Option<u32> {
+    counters.last_config.lock().unwrap().clone().unwrap().token_limit
+}
+
+fn last_thinking_limit(counters: &ScriptedCounters) -> Option<u32> {
+    counters.last_config.lock().unwrap().clone().unwrap().max_thinking_tokens
+}
+
+#[tokio::test]
+async fn output_token_limits_clamp_to_known_context_length() {
+    let (mut state, counters, _) = test_chat_state().await;
+    state.coder.context_length = Some(4096);
+    let client = client_with_state(state).await;
+    post_chat(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "messages": [{"role": "user", "content": "clamp"}],
+            "max_tokens": 4_000_000_000u64,
+            "max_thinking_tokens": 4_000_000_000u64
+        }),
+    )
+    .await;
+    assert_eq!(last_token_limit(&counters), Some(4096));
+    assert_eq!(last_thinking_limit(&counters), Some(4096));
+
+    post_chat(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "messages": [{"role": "user", "content": "clamp"}],
+            "max_completion_tokens": 4_000_000_000u64
+        }),
+    )
+    .await;
+    assert_eq!(last_token_limit(&counters), Some(4096));
+
+    // A limit within the context is untouched.
+    post_chat(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "messages": [{"role": "user", "content": "clamp"}],
+            "max_tokens": 100
+        }),
+    )
+    .await;
+    assert_eq!(last_token_limit(&counters), Some(100));
+}
+
+#[tokio::test]
+async fn output_token_limits_clamp_to_constant_without_context_length() {
+    let (client, counters, _) = client().await;
+    post_chat(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "messages": [{"role": "user", "content": "clamp"}],
+            "max_tokens": 4_000_000_000u64
+        }),
+    )
+    .await;
+    assert_eq!(last_token_limit(&counters), Some(FALLBACK_MAX_OUTPUT_TOKENS));
+}
+
+#[tokio::test]
+async fn zero_max_tokens_is_rejected_with_400() {
+    let (client, _, _) = client().await;
+    for field in ["max_tokens", "max_completion_tokens"] {
+        let (status, body) = post_chat_raw(
+            &client,
+            serde_json::json!({
+                "model": CODER_DEFAULT_MODEL,
+                "messages": [{"role": "user", "content": "zero"}],
+                field: 0
+            }),
+        )
+        .await;
+        assert_eq!(status, Status::BadRequest, "{field}");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["param"], field);
+    }
+    // max_thinking_tokens = 0 legitimately disables thinking.
+    let (status, _) = post_chat_raw(
+        &client,
+        serde_json::json!({
+            "model": CODER_DEFAULT_MODEL,
+            "messages": [{"role": "user", "content": "zero"}],
+            "max_thinking_tokens": 0
+        }),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+}
+
+#[tokio::test]
+async fn body_larger_than_max_body_mb_is_rejected() {
+    let (mut state, _, _) = test_chat_state().await;
+    state.options.max_body_mb = 0;
+    let client = client_with_state(state).await;
+    let (status, body) = post_chat_raw(
+        &client,
+        serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, Status::BadRequest);
+    assert_eq!(body["error"]["code"], "request_too_large");
+}
+
+#[tokio::test]
+async fn strict_openai_params_rejects_n_and_stop_only_when_enabled() {
+    let request = |extra: serde_json::Value| {
+        let mut body = serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "hi"}]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+
+    // Default (off): silently ignored, as before.
+    let (client, _, _) = client().await;
+    for extra in [serde_json::json!({"n": 2}), serde_json::json!({"stop": ["END"]})] {
+        let (status, _) = post_chat_raw(&client, request(extra)).await;
+        assert_eq!(status, Status::Ok);
+    }
+
+    let (mut state, _, _) = test_chat_state().await;
+    state.options.strict_openai_params = true;
+    let client = client_with_state(state).await;
+    for (extra, param) in [
+        (serde_json::json!({"n": 2}), "n"),
+        (serde_json::json!({"stop": ["END"]}), "stop"),
+        (serde_json::json!({"stop": "END"}), "stop"),
+    ] {
+        let (status, body) = post_chat_raw(&client, request(extra)).await;
+        assert_eq!(status, Status::BadRequest, "{param}");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["param"], param);
+    }
+    for (extra, param) in [
+        (serde_json::json!({"n": 0}), "n"),
+        (serde_json::json!({"n": -1}), "n"),
+        (serde_json::json!({"n": 1.5}), "n"),
+        (serde_json::json!({"n": "2"}), "n"),
+        (serde_json::json!({"n": "1"}), "n"),
+        (serde_json::json!({"stop": 5}), "stop"),
+        (serde_json::json!({"stop": {"a": 1}}), "stop"),
+        (serde_json::json!({"stop": true}), "stop"),
+    ] {
+        let (status, body) = post_chat_raw(&client, request(extra.clone())).await;
+        assert_eq!(status, Status::BadRequest, "{extra}");
+        assert_eq!(body["error"]["param"], param, "{extra}");
+    }
+    for extra in [
+        serde_json::json!({"n": 1}),
+        serde_json::json!({"stop": []}),
+        serde_json::json!({"stop": null}),
+        serde_json::json!({"stop": ""}),
+        serde_json::json!({}),
+    ] {
+        let (status, _) = post_chat_raw(&client, request(extra.clone())).await;
+        assert_eq!(status, Status::Ok, "{extra}");
+    }
+}
+
+#[tokio::test]
+async fn stream_tool_call_error_still_terminates_with_done() {
+    let (client, _, _) = client().await;
+    let response = client
+        .post("/v1/chat/completions")
+        .header(ContentType::JSON)
+        .body(
+            serde_json::json!({
+                "model": CODER_DEFAULT_MODEL,
+                "stream": true,
+                "messages": [{"role": "user", "content": "FORCE_STREAM_TOOL_ERROR"}],
+                "tools": [{"type": "function", "function": {"name": "alpha", "parameters": {"type": "object"}}}]
+            })
+            .to_string(),
+        )
+        .dispatch()
+        .await;
+    let text = response.into_string().await.unwrap();
+    assert!(text.contains("\"error\""), "expected an error event, got: {text}");
+    assert_eq!(text.trim_end().lines().last(), Some("data:[DONE]"), "stream must end with [DONE], got: {text}");
+}
+
+async fn wait_for(
+    counter: &AtomicUsize,
+    expected: usize,
+) {
+    for _ in 0..200 {
+        if counter.load(Ordering::SeqCst) == expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("counter stayed at {} instead of {expected}", counter.load(Ordering::SeqCst));
+}
+
+fn stream_body(content: &str) -> String {
+    serde_json::json!({
+        "model": CODER_DEFAULT_MODEL,
+        "stream": true,
+        "messages": [{"role": "user", "content": content}]
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn full_queue_answers_429_and_slot_is_released_on_completion() {
+    let (mut state, _, _) = test_chat_state().await;
+    state.options.max_queued_requests = Some(0);
+    let session = Arc::clone(&state.coder.session);
+    let queued = Arc::clone(&state.queued_requests);
+    let client = client_with_state(state).await;
+
+    let held = session.lock_owned().await;
+    let waiting =
+        client.post("/v1/chat/completions").header(ContentType::JSON).body(stream_body("first")).dispatch().await;
+    wait_for(&queued, 1).await;
+
+    let (status, body) = post_chat_raw(
+        &client,
+        serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "second"}]}),
+    )
+    .await;
+    assert_eq!(status, Status::TooManyRequests);
+    assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+    // The rejected request must not leave a slot behind.
+    assert_eq!(queued.load(Ordering::SeqCst), 1);
+
+    drop(held);
+    let text = waiting.into_string().await.unwrap();
+    assert!(text.contains("coder answer"), "{text}");
+    wait_for(&queued, 0).await;
+
+    let (status, _) = post_chat_raw(
+        &client,
+        serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "third"}]}),
+    )
+    .await;
+    assert_eq!(status, Status::Ok);
+    wait_for(&queued, 0).await;
+}
+
+#[tokio::test]
+async fn queue_slot_is_released_when_client_disconnects_while_waiting() {
+    let (mut state, _, _) = test_chat_state().await;
+    state.options.max_queued_requests = Some(1);
+    let session = Arc::clone(&state.coder.session);
+    let queued = Arc::clone(&state.queued_requests);
+    let client = client_with_state(state).await;
+
+    let _held = session.lock_owned().await;
+    let waiting =
+        client.post("/v1/chat/completions").header(ContentType::JSON).body(stream_body("first")).dispatch().await;
+    wait_for(&queued, 1).await;
+    drop(waiting);
+    wait_for(&queued, 0).await;
+}
+
+#[tokio::test]
+async fn unlimited_queue_by_default() {
+    let (state, _, _) = test_chat_state().await;
+    let session = Arc::clone(&state.coder.session);
+    let client = client_with_state(state).await;
+    let held = session.lock_owned().await;
+    let mut waiting = Vec::new();
+    for index in 0..3 {
+        waiting.push(
+            client
+                .post("/v1/chat/completions")
+                .header(ContentType::JSON)
+                .body(stream_body(&format!("queued {index}")))
+                .dispatch()
+                .await,
+        );
+        assert_eq!(waiting.last().unwrap().status(), Status::Ok);
+    }
+    drop(held);
+    for response in waiting {
+        assert!(response.into_string().await.unwrap().contains("[DONE]"));
+    }
+}
+
+#[tokio::test]
+async fn invalid_request_gets_400_not_429_when_queue_is_full() {
+    let (mut state, _, _) = test_chat_state().await;
+    state.options.max_queued_requests = Some(0);
+    let session = Arc::clone(&state.coder.session);
+    let queued = Arc::clone(&state.queued_requests);
+    let client = client_with_state(state).await;
+
+    let _held = session.lock_owned().await;
+    let _waiting =
+        client.post("/v1/chat/completions").header(ContentType::JSON).body(stream_body("first")).dispatch().await;
+    wait_for(&queued, 1).await;
+
+    for invalid in [
+        serde_json::json!({"temperature": 99}),
+        serde_json::json!({"max_tokens": 0}),
+        serde_json::json!({"response_format": {"type": "bogus"}}),
+        serde_json::json!({"tool_choice": "sometimes"}),
+        serde_json::json!({"model": "no-such-model"}),
+    ] {
+        let mut body = serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "bad"}]});
+        body.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+        let (status, _) = post_chat_raw(&client, body).await;
+        assert_eq!(status, Status::BadRequest, "{invalid}");
+    }
+    assert_eq!(queued.load(Ordering::SeqCst), 1);
 }

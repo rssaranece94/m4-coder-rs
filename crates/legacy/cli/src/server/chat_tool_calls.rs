@@ -106,6 +106,13 @@ pub fn tool_choice_is_required(tool_choice: Option<&serde_json::Value>) -> bool 
         .is_some_and(|choice| matches!(choice, OaiToolChoice::Mode(mode) if mode == "required"))
 }
 
+/// True when `tool_choice` is a `{"type":"function","function":{"name":X}}` object.
+pub fn tool_choice_forces_function(tool_choice: Option<&serde_json::Value>) -> bool {
+    tool_choice
+        .and_then(|choice| serde_json::from_value::<OaiToolChoice>(choice.clone()).ok())
+        .is_some_and(|choice| matches!(choice, OaiToolChoice::Function { .. }))
+}
+
 pub fn tool_parameter_types(tools: Option<&[OaiTool]>) -> ToolParameterTypes {
     ToolParameterTypes::from_parameters(tools.unwrap_or_default().iter().filter_map(|tool| {
         tool.function.parameters.as_ref().map(|parameters| (tool.function.name.as_str(), parameters))

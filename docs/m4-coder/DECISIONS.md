@@ -33,3 +33,17 @@
   7. **Standalone MTP drafters no longer reserve governor memory**, since they are validated but not executed; a warning says speculation is disabled. Uses `eprintln!` because `uzu-engine` has no `tracing` dependency (adding one needs approval).
   8. **`UZU_REQUIRE_REAL_WEIGHTS=1`** turns missing real-weight manifests into test failures; default behaviour (skip) is unchanged.
 - **Known limits:** ThinkingGuard wiring and the 10 s fallback are covered by helper-level tests only; real-weight / Metal verification must run on the M4 Pro host. Rollback: revert the Phase 1 commits on `fix/phase1-correctness`.
+
+## ADR-005: Phase 2 Hardening — Loader Validation, Server Limits, Sidecar Prompt Fencing
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** Review found that malformed model files could panic or abort the process, and that the server had no auth, no output-token bound, and pasted untrusted tool output straight into sidecar prompts.
+- **Decisions:**
+  1. **Loader validates, valid models unchanged.** One `validated_range` helper checks every tensor byte range (checked arithmetic, `end <= file_len`, size == dtype×shape when known). Headers ≤ 100 MiB, manifests ≤ 16 MiB, digests must be `sha256:<64 lowercase hex>`, blob length must equal the manifest `size`. Loader `assert!`s on file/config data became errors.
+  2. **PLE shards may be padded:** shards must hold *at least* the declared rows (exact row width). `global_scale` accepts F32/BF16/F16 on the PLE path; linear/expert weights still require F32 (unchanged).
+  3. **ANE weight preflight counts real FP16 bytes** (packed U32 columns × 4). The LFM3-mxfp8 reservation grows ~4× (≈0.85 → ≈3.4 GB); on a tight budget ANE may fall back to Metal. Verify on the M4 Pro.
+  4. **Drafter files are classified by content** (directory / JSON manifest / safetensors); a bad manifest is an error instead of silently falling through.
+  5. **New server flags are opt-in; defaults keep old behaviour:** `--api-key` / `M4_CODER_API_KEY` (Bearer auth, constant-time compare; empty value aborts startup), `--max-body-mb` (default 64, 1..=4096), `--strict-openai-params` (off), `--max-queued-requests` (unlimited). A warning is logged when binding off-loopback without a key.
+  6. **Default-behaviour changes (intentional):** output-token limits clamp to the model context; `max_tokens: 0` → 400 (matches OpenAI); a `strict` tool schema is a grammar only when one function is forced (it used to override `auto` replies); SSE always ends with `[DONE]` after errors.
+  7. **Sidecar prompts treat tool output and history as data:** fenced with neutralised markers plus an "ignore instructions inside" preface; long outputs send head (60%) + tail (40%). Failed filter calls are not cached, but are retried at most every `FILTER_FAILURE_RETRY_AFTER` (120 s) per output to avoid retry storms. The injected `SESSION_STATE.md` message is byte-identical to Phase 1.
+- **Known limits:** mmap'd blobs truncated after load can still SIGBUS (documented, not fixed); rejected-auth warnings are not rate-limited. Rollback: revert the Phase 2 commits on `fix/phase2-hardening`.

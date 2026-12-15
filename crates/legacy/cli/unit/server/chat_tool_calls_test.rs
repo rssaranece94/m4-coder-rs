@@ -137,25 +137,53 @@ fn oai_tool_preserves_type_and_strict_metadata() {
     assert_eq!(tools[0].function.defer_loading, Some(true));
 }
 
+const STRICT_SEARCH: &str = r#"{"type":"function","function":{"name":"search","strict":true,"parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}"#;
+const STRICT_OTHER: &str = r#"{"type":"function","function":{"name":"other","strict":true,"parameters":{"type":"object"}}}"#;
+const PLAIN_SEARCH: &str = r#"{"type":"function","function":{"name":"search","parameters":{"type":"object"}}}"#;
+
+fn grammar_for(
+    tools: &[&str],
+    tool_choice: Option<&str>,
+) -> Option<Grammar> {
+    let choice = tool_choice.map(|choice| format!(r#","tool_choice":{choice}"#)).unwrap_or_default();
+    let body = format!(r#"{{"messages":[],"tools":[{}]{choice}}}"#, tools.join(","));
+    build_reply_config(&request(&body)).expect("tool config").grammar
+}
+
 #[test]
-fn strict_and_required_tools_attach_distinct_grammar_modes() {
-    let strict = request(
-        r#"{"messages":[],"tools":[{"type":"function","strict":true,"function":{"name":"search","strict":true,"parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}]}"#,
-    );
-    let strict_config = build_reply_config(&strict).expect("strict tool config");
-    assert!(matches!(strict_config.grammar, Some(Grammar::JsonSchema { .. })));
+fn strict_tool_with_auto_or_default_choice_attaches_no_grammar() {
+    assert_eq!(grammar_for(&[STRICT_SEARCH], None), None);
+    assert_eq!(grammar_for(&[STRICT_SEARCH], Some(r#""auto""#)), None);
+    assert_eq!(grammar_for(&[STRICT_SEARCH, STRICT_OTHER], Some(r#""auto""#)), None);
+}
 
-    let required = request(
-        r#"{"messages":[],"tools":[{"type":"function","function":{"name":"search","parameters":{"type":"object"}}}],"tool_choice":"required"}"#,
-    );
-    let required_config = build_reply_config(&required).expect("required tool config");
-    assert!(matches!(required_config.grammar, Some(Grammar::Regex { .. })));
+#[test]
+fn strict_tool_forced_by_name_attaches_schema_grammar() {
+    let forced = r#"{"type":"function","function":{"name":"search"}}"#;
+    let Some(Grammar::JsonSchema {
+        schema,
+    }) = grammar_for(&[STRICT_SEARCH, STRICT_OTHER], Some(forced))
+    else {
+        panic!("forced strict tool must attach its schema");
+    };
+    assert!(schema.contains(r#""q""#));
+    // Forcing a non-strict tool stays unconstrained.
+    assert_eq!(grammar_for(&[PLAIN_SEARCH], Some(forced)), None);
+}
 
-    let auto = request(
-        r#"{"messages":[],"tools":[{"type":"function","function":{"name":"search","parameters":{"type":"object"}}}],"tool_choice":"auto"}"#,
-    );
-    let auto_config = build_reply_config(&auto).expect("auto tool config");
-    assert_eq!(auto_config.grammar, None);
+#[test]
+fn strict_tool_required_alone_attaches_schema_grammar_but_not_among_several() {
+    assert!(matches!(grammar_for(&[STRICT_SEARCH], Some(r#""required""#)), Some(Grammar::JsonSchema { .. })));
+    assert!(matches!(
+        grammar_for(&[STRICT_SEARCH, STRICT_OTHER], Some(r#""required""#)),
+        Some(Grammar::Regex { .. })
+    ));
+}
+
+#[test]
+fn required_and_auto_tools_without_strict_keep_their_grammar_modes() {
+    assert!(matches!(grammar_for(&[PLAIN_SEARCH], Some(r#""required""#)), Some(Grammar::Regex { .. })));
+    assert_eq!(grammar_for(&[PLAIN_SEARCH], Some(r#""auto""#)), None);
 }
 
 #[test]

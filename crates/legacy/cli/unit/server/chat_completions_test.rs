@@ -1048,3 +1048,12 @@ fn primary_and_sidecar_requests_start_on_independent_model_lanes() {
         drop(sidecar_guard);
     });
 }
+
+#[test]
+fn log_body_text_borrows_unless_json_needs_normalizing() {
+    let plain = "not json at all";
+    assert!(matches!(log_body_text(plain, false), std::borrow::Cow::Borrowed(_)));
+    // Unparseable JSON is logged verbatim, without a copy.
+    assert!(matches!(log_body_text("{broken", true), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(log_body_text(r#"{ "a" : 1 }"#, true), r#"{"a":1}"#);
+}

@@ -69,6 +69,16 @@ cargo build --release -p cli --features ane
 
 The launcher checks `iogpu.wired_limit_mb`, warns when it is still `0`, and starts Qwen4, DFlash2, and LFM3 with ANE enabled on `127.0.0.1:8000`. It exposes `qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, and `lfm3-sidecar` through `/v1/models` and `/v1/chat/completions`.
 
+### Server Hardening Flags (opt-in)
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--api-key <KEY>` / `M4_CODER_API_KEY` | unset (no auth) | Require `Authorization: Bearer <KEY>`; prefer the env var (flags show in `ps`). An empty value aborts startup. |
+| `--max-body-mb <N>` | `64` | Request body limit (1–4096 MiB). |
+| `--strict-openai-params` | off | Reject `n != 1` and non-empty `stop` with 400 instead of ignoring them. |
+| `--max-queued-requests <N>` | unlimited | Return 429 when more than N coder requests are waiting. |
+
+A warning is logged when `--host` is not loopback and no API key is set.
+
 ## Hermes Agent Setup
 
 Copy or reference [`hermes-config.yaml`](./hermes-config.yaml) from the Hermes Agent CLI configuration directory. The template points the primary provider at `http://127.0.0.1:8000/v1`, routes compression/web/triage to `lfm3-sidecar`, enables compression at a `0.50` threshold, and sets the Qwen4 non-thinking preset to `presence_penalty: 1.5`.

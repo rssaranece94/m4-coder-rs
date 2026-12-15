@@ -63,6 +63,21 @@ enum Commands {
         /// Collect energy readings during requests on macOS and iOS.
         #[arg(long)]
         measure_energy: bool,
+        /// Require `Authorization: Bearer <KEY>` on every route. Prefer the M4_CODER_API_KEY
+        /// environment variable (used when this flag is absent): command-line flags are visible
+        /// in `ps`. Unset means no authentication; an empty value is an error.
+        #[arg(long, value_name = "KEY")]
+        api_key: Option<String>,
+        /// Largest accepted request body in MiB.
+        #[arg(long, value_name = "N", default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=4096))]
+        max_body_mb: u64,
+        /// Reject `n > 1` and non-empty `stop` with HTTP 400 instead of silently ignoring them.
+        #[arg(long)]
+        strict_openai_params: bool,
+        /// Answer 429 when more than N coder requests are already waiting for the session
+        /// (default: unlimited queue).
+        #[arg(long, value_name = "N")]
+        max_queued_requests: Option<usize>,
     },
     Storage {
         #[arg(long, value_enum, default_value_t = storage::DownloadManagerCliType::default())]
@@ -99,7 +114,17 @@ async fn run(cli: Cli) -> Result<()> {
             no_prefix_cache,
             verbose_file_log,
             measure_energy,
+            api_key,
+            max_body_mb,
+            strict_openai_params,
+            max_queued_requests,
         }) => {
+            let env_key = match std::env::var("M4_CODER_API_KEY") {
+                Ok(key) => Some(key),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(error) => anyhow::bail!("M4_CODER_API_KEY is not valid: {error}"),
+            };
+            let api_key = server::auth::resolve_api_key(api_key, env_key).map_err(anyhow::Error::msg)?;
             server::run_server(
                 model,
                 sidecar_model,
@@ -111,6 +136,12 @@ async fn run(cli: Cli) -> Result<()> {
                 verbose_file_log,
                 cli.seed,
                 measure_energy,
+                server::HardeningOptions {
+                    api_key,
+                    max_body_mb,
+                    strict_openai_params,
+                    max_queued_requests,
+                },
             )
             .await?
         },
@@ -133,3 +164,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../unit/main_test.rs"]
+mod tests;

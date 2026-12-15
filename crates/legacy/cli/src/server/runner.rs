@@ -1,4 +1,9 @@
-use std::{net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicUsize},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -15,13 +20,34 @@ use crate::{
     server::{
         ChatState, DecisionState, ServerState,
         chat_completions::{
-            CODER_DEEP_MODEL, CODER_DEFAULT_MODEL, CODER_FAST_MODEL, ChatModelSession, SIDECAR_MODEL_ALIAS,
+            CODER_DEEP_MODEL, CODER_DEFAULT_MODEL, CODER_FAST_MODEL, ChatModelSession, ChatOptions, DEFAULT_MAX_BODY_MB,
+            SIDECAR_MODEL_ALIAS,
         },
+        auth::{self, ApiKeyFairing},
         compactor::{CompactorConfig, EpisodeSummaryCache, ToolOutputFilterCache},
         handle_chat_completions, handle_decisions, handle_models, handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
     },
 };
+
+/// Opt-in hardening settings from the CLI; `Default` is the historical behaviour.
+pub struct HardeningOptions {
+    pub api_key: Option<String>,
+    pub max_body_mb: u64,
+    pub strict_openai_params: bool,
+    pub max_queued_requests: Option<usize>,
+}
+
+impl Default for HardeningOptions {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            max_body_mb: DEFAULT_MAX_BODY_MB,
+            strict_openai_params: false,
+            max_queued_requests: None,
+        }
+    }
+}
 
 pub async fn run_server(
     model: String,
@@ -34,7 +60,14 @@ pub async fn run_server(
     verbose_file_logs: bool,
     seed: Option<i64>,
     measure_energy: bool,
+    hardening: HardeningOptions,
 ) -> Result<()> {
+    let HardeningOptions {
+        api_key,
+        max_body_mb,
+        strict_openai_params,
+        max_queued_requests,
+    } = hardening;
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -147,6 +180,12 @@ pub async fn run_server(
     }
 
     let address: IpAddr = host.parse().with_context(|| format!("Invalid host: {host}"))?;
+    if api_key.is_none() && !address.is_loopback() {
+        tracing::warn!(
+            "SECURITY WARNING: listening on non-loopback address {address} with NO API key; anyone who can reach \
+             this port can use the model. Set --api-key (or M4_CODER_API_KEY) or bind to 127.0.0.1."
+        );
+    }
     let config = Config {
         port,
         address,
@@ -160,6 +199,10 @@ pub async fn run_server(
             advertised_models,
         })
         .attach(RequestLoggingFairing);
+    let rocket = match api_key {
+        Some(key) => rocket.attach(ApiKeyFairing::new(key)).mount("/", routes![auth::unauthorized]),
+        None => rocket,
+    };
 
     let (rocket, title, details) = if resolved.specializations.contains(&ModelSpecialization::Decision {}) {
         let session = engine.decision(resolved).await.context("Failed to create decision session")?;
@@ -178,6 +221,7 @@ pub async fn run_server(
         (rocket, "System One server", details.to_string())
     } else {
         let thinking_support = ThinkingSupport::for_model(&resolved);
+        let coder_context_length = model_context_length(&engine, &resolved).await;
         let chat_config = seed.map_or_else(ChatConfig::default, |seed| {
             ChatConfig::default().with_sampling_seed(SamplingSeed::Custom {
                 seed,
@@ -186,6 +230,7 @@ pub async fn run_server(
         let session = engine.chat(resolved, chat_config.clone()).await.context("Failed to create chat session")?;
         let sidecar = if let Some(sidecar_resolved) = resolved_sidecar {
             let sidecar_thinking = ThinkingSupport::for_model(&sidecar_resolved);
+            let sidecar_context_length = model_context_length(&engine, &sidecar_resolved).await;
             let sidecar_id = sidecar_resolved.identifier.clone();
             let sidecar_session =
                 engine.chat(sidecar_resolved, chat_config).await.context("Failed to create sidecar chat session")?;
@@ -194,6 +239,7 @@ pub async fn run_server(
                 session: Arc::new(Mutex::new(sidecar_session)),
                 thinking_support: sidecar_thinking,
                 prefix_cache,
+                context_length: sidecar_context_length,
             })
         } else {
             None
@@ -206,6 +252,7 @@ pub async fn run_server(
                 session: Arc::new(Mutex::new(session)),
                 thinking_support,
                 prefix_cache,
+                context_length: coder_context_length,
             },
             sidecar,
             arbiter,
@@ -213,6 +260,12 @@ pub async fn run_server(
             tool_filter_cache: Arc::new(std::sync::Mutex::new(ToolOutputFilterCache::default())),
             episode_summary_cache: Arc::new(std::sync::Mutex::new(EpisodeSummaryCache::default())),
             compactor: CompactorConfig::default(),
+            options: ChatOptions {
+                max_body_mb,
+                strict_openai_params,
+                max_queued_requests,
+            },
+            queued_requests: Arc::new(AtomicUsize::new(0)),
         };
         let rocket = rocket
             .manage(state)
@@ -269,4 +322,12 @@ pub async fn run_server(
     }
 
     Ok(())
+}
+
+/// The model's architectural context length, when its metadata is available locally.
+async fn model_context_length(
+    engine: &Engine,
+    model: &uzu::types::model::Model,
+) -> Option<u32> {
+    engine.chat_model_info(model).await.ok().flatten().and_then(|info| info.context_length)
 }

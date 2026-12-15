@@ -1,4 +1,12 @@
-use std::{collections::HashMap, pin::Pin, str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use rocket::{
     Request, State,
@@ -34,7 +42,7 @@ use crate::{
         chat_tool_calls::{
             OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, backfill_tool_result_names, choose_tools,
             coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
-            to_tool_call, tool_call_result_block, tool_choice_is_required, tool_parameter_types, withhold_stream_text,
+            to_tool_call, tool_call_result_block, tool_choice_forces_function, tool_choice_is_required, tool_parameter_types, withhold_stream_text,
         },
         compactor::{
             CompactionOutcome, CompactorConfig, EpisodeSummaryCache, ToolOutputFilterCache, maybe_compact_episodes,
@@ -51,6 +59,9 @@ pub(crate) const CODER_FAST_MODEL: &str = "qwen4-coder-fast";
 pub(crate) const CODER_DEFAULT_MODEL: &str = "qwen4-coder";
 pub(crate) const CODER_DEEP_MODEL: &str = "qwen4-coder-deep";
 pub(crate) const SIDECAR_MODEL_ALIAS: &str = "lfm3-sidecar";
+pub(crate) const DEFAULT_MAX_BODY_MB: u64 = 64;
+/// Output-token ceiling used when the model's context length is not known.
+pub(crate) const FALLBACK_MAX_OUTPUT_TOKENS: u32 = 262_144;
 const DEFAULT_TEMPERATURE: f64 = 0.7;
 const DEFAULT_TOP_P: f64 = 0.95;
 
@@ -59,6 +70,28 @@ pub struct ChatModelSession {
     pub session: Arc<Mutex<ChatSession>>,
     pub thinking_support: ThinkingSupport,
     pub prefix_cache: bool,
+    /// Architectural context length of this model when known; bounds requested output tokens.
+    pub context_length: Option<u32>,
+}
+
+/// Opt-in server hardening knobs. `Default` is today's behaviour.
+pub struct ChatOptions {
+    /// Largest accepted request body, in MiB.
+    pub max_body_mb: u64,
+    /// Reject `n > 1` and non-empty `stop` instead of silently ignoring them.
+    pub strict_openai_params: bool,
+    /// Most coder requests allowed to wait for the session before 429; `None` is unlimited.
+    pub max_queued_requests: Option<usize>,
+}
+
+impl Default for ChatOptions {
+    fn default() -> Self {
+        Self {
+            max_body_mb: DEFAULT_MAX_BODY_MB,
+            strict_openai_params: false,
+            max_queued_requests: None,
+        }
+    }
 }
 
 pub struct ChatState {
@@ -69,6 +102,9 @@ pub struct ChatState {
     pub tool_filter_cache: Arc<std::sync::Mutex<ToolOutputFilterCache>>,
     pub episode_summary_cache: Arc<std::sync::Mutex<EpisodeSummaryCache>>,
     pub compactor: CompactorConfig,
+    pub options: ChatOptions,
+    /// Coder requests currently waiting for (or holding) a place in the session queue.
+    pub queued_requests: Arc<AtomicUsize>,
 }
 
 struct ResolvedRoute<'a> {
@@ -239,6 +275,13 @@ pub struct ChatCompletionRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub max_thinking_tokens: Option<u32>,
+    // OpenAI parameters this server does not implement. Raw values: only checked under
+    // `--strict-openai-params`; otherwise they stay silently ignored (as do logprobs and
+    // parallel_tool_calls, which are not even parsed).
+    #[serde(default)]
+    pub n: Option<serde_json::Value>,
+    #[serde(default)]
+    pub stop: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -702,6 +745,99 @@ fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static st
     Ok(())
 }
 
+/// Zero output tokens cannot produce a reply: the backend stops on its first token check and
+/// answers an empty `length` completion, which clients misread as a model failure.
+fn validate_token_limits(request: &ChatCompletionRequest) -> Result<(), (&'static str, String)> {
+    for (name, value) in [("max_tokens", request.max_tokens), ("max_completion_tokens", request.max_completion_tokens)] {
+        if value == Some(0) {
+            return Err((name, format!("{name} must be at least 1, got 0")));
+        }
+    }
+    Ok(())
+}
+
+/// Caps the output-token limits at the model's context length (or a fixed ceiling when it is
+/// unknown). Clamped rather than rejected so clients that send "unlimited" sentinels keep working.
+fn clamp_output_tokens(
+    request: &mut ChatCompletionRequest,
+    context_length: Option<u32>,
+) {
+    let ceiling = context_length.filter(|length| *length > 0).unwrap_or(FALLBACK_MAX_OUTPUT_TOKENS);
+    for (name, value) in [
+        ("max_tokens", &mut request.max_tokens),
+        ("max_completion_tokens", &mut request.max_completion_tokens),
+        ("max_thinking_tokens", &mut request.max_thinking_tokens),
+    ] {
+        if let Some(requested) = value.filter(|requested| *requested > ceiling) {
+            tracing::info!(param = name, requested, ceiling, "clamped output token limit");
+            *value = Some(ceiling);
+        }
+    }
+}
+
+/// `--strict-openai-params`: parameters this server cannot honour become a 400 instead of
+/// being silently ignored.
+fn validate_openai_params(request: &ChatCompletionRequest) -> Result<(), (&'static str, String)> {
+    if let Some(n) = &request.n
+        && n.as_i64() != Some(1)
+    {
+        return Err(("n", format!("n must be the integer 1; only a single choice is generated, got {n}")));
+    }
+    let valid_stop = match &request.stop {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(stop)) => stop.is_empty(),
+        Some(serde_json::Value::Array(stops)) => stops.is_empty(),
+        Some(_) => false,
+    };
+    if !valid_stop {
+        return Err(("stop", "stop sequences are not supported (stop must be null, a string or an array)".to_string()));
+    }
+    Ok(())
+}
+
+/// Occupies one coder-request slot while alive; the slot is freed on every exit path.
+struct QueueSlot(Arc<AtomicUsize>);
+
+impl QueueSlot {
+    /// One request generates while up to `max_queued` others wait for the session, so at most
+    /// `max_queued + 1` coder requests are in flight.
+    fn try_acquire(
+        counter: &Arc<AtomicUsize>,
+        max_queued: usize,
+    ) -> Option<Self> {
+        let mut in_flight = counter.load(Ordering::SeqCst);
+        loop {
+            if in_flight > max_queued {
+                return None;
+            }
+            match counter.compare_exchange_weak(in_flight, in_flight + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(current) => in_flight = current,
+            }
+        }
+    }
+}
+
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn queue_full_response(max_queued: usize) -> ChatCompletionResult {
+    ChatCompletionResult::Error(status::Custom(
+        Status::TooManyRequests,
+        Json(OaiErrorResponse {
+            error: OaiError {
+                message: format!("Too many requests are waiting for the model (limit {max_queued}); retry later"),
+                kind: "rate_limit_error".to_string(),
+                param: None,
+                code: Some("rate_limit_exceeded".to_string()),
+            },
+        }),
+    ))
+}
+
 fn build_reply_config_with_budget(
     request: &ChatCompletionRequest,
     thinking_support: ThinkingSupport,
@@ -765,10 +901,18 @@ pub(crate) fn build_reply_config(request: &ChatCompletionRequest) -> Result<Chat
 
     let active_tools = choose_tools(request.tools.as_deref(), request.tool_choice.as_ref())
         .map_err(|error| ResponseFormatError::InvalidResponseFormat(error))?;
-    if let Some(strict_tool) = active_tools
-        .iter()
-        .find(|tool| tool.function.strict == Some(true))
-    {
+    // A schema grammar constrains the whole reply to bare parameter JSON, so it is only
+    // right when the request forces exactly one function: by name, or `required` with a
+    // single declared tool. With `auto` the model may answer in prose or a call envelope.
+    let required = tool_choice_is_required(request.tool_choice.as_ref());
+    let forced_tool = if tool_choice_forces_function(request.tool_choice.as_ref()) {
+        active_tools.first().copied()
+    } else if required && active_tools.len() == 1 {
+        active_tools.first().copied()
+    } else {
+        None
+    };
+    if let Some(strict_tool) = forced_tool.filter(|tool| tool.function.strict == Some(true)) {
         let schema = strict_tool
             .function
             .parameters
@@ -785,7 +929,7 @@ pub(crate) fn build_reply_config(request: &ChatCompletionRequest) -> Result<Chat
         config = config.with_grammar(Some(Grammar::JsonSchema {
             schema,
         }));
-    } else if tool_choice_is_required(request.tool_choice.as_ref()) && !active_tools.is_empty() {
+    } else if required && !active_tools.is_empty() {
         config = config.with_grammar(Some(Grammar::Regex {
             pattern: r#"(?s)^(\s*<function=[^>]+>|\s*\{\s*"name"\s*:)"#.to_string(),
         }));
@@ -1173,6 +1317,7 @@ async fn run_blocking(
     sender: mpsc::UnboundedSender<Vec<u8>>,
     early: oneshot::Sender<EarlyOutcome>,
     log: RequestLog,
+    _queue_slot: Option<QueueSlot>,
 ) {
     let mut early = EarlyStatus(Some(early));
     // A blocking response writes nothing until generation finishes, and Rocket
@@ -1330,6 +1475,7 @@ async fn run_stream(
     arbiter: Option<GpuPriorityArbiter>,
     sender: mpsc::UnboundedSender<Event>,
     log: RequestLog,
+    _queue_slot: Option<QueueSlot>,
 ) {
     // Keep model lanes independent. Same-model calls serialize on `session`; the
     // shared Metal context synchronizes its own queue and sparse-cache operations.
@@ -1481,6 +1627,7 @@ async fn run_stream(
                                 serde_json::to_string(&oai_error_body(Status::BadRequest, "backend_error", &message))
                                     .unwrap_or_default(),
                             ));
+                            let _ = sender.send(Event::data("[DONE]"));
                             cancel_and_drain(&stream).await;
                             log.fail(&message);
                             return;
@@ -1527,6 +1674,7 @@ async fn run_stream(
                                     ))
                                     .unwrap_or_default(),
                                 ));
+                                let _ = sender.send(Event::data("[DONE]"));
                                 cancel_and_drain(&stream).await;
                                 log.fail(&message);
                                 return;
@@ -1631,6 +1779,20 @@ async fn run_stream(
     let _ = sender.send(Event::data("[DONE]"));
 }
 
+/// Body text for the debug request log: JSON is normalised, anything else logged verbatim.
+fn log_body_text(
+    body: &str,
+    is_json: bool,
+) -> std::borrow::Cow<'_, str> {
+    if is_json {
+        serde_json::from_str::<serde_json::Value>(body)
+            .map(|value| std::borrow::Cow::Owned(value.to_string()))
+            .unwrap_or(std::borrow::Cow::Borrowed(body))
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
+}
+
 #[allow(private_interfaces)]
 #[post("/chat/completions", format = "json", data = "<body>")]
 #[tracing::instrument(skip_all, parent = &request_info.span)]
@@ -1641,21 +1803,28 @@ pub async fn handle_chat_completions(
     request_info: &RequestInfo,
     content_type: &ContentType,
 ) -> ChatCompletionResult {
-    let body = match body.open(ByteUnit::Mebibyte(64)).into_string().await {
+    let max_body_mb = chat.options.max_body_mb;
+    let body = match body.open(ByteUnit::Mebibyte(max_body_mb)).into_string().await {
         Ok(body) if body.is_complete() => body.into_inner(),
         Ok(_) => {
-            return invalid_request_response("body", "request_too_large", "request body exceeds 64 MiB".to_string());
+            return invalid_request_response(
+                "body",
+                "request_too_large",
+                format!("request body exceeds {max_body_mb} MiB"),
+            );
         },
         Err(error) => {
             return invalid_request_response("body", "invalid_body", format!("failed to read request body: {error}"));
         },
     };
-    let log_body = if content_type.is_json() {
-        serde_json::from_str::<serde_json::Value>(&body).map(|value| value.to_string()).unwrap_or_else(|_| body.clone())
-    } else {
-        body.clone()
-    };
-    tracing::debug!("--> {} {} body={}", request_info.method, request_info.uri, log_body);
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        tracing::debug!(
+            "--> {} {} body={}",
+            request_info.method,
+            request_info.uri,
+            log_body_text(&body, content_type.is_json())
+        );
+    }
 
     let mut request = match serde_json::from_str::<ChatCompletionRequest>(&body) {
         Ok(request) => request,
@@ -1669,11 +1838,57 @@ pub async fn handle_chat_completions(
         },
     };
 
+    if chat.options.strict_openai_params
+        && let Err((param, message)) = validate_openai_params(&request)
+    {
+        tracing::info!("rejected: {message}");
+        return invalid_request_response(param, "unsupported_parameter", message);
+    }
+    if let Err((param, message)) = validate_token_limits(&request) {
+        tracing::info!("rejected: {message}");
+        return invalid_request_response(param, "out_of_range", message);
+    }
+
     let route = match resolve_route(request.model.as_deref(), chat) {
         Ok(route) => route,
         Err((code, message)) => {
             return invalid_request_response("model", code, message);
         },
+    };
+    clamp_output_tokens(&mut request, route.target.context_length);
+    // Reject everything that would be a 400 before taking a queue slot, so a bad request is
+    // never answered 429. The real builds below run after compaction on the final messages.
+    if chat.options.max_queued_requests.is_some() && !route.is_sidecar {
+        let invalid = validate_sampling(&request)
+            .map_err(|(param, message)| (param, "out_of_range".to_string(), message))
+            .and_then(|()| {
+                build_reply_config_with_budget(
+                    &request,
+                    route.target.thinking_support,
+                    route.default_effort,
+                    route.default_thinking_budget,
+                )
+                .map(drop)
+                .map_err(|error| ("response_format", error.code().to_string(), error.message()))
+            })
+            .and_then(|()| {
+                build_messages_with_default_effort(&request, route.target.thinking_support, route.default_effort)
+                    .map(drop)
+                    .map_err(|error| (error.param(), error.code().to_string(), error.into_detail()))
+            });
+        if let Err((param, code, message)) = invalid {
+            tracing::info!("rejected: {message}");
+            return invalid_request_response(param, &code, message);
+        }
+    }
+    // Opt-in bound on coder requests waiting for the session. The slot is held by the spawned
+    // task (or dropped with this handler on any early return), so it is freed on every path.
+    let queue_slot = match chat.options.max_queued_requests {
+        Some(max_queued) if !route.is_sidecar => match QueueSlot::try_acquire(&chat.queued_requests, max_queued) {
+            Some(slot) => Some(slot),
+            None => return queue_full_response(max_queued),
+        },
+        _ => None,
     };
     let target = route.target;
     let model = route.response_model;
@@ -1768,6 +1983,7 @@ pub async fn handle_chat_completions(
                 arbiter,
                 sender,
                 log,
+                queue_slot,
             )
             .in_current_span(),
         );
@@ -1792,6 +2008,7 @@ pub async fn handle_chat_completions(
                 sender,
                 early_sender,
                 log,
+                queue_slot,
             )
             .in_current_span(),
         );
