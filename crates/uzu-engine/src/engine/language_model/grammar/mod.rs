@@ -6,5 +6,5 @@ mod grammar;
 pub use crate::engine::language_model::grammar::{
     config::GrammarConfig,
     error::GrammarError,
-    grammar::{Grammar, GrammarCacheStats, grammar_cache_stats},
+    grammar::{Grammar, GrammarCacheStats, TokenizerKey, grammar_cache_stats},
 };

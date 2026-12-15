@@ -19,7 +19,7 @@ use uzu_engine::{
     backends::Backend,
     engine::language_model::{
         LanguageModel,
-        grammar::{Grammar as UzuGrammar, GrammarConfig, GrammarError},
+        grammar::{Grammar as UzuGrammar, GrammarConfig, GrammarError, TokenizerKey},
         stream::{LanguageModelStreamError, SamplingMethod as UzuSamplingMethod},
     },
 };
@@ -85,11 +85,25 @@ pub fn stream_error_to_backend_error<B: Backend>(error: LanguageModelStreamError
     }
 }
 
+#[cfg(test)]
 pub fn get_grammar(
     grammar: ShojiGrammar,
     tokenizer: &Tokenizer,
     stop_token_ids: &[i32],
     trigger_token_sequence: Option<Vec<u64>>,
+) -> Result<UzuGrammar, GrammarError> {
+    let key = TokenizerKey::compute(tokenizer, Some(stop_token_ids));
+    get_grammar_with_key(grammar, tokenizer, stop_token_ids, trigger_token_sequence, &key)
+}
+
+/// Like `get_grammar` (test-only), with a `key` computed once per tokenizer via
+/// `TokenizerKey::compute(tokenizer, Some(stop_token_ids))` to avoid re-fingerprinting the vocabulary per request.
+pub fn get_grammar_with_key(
+    grammar: ShojiGrammar,
+    tokenizer: &Tokenizer,
+    stop_token_ids: &[i32],
+    trigger_token_sequence: Option<Vec<u64>>,
+    key: &TokenizerKey,
 ) -> Result<UzuGrammar, GrammarError> {
     let config = match grammar {
         ShojiGrammar::JsonAny {
@@ -102,7 +116,7 @@ pub fn get_grammar(
             pattern,
         } => GrammarConfig::regex(pattern, false),
     };
-    UzuGrammar::new(&config, tokenizer, trigger_token_sequence, Some(stop_token_ids))
+    UzuGrammar::new_with_key(&config, tokenizer, trigger_token_sequence, Some(stop_token_ids), key)
 }
 
 /// Tokenizes a grammar trigger without leading whitespace-only tokens.

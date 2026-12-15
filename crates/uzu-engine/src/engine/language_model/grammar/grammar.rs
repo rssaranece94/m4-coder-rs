@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokenizers::Tokenizer;
 use xgrammar::{CompiledGrammar, GrammarCompiler, GrammarMatcher, TokenizerInfo, get_bitmask_size};
 
@@ -29,27 +29,167 @@ struct CachedGrammarEntry {
     bitmask_size: usize,
 }
 
+/// Identity of a tokenizer for compilation purposes: a 128-bit digest of the
+/// FULL vocabulary (every token, in id order) and decoder, plus the vocab size
+/// and stop ids, which are compared exactly.
+///
+/// Compute it once per loaded tokenizer with [`TokenizerKey::compute`] and pass it to
+/// [`Grammar::new_with_key`]; recomputing it per request costs tens of milliseconds on large vocabularies.
+#[derive(Hash, PartialEq, Eq, Clone, Debug)]
+pub struct TokenizerKey {
+    fingerprint: (u64, u64),
+    vocab_size: usize,
+    stop_token_ids: Option<Vec<i32>>,
+}
+
+impl TokenizerKey {
+    pub fn compute(
+        tokenizer: &Tokenizer,
+        stop_token_ids: Option<&[i32]>,
+    ) -> Self {
+        tokenizer_key(tokenizer, stop_token_ids)
+    }
+}
+
+/// Grammar cache key. The full config is stored so lookups compare by
+/// equality, never by hash alone.
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct GrammarCacheKey {
-    tokenizer_hash: u64,
-    config_hash: u64,
+    tokenizer: TokenizerKey,
+    config: GrammarConfig,
 }
 
-#[derive(Default)]
-struct GrammarCompileCache {
-    compilers: HashMap<u64, (Arc<GrammarCompiler>, usize)>,
-    compiler_order: Vec<u64>,
-    grammars: HashMap<GrammarCacheKey, CachedGrammarEntry>,
-    grammar_order: Vec<GrammarCacheKey>,
+struct FlightState<E> {
+    done: bool,
+    /// The leader's failure, handed to the callers that were waiting on this attempt only.
+    error: Option<E>,
 }
 
-static GRAMMAR_CACHE: OnceLock<Mutex<GrammarCompileCache>> = OnceLock::new();
+/// Completion latch for one in-flight computation.
+struct Flight<E> {
+    state: Mutex<FlightState<E>>,
+    condvar: Condvar,
+}
+
+/// Bounded LRU map with per-key single-flight bookkeeping.
+/// A capacity of 0 disables caching: concurrent callers wait for the in-flight attempt, then recompute
+/// (serialized, not coalesced).
+struct SingleFlightLru<K, V, E> {
+    entries: HashMap<K, V>,
+    order: Vec<K>,
+    inflight: HashMap<K, Arc<Flight<E>>>,
+    capacity: usize,
+}
+
+impl<K, V, E> SingleFlightLru<K, V, E> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            inflight: HashMap::new(),
+            capacity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Hit,
+    Computed,
+}
+
+struct FlightGuard<'a, K: Hash + Eq + Clone, V, E> {
+    cache: &'a Mutex<SingleFlightLru<K, V, E>>,
+    key: K,
+    flight: Arc<Flight<E>>,
+}
+
+impl<K: Hash + Eq + Clone, V, E> Drop for FlightGuard<'_, K, V, E> {
+    fn drop(&mut self) {
+        // Runs on success, error and panic: waiters always wake and re-check.
+        self.cache.lock().inflight.remove(&self.key);
+        self.flight.state.lock().done = true;
+        self.flight.condvar.notify_all();
+    }
+}
+
+/// Returns the cached value for `key`, or runs `compute` exactly once across
+/// concurrent callers with the same key (others block until it finishes).
+/// `compute` runs outside the cache lock. If it fails, the leader and every
+/// caller that was waiting on that attempt get the same error (duplicated with
+/// `duplicate`); it is not cached, so later callers retry. If the leader
+/// panics, waiters wake and one of them recomputes.
+fn get_or_compute<K: Hash + Eq + Clone, V: Clone, E>(
+    cache: &Mutex<SingleFlightLru<K, V, E>>,
+    key: &K,
+    duplicate: impl Fn(&E) -> E,
+    compute: impl FnOnce() -> Result<V, E>,
+) -> Result<(V, Lookup), E> {
+    let flight = loop {
+        let mut guard = cache.lock();
+        if let Some(value) = guard.entries.get(key).cloned() {
+            if let Some(position) = guard.order.iter().position(|candidate| candidate == key) {
+                let k = guard.order.remove(position);
+                guard.order.push(k);
+            }
+            return Ok((value, Lookup::Hit));
+        }
+        if let Some(flight) = guard.inflight.get(key).cloned() {
+            drop(guard);
+            let mut state = flight.state.lock();
+            while !state.done {
+                flight.condvar.wait(&mut state);
+            }
+            if let Some(error) = state.error.as_ref() {
+                return Err(duplicate(error));
+            }
+            continue;
+        }
+        let flight = Arc::new(Flight {
+            state: Mutex::new(FlightState {
+                done: false,
+                error: None,
+            }),
+            condvar: Condvar::new(),
+        });
+        guard.inflight.insert(key.clone(), flight.clone());
+        break flight;
+    };
+    let _flight_guard = FlightGuard {
+        cache,
+        key: key.clone(),
+        flight,
+    };
+
+    let value = match compute() {
+        Ok(value) => value,
+        Err(error) => {
+            _flight_guard.flight.state.lock().error = Some(duplicate(&error));
+            return Err(error);
+        },
+    };
+
+    let mut guard = cache.lock();
+    if guard.capacity == 0 {
+        return Ok((value, Lookup::Computed));
+    }
+    if guard.entries.len() >= guard.capacity && !guard.entries.contains_key(key) && !guard.order.is_empty() {
+        let evict = guard.order.remove(0);
+        guard.entries.remove(&evict);
+    }
+    guard.order.push(key.clone());
+    guard.entries.insert(key.clone(), value.clone());
+    Ok((value, Lookup::Computed))
+}
+
+static COMPILER_CACHE: OnceLock<Mutex<GrammarCompileCacheCompilers>> = OnceLock::new();
+static GRAMMAR_CACHE: OnceLock<Mutex<SingleFlightLru<GrammarCacheKey, CachedGrammarEntry, GrammarError>>> = OnceLock::new();
 static GRAMMAR_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static GRAMMAR_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Returns global hit/miss/entry telemetry for the compiled `xgrammar-rs` grammar cache.
 pub fn grammar_cache_stats() -> GrammarCacheStats {
-    let entries = GRAMMAR_CACHE.get().map_or(0, |cache| cache.lock().grammars.len());
+    let entries = GRAMMAR_CACHE.get().map_or(0, |cache| cache.lock().entries.len());
     GrammarCacheStats {
         hits: GRAMMAR_CACHE_HITS.load(Ordering::Relaxed),
         misses: GRAMMAR_CACHE_MISSES.load(Ordering::Relaxed),
@@ -57,146 +197,168 @@ pub fn grammar_cache_stats() -> GrammarCacheStats {
     }
 }
 
-fn hash_value<H: Hash>(value: &H) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
+/// Two independent 64-bit SipHash digests (distinct prefixes) over every input,
+/// giving a 128-bit digest. Feed identical data to both with [`Fingerprint::feed`].
+struct Fingerprint(std::collections::hash_map::DefaultHasher, std::collections::hash_map::DefaultHasher);
+
+impl Fingerprint {
+    fn new() -> Self {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        0xA5A5_5A5Au32.hash(&mut h1);
+        0x1234_FEDCu32.hash(&mut h2);
+        Self(h1, h2)
+    }
+
+    fn feed<T: Hash + ?Sized>(
+        &mut self,
+        value: &T,
+    ) {
+        value.hash(&mut self.0);
+        value.hash(&mut self.1);
+    }
+
+    fn finish(&self) -> (u64, u64) {
+        (self.0.finish(), self.1.finish())
+    }
 }
 
-fn tokenizer_fingerprint(
+fn json_or_empty<T: serde::Serialize>(value: Option<&T>) -> String {
+    value.and_then(|value| serde_json::to_string(value).ok()).unwrap_or_default()
+}
+
+/// One pass over `get_vocab(true)` sorted by id (ids may have gaps), plus every input xgrammar derives the
+/// vocabulary type from: decoder, normalizer, pre-tokenizer and the added-token flags. Hashing borrows the
+/// token strings, so beyond the vocab map itself there is no per-token allocation.
+fn tokenizer_key(
     tokenizer: &Tokenizer,
     stop_token_ids: Option<&[i32]>,
-) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let vocab_size = tokenizer.get_vocab_size(true);
-    vocab_size.hash(&mut hasher);
-    stop_token_ids.hash(&mut hasher);
+) -> TokenizerKey {
+    let vocab = tokenizer.get_vocab(true);
+    let mut entries: Vec<(u32, &str)> = vocab.iter().map(|(token, id)| (*id, token.as_str())).collect();
+    entries.sort_unstable();
+    let vocab_size = entries.last().map_or(0, |(id, _)| *id as usize + 1);
 
-    let stride_count = 256usize;
-    let stride = vocab_size.div_ceil(stride_count as usize).max(1);
-    let mut id = 0usize;
-    while id < vocab_size {
-        if let Some(tok) = tokenizer.id_to_token(id as u32) {
-            id.hash(&mut hasher);
-            tok.hash(&mut hasher);
-        }
-        id = id.saturating_add(stride);
+    let mut fingerprint = Fingerprint::new();
+    fingerprint.feed(&json_or_empty(tokenizer.get_decoder()));
+    fingerprint.feed(&json_or_empty(tokenizer.get_normalizer()));
+    fingerprint.feed(&json_or_empty(tokenizer.get_pre_tokenizer()));
+    for (id, token) in &entries {
+        fingerprint.feed(id);
+        fingerprint.feed(*token);
     }
-    if vocab_size > 0 {
-        let id = vocab_size - 1;
-        if let Some(tok) = tokenizer.id_to_token(id as u32) {
-            id.hash(&mut hasher);
-            tok.hash(&mut hasher);
+    let added = tokenizer.get_added_tokens_decoder();
+    let mut added: Vec<_> = added.iter().collect();
+    added.sort_unstable_by_key(|(id, _)| **id);
+    for (id, token) in added {
+        fingerprint.feed(id);
+        fingerprint.feed(&(token.special, token.lstrip, token.rstrip, token.single_word, token.normalized));
+    }
+    TokenizerKey {
+        fingerprint: fingerprint.finish(),
+        vocab_size,
+        stop_token_ids: stop_token_ids.map(<[i32]>::to_vec),
+    }
+}
+
+#[derive(Default)]
+struct GrammarCompileCacheCompilers {
+    compilers: HashMap<TokenizerKey, (Arc<GrammarCompiler>, usize)>,
+    compiler_order: Vec<TokenizerKey>,
+}
+
+fn get_or_create_compiler(
+    tokenizer_key: &TokenizerKey,
+    tokenizer: &Tokenizer,
+    stop_token_ids: Option<&[i32]>,
+) -> Result<(Arc<GrammarCompiler>, usize), GrammarError> {
+    let compiler_mutex = COMPILER_CACHE.get_or_init(|| Mutex::new(GrammarCompileCacheCompilers::default()));
+    {
+        let mut cache = compiler_mutex.lock();
+        if let Some(entry) = cache.compilers.get(tokenizer_key).cloned() {
+            if let Some(position) = cache.compiler_order.iter().position(|candidate| candidate == tokenizer_key) {
+                let key = cache.compiler_order.remove(position);
+                cache.compiler_order.push(key);
+            }
+            return Ok(entry);
         }
     }
-    hasher.finish()
+    let tokenizer_info =
+        TokenizerInfo::from_huggingface(tokenizer, None, stop_token_ids).map_err(GrammarError::XGrammar)?;
+    let bitmask_size = get_bitmask_size(tokenizer_info.vocab_size()) as usize;
+    let created = (Arc::new(GrammarCompiler::with_defaults(tokenizer_info)), bitmask_size);
+    let mut cache = compiler_mutex.lock();
+    if let Some(existing) = cache.compilers.get(tokenizer_key) {
+        return Ok(existing.clone());
+    }
+    if cache.compilers.len() >= MAX_CACHED_COMPILERS
+        && !cache.compiler_order.is_empty()
+    {
+        let evict = cache.compiler_order.remove(0);
+        cache.compilers.remove(&evict);
+    }
+    cache.compiler_order.push(tokenizer_key.clone());
+    cache.compilers.insert(tokenizer_key.clone(), created.clone());
+    Ok(created)
+}
+
+impl GrammarError {
+    fn duplicate(&self) -> Self {
+        match self {
+            Self::GrammarReject => Self::GrammarReject,
+            Self::XGrammar(message) => Self::XGrammar(message.clone()),
+            Self::Compile(error) => Self::Compile(error.clone()),
+        }
+    }
 }
 
 fn get_or_compile_grammar(
     config: &GrammarConfig,
     tokenizer: &Tokenizer,
     stop_token_ids: Option<&[i32]>,
+    tokenizer_key: &TokenizerKey,
 ) -> Result<(CompiledGrammar, usize), GrammarError> {
-    let tokenizer_hash = tokenizer_fingerprint(tokenizer, stop_token_ids);
-    let config_hash = hash_value(config);
     let key = GrammarCacheKey {
-        tokenizer_hash,
-        config_hash,
+        tokenizer: tokenizer_key.clone(),
+        config: config.clone(),
     };
+    let cache_mutex = GRAMMAR_CACHE.get_or_init(|| Mutex::new(SingleFlightLru::new(MAX_CACHED_GRAMMARS)));
 
-    let cache_mutex = GRAMMAR_CACHE.get_or_init(|| Mutex::new(GrammarCompileCache::default()));
-    {
-        let mut cache = cache_mutex.lock();
-        if let Some((compiled, bitmask_size)) = cache.grammars.get(&key).map(|entry| (entry.compiled.clone(), entry.bitmask_size)) {
-            if let Some(position) = cache.grammar_order.iter().position(|candidate| candidate == &key) {
-                let key = cache.grammar_order.remove(position);
-                cache.grammar_order.push(key);
-            }
-            GRAMMAR_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-            return Ok((compiled, bitmask_size));
-        }
-    }
-
-    let (compiler, bitmask_size) = {
-        let maybe_existing = {
-            let mut cache = cache_mutex.lock();
-            let maybe_existing = cache.compilers.get(&tokenizer_hash).cloned();
-            if maybe_existing.is_some()
-                && let Some(position) = cache.compiler_order.iter().position(|candidate| *candidate == tokenizer_hash)
-            {
-                let key = cache.compiler_order.remove(position);
-                cache.compiler_order.push(key);
-            }
-            maybe_existing
-        };
-        if let Some(entry) = maybe_existing {
-            entry
-        } else {
-            let tokenizer_info =
-                TokenizerInfo::from_huggingface(tokenizer, None, stop_token_ids).map_err(GrammarError::XGrammar)?;
-            let bitmask_size = get_bitmask_size(tokenizer_info.vocab_size()) as usize;
-            let created = (Arc::new(GrammarCompiler::with_defaults(tokenizer_info)), bitmask_size);
-            let mut cache = cache_mutex.lock();
-            if let Some(existing) = cache.compilers.get(&tokenizer_hash) {
-                existing.clone()
-            } else {
-                if cache.compilers.len() >= MAX_CACHED_COMPILERS
-                    && let Some(evict) = cache.compiler_order.first().copied()
-                {
-                    cache.compiler_order.remove(0);
-                    cache.compilers.remove(&evict);
-                }
-                cache.compiler_order.push(tokenizer_hash);
-                cache.compilers.insert(tokenizer_hash, created.clone());
-                created
-            }
-        }
-    };
-
-    let compiled = match config {
-        GrammarConfig::JsonSchema {
-            schema,
-            any_whitespace,
-            indent,
-            separators,
-            strict_mode,
-        } => {
-            let separators_ref = separators.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
-            compiler.compile_json_schema(schema, *any_whitespace, *indent, separators_ref, *strict_mode, None)?
-        },
-        GrammarConfig::Regex {
-            pattern,
-            print_converted_ebnf,
-        } => {
-            let compiled = compiler.compile_regex(pattern)?;
-            if *print_converted_ebnf {
-                println!("{}", compiled.grammar());
-            }
-            compiled
-        },
-        GrammarConfig::BuiltinJson => compiler.compile_builtin_json_grammar(),
-    };
-
-    GRAMMAR_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-    let mut cache = cache_mutex.lock();
-    if !cache.grammars.contains_key(&key) {
-        if cache.grammars.len() >= MAX_CACHED_GRAMMARS
-            && let Some(evict) = cache.grammar_order.first().cloned()
-        {
-            cache.grammar_order.remove(0);
-            cache.grammars.remove(&evict);
-        }
-        cache.grammar_order.push(key.clone());
-        cache.grammars.insert(
-            key,
-            CachedGrammarEntry {
-                compiled: compiled.clone(),
-                bitmask_size,
+    let (entry, lookup) = get_or_compute(cache_mutex, &key, GrammarError::duplicate, || {
+        let (compiler, bitmask_size) = get_or_create_compiler(&key.tokenizer, tokenizer, stop_token_ids)?;
+        let compiled = match config {
+            GrammarConfig::JsonSchema {
+                schema,
+                any_whitespace,
+                indent,
+                separators,
+                strict_mode,
+            } => {
+                let separators_ref = separators.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+                compiler.compile_json_schema(schema, *any_whitespace, *indent, separators_ref, *strict_mode, None)?
             },
-        );
-    }
-
-    Ok((compiled, bitmask_size))
+            GrammarConfig::Regex {
+                pattern,
+                print_converted_ebnf,
+            } => {
+                let compiled = compiler.compile_regex(pattern)?;
+                if *print_converted_ebnf {
+                    println!("{}", compiled.grammar());
+                }
+                compiled
+            },
+            GrammarConfig::BuiltinJson => compiler.compile_builtin_json_grammar(),
+        };
+        Ok::<_, GrammarError>(CachedGrammarEntry {
+            compiled,
+            bitmask_size,
+        })
+    })?;
+    match lookup {
+        Lookup::Hit => GRAMMAR_CACHE_HITS.fetch_add(1, Ordering::Relaxed),
+        Lookup::Computed => GRAMMAR_CACHE_MISSES.fetch_add(1, Ordering::Relaxed),
+    };
+    Ok((entry.compiled, entry.bitmask_size))
 }
 
 pub struct Grammar {
@@ -206,13 +368,32 @@ pub struct Grammar {
 }
 
 impl Grammar {
+    /// Convenience wrapper that fingerprints the whole vocabulary on every call. Prefer [`Grammar::new_with_key`]
+    /// with a [`TokenizerKey`] computed once per tokenizer.
     pub fn new(
         config: &GrammarConfig,
         tokenizer: &Tokenizer,
         trigger_token_sequence: Option<Vec<u64>>,
         stop_token_ids: Option<&[i32]>,
     ) -> Result<Self, GrammarError> {
-        let (compiled, bitmask_size) = get_or_compile_grammar(config, tokenizer, stop_token_ids)?;
+        let key = TokenizerKey::compute(tokenizer, stop_token_ids);
+        Self::new_with_key(config, tokenizer, trigger_token_sequence, stop_token_ids, &key)
+    }
+
+    /// `tokenizer_key` must be `TokenizerKey::compute(tokenizer, stop_token_ids)` for the same arguments.
+    pub fn new_with_key(
+        config: &GrammarConfig,
+        tokenizer: &Tokenizer,
+        trigger_token_sequence: Option<Vec<u64>>,
+        stop_token_ids: Option<&[i32]>,
+        tokenizer_key: &TokenizerKey,
+    ) -> Result<Self, GrammarError> {
+        debug_assert_eq!(
+            tokenizer_key.stop_token_ids.as_deref(),
+            stop_token_ids,
+            "TokenizerKey was computed for different stop token ids"
+        );
+        let (compiled, bitmask_size) = get_or_compile_grammar(config, tokenizer, stop_token_ids, tokenizer_key)?;
         let matcher = GrammarMatcher::from_compiled_grammar(&compiled, true);
 
         let engagement_state = match trigger_token_sequence.filter(|sequence| !sequence.is_empty()) {

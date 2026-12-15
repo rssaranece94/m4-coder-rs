@@ -30,7 +30,7 @@ use uzu_engine::{
     backends::Backend,
     engine::{
         Engine,
-        language_model::{LanguageModel, stream::LanguageModelInput},
+        language_model::{LanguageModel, grammar::TokenizerKey, stream::LanguageModelInput},
         radix_cache::{CheckpointPolicy, HybridPrefixCoordinator, TieredCheckpointConfig},
     },
 };
@@ -39,7 +39,7 @@ use crate::engine::bridge::{
     backend::shared_engine,
     chat_token_state::UzuChatTokenBackendInstanceState,
     helpers::{
-        error_to_stream_output, get_grammar, get_max_context_length, get_sampling_method,
+        error_to_stream_output, get_grammar_with_key, get_max_context_length, get_sampling_method,
         grammar_trigger_token_sequence, grammar_trigger_token_sequence_for_prompt, scale_images,
         stream_error_to_backend_error,
     },
@@ -51,6 +51,7 @@ pub struct UzuChatTokenBackendInstance<B: Backend> {
     model: Arc<LanguageModel<B>>,
     config: ChatConfig,
     stop_token_ids: Vec<i32>,
+    grammar_tokenizer_key: TokenizerKey,
     image_pad_token_id: Option<u64>,
     max_context_length: Option<u32>,
     sampling_defaults: SamplingParameters,
@@ -81,7 +82,8 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
             .map_err(|err| err.to_string())?;
 
         let generation_config = model.generation_config();
-        let stop_token_ids = generation_config.stop_token_ids.iter().map(|id| *id as i32).collect();
+        let stop_token_ids: Vec<i32> = generation_config.stop_token_ids.iter().map(|id| *id as i32).collect();
+        let grammar_tokenizer_key = TokenizerKey::compute(model.tokenizer(), Some(&stop_token_ids));
         let sampling_defaults = SamplingParameters {
             temperature: generation_config.temperature.map(|value| value as f64),
             top_k: generation_config.top_k.map(|value| value as i64),
@@ -99,6 +101,7 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
             model: Arc::new(model),
             config,
             stop_token_ids,
+            grammar_tokenizer_key,
             image_pad_token_id: None,
             max_context_length,
             sampling_defaults,
@@ -180,7 +183,13 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                 &input.tokens,
                 self.model.tokenizer(),
             );
-            match get_grammar(grammar_config, self.model.tokenizer(), &self.stop_token_ids, trigger_token_sequence) {
+            match get_grammar_with_key(
+                grammar_config,
+                self.model.tokenizer(),
+                &self.stop_token_ids,
+                trigger_token_sequence,
+                &self.grammar_tokenizer_key,
+            ) {
                 Ok(grammar) => Some(grammar),
                 Err(err) => {
                     return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
