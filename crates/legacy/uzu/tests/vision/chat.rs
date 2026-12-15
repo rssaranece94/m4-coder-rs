@@ -39,7 +39,7 @@ async fn describe_image(url: &str) -> String {
             })
             .with_text("What's on the image?".to_string()),
     ];
-    let config = ChatReplyConfig::default().with_token_limit(Some(256)).with_sampling_method(SamplingMethod::Greedy {});
+    let config = ChatReplyConfig::default().with_token_limit(Some(256)).with_sampling_method(SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None });
     let replies = session.reply(messages, config).await.unwrap();
     replies.last().unwrap().message.text().unwrap_or_default()
 }

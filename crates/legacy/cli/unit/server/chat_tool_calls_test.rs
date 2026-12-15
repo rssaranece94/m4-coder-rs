@@ -1,7 +1,12 @@
 use super::*;
 use crate::{
     common::thinking::ThinkingSupport,
-    server::chat_completions::{ChatCompletionRequest, build_messages},
+    server::chat_completions::{ChatCompletionRequest, build_messages, build_reply_config},
+};
+use uzu::types::basic::Grammar;
+use hanashi::chat::hanashi::{
+    config::HanashiConfig,
+    renderer::Renderer,
 };
 
 fn request(json: &str) -> ChatCompletionRequest {
@@ -94,6 +99,63 @@ fn invalid_tool_call_arguments_stay_serializable() {
     for arguments in ["", r#"{"a":"#] {
         serde_json::to_value(&call(arguments).arguments).expect("arguments should stay serializable");
     }
+}
+
+#[test]
+fn qwen4_developer_tool_namespace_renders_cleanly() {
+    let resolved = HanashiConfig::Qwen4.resolve().expect("Qwen4 config resolves");
+    let renderer = Renderer::new(resolved.rendering);
+    let message = ChatMessage::developer().with_tool_namespaces(vec![ToolNamespace {
+        name: "functions".to_string(),
+        description: None,
+        tools: vec![ToolDescription::Function {
+            tool_function: ToolFunction {
+                name: "search".to_string(),
+                description: "Search docs".to_string(),
+                parameters: Some(Value {
+                    json: r#"{"type":"object","properties":{"q":{"type":"string"}}}"#.to_string(),
+                }),
+                return_definition: None,
+            },
+        }],
+    }]);
+    let rendered = renderer
+        .render(&[message], false, None, None, None)
+        .expect("developer ToolNamespace should render");
+    assert!(rendered.contains("search"));
+    assert!(rendered.contains("Search docs"));
+}
+
+#[test]
+fn oai_tool_preserves_type_and_strict_metadata() {
+    let tools: Vec<OaiTool> = serde_json::from_str(
+        r#"[{"type":"function","function":{"name":"search","strict":true,"defer_loading":true,"parameters":{"type":"object"}}}]"#,
+    )
+    .expect("tool should deserialize");
+    assert_eq!(tools[0].kind.as_deref(), Some("function"));
+    assert_eq!(tools[0].function.strict, Some(true));
+    assert_eq!(tools[0].function.defer_loading, Some(true));
+}
+
+#[test]
+fn strict_and_required_tools_attach_distinct_grammar_modes() {
+    let strict = request(
+        r#"{"messages":[],"tools":[{"type":"function","strict":true,"function":{"name":"search","strict":true,"parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}]}"#,
+    );
+    let strict_config = build_reply_config(&strict).expect("strict tool config");
+    assert!(matches!(strict_config.grammar, Some(Grammar::JsonSchema { .. })));
+
+    let required = request(
+        r#"{"messages":[],"tools":[{"type":"function","function":{"name":"search","parameters":{"type":"object"}}}],"tool_choice":"required"}"#,
+    );
+    let required_config = build_reply_config(&required).expect("required tool config");
+    assert!(matches!(required_config.grammar, Some(Grammar::Regex { .. })));
+
+    let auto = request(
+        r#"{"messages":[],"tools":[{"type":"function","function":{"name":"search","parameters":{"type":"object"}}}],"tool_choice":"auto"}"#,
+    );
+    let auto_config = build_reply_config(&auto).expect("auto tool config");
+    assert_eq!(auto_config.grammar, None);
 }
 
 #[test]

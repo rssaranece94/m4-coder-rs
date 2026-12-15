@@ -42,7 +42,7 @@ pub enum SamplingDefaults {
 impl From<SamplingMethod> for SamplingDefaults {
     fn from(method: SamplingMethod) -> Self {
         match method {
-            SamplingMethod::Greedy {} => Self::Greedy,
+            SamplingMethod::Greedy { .. } => Self::Greedy,
             SamplingMethod::Stochastic {
                 temperature,
                 top_k,
@@ -50,6 +50,8 @@ impl From<SamplingMethod> for SamplingDefaults {
                 min_p,
                 repetition_penalty,
                 suffix_repetition_length,
+                presence_penalty: _,
+                frequency_penalty: _,
             } => Self::Stochastic {
                 temperature,
                 top_k,
@@ -211,13 +213,13 @@ pub(super) fn sampling_policy(payload: &Option<SamplingPolicyPayload>) -> Sampli
     match payload {
         None | Some(SamplingPolicyPayload::Default) => SamplingPolicy::Default {},
         Some(SamplingPolicyPayload::Greedy) => SamplingPolicy::Custom {
-            method: SamplingMethod::Greedy {},
+            method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
         },
         Some(SamplingPolicyPayload::Stochastic {
             temperature: Some(temperature),
             ..
         }) if *temperature <= 0.0 => SamplingPolicy::Custom {
-            method: SamplingMethod::Greedy {},
+            method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
         },
         Some(SamplingPolicyPayload::Stochastic {
             temperature,
@@ -237,6 +239,8 @@ pub(super) fn sampling_policy(payload: &Option<SamplingPolicyPayload>) -> Sampli
                     // uzu panics on penalty without suffix length (and on 0).
                     suffix_repetition_length: repetition_penalty
                         .map(|_| suffix_repetition_length.filter(|v| *v > 0).unwrap_or(32)),
+                    presence_penalty: None,
+                    frequency_penalty: None,
                 },
             }
         },
@@ -359,7 +363,7 @@ mod tests {
         assert!(matches!(
             sampling_policy(&stochastic(0.0)),
             SamplingPolicy::Custom {
-                method: SamplingMethod::Greedy {}
+                method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None }
             }
         ));
         assert!(matches!(
@@ -378,7 +382,7 @@ mod tests {
             assert!(matches!(
                 sampling_policy(&Some(payload)),
                 SamplingPolicy::Custom {
-                    method: SamplingMethod::Greedy {}
+                    method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None }
                 }
             ));
         }
@@ -393,6 +397,8 @@ mod tests {
             min_p: None,
             repetition_penalty: None,
             suffix_repetition_length: None,
+            presence_penalty: None,
+            frequency_penalty: None,
         });
         assert_eq!(
             serde_json::to_value(defaults).unwrap(),
@@ -402,7 +408,7 @@ mod tests {
             })
         );
         assert_eq!(
-            serde_json::to_value(SamplingDefaults::from(SamplingMethod::Greedy {})).unwrap(),
+            serde_json::to_value(SamplingDefaults::from(SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None })).unwrap(),
             serde_json::json!({ "type": "Greedy" })
         );
     }

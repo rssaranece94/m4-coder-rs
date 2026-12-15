@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     hash::{Hash, Hasher},
     sync::{
         Arc, OnceLock,
@@ -38,9 +38,9 @@ struct GrammarCacheKey {
 #[derive(Default)]
 struct GrammarCompileCache {
     compilers: HashMap<u64, (Arc<GrammarCompiler>, usize)>,
-    compiler_order: VecDeque<u64>,
+    compiler_order: Vec<u64>,
     grammars: HashMap<GrammarCacheKey, CachedGrammarEntry>,
-    grammar_order: VecDeque<GrammarCacheKey>,
+    grammar_order: Vec<GrammarCacheKey>,
 }
 
 static GRAMMAR_CACHE: OnceLock<Mutex<GrammarCompileCache>> = OnceLock::new();
@@ -72,33 +72,21 @@ fn tokenizer_fingerprint(
     vocab_size.hash(&mut hasher);
     stop_token_ids.hash(&mut hasher);
 
-    if vocab_size <= 256 {
-        for id in 0..vocab_size {
-            if let Some(tok) = tokenizer.id_to_token(id as u32) {
-                id.hash(&mut hasher);
-                tok.hash(&mut hasher);
-            }
+    let stride_count = 256usize;
+    let stride = vocab_size.div_ceil(stride_count as usize).max(1);
+    let mut id = 0usize;
+    while id < vocab_size {
+        if let Some(tok) = tokenizer.id_to_token(id as u32) {
+            id.hash(&mut hasher);
+            tok.hash(&mut hasher);
         }
-    } else {
-        for id in 0..64 {
-            if let Some(tok) = tokenizer.id_to_token(id as u32) {
-                id.hash(&mut hasher);
-                tok.hash(&mut hasher);
-            }
-        }
-        let step = (vocab_size / 64).max(1);
-        for i in 0..64 {
-            let id = i * step;
-            if let Some(tok) = tokenizer.id_to_token(id as u32) {
-                id.hash(&mut hasher);
-                tok.hash(&mut hasher);
-            }
-        }
-        for id in (vocab_size - 64)..vocab_size {
-            if let Some(tok) = tokenizer.id_to_token(id as u32) {
-                id.hash(&mut hasher);
-                tok.hash(&mut hasher);
-            }
+        id = id.saturating_add(stride);
+    }
+    if vocab_size > 0 {
+        let id = vocab_size - 1;
+        if let Some(tok) = tokenizer.id_to_token(id as u32) {
+            id.hash(&mut hasher);
+            tok.hash(&mut hasher);
         }
     }
     hasher.finish()
@@ -118,15 +106,29 @@ fn get_or_compile_grammar(
 
     let cache_mutex = GRAMMAR_CACHE.get_or_init(|| Mutex::new(GrammarCompileCache::default()));
     {
-        let cache = cache_mutex.lock();
-        if let Some(entry) = cache.grammars.get(&key) {
+        let mut cache = cache_mutex.lock();
+        if let Some((compiled, bitmask_size)) = cache.grammars.get(&key).map(|entry| (entry.compiled.clone(), entry.bitmask_size)) {
+            if let Some(position) = cache.grammar_order.iter().position(|candidate| candidate == &key) {
+                let key = cache.grammar_order.remove(position);
+                cache.grammar_order.push(key);
+            }
             GRAMMAR_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-            return Ok((entry.compiled.clone(), entry.bitmask_size));
+            return Ok((compiled, bitmask_size));
         }
     }
 
     let (compiler, bitmask_size) = {
-        let maybe_existing = cache_mutex.lock().compilers.get(&tokenizer_hash).cloned();
+        let maybe_existing = {
+            let mut cache = cache_mutex.lock();
+            let maybe_existing = cache.compilers.get(&tokenizer_hash).cloned();
+            if maybe_existing.is_some()
+                && let Some(position) = cache.compiler_order.iter().position(|candidate| *candidate == tokenizer_hash)
+            {
+                let key = cache.compiler_order.remove(position);
+                cache.compiler_order.push(key);
+            }
+            maybe_existing
+        };
         if let Some(entry) = maybe_existing {
             entry
         } else {
@@ -139,11 +141,12 @@ fn get_or_compile_grammar(
                 existing.clone()
             } else {
                 if cache.compilers.len() >= MAX_CACHED_COMPILERS
-                    && let Some(evict) = cache.compiler_order.pop_front()
+                    && let Some(evict) = cache.compiler_order.first().copied()
                 {
+                    cache.compiler_order.remove(0);
                     cache.compilers.remove(&evict);
                 }
-                cache.compiler_order.push_back(tokenizer_hash);
+                cache.compiler_order.push(tokenizer_hash);
                 cache.compilers.insert(tokenizer_hash, created.clone());
                 created
             }
@@ -178,11 +181,12 @@ fn get_or_compile_grammar(
     let mut cache = cache_mutex.lock();
     if !cache.grammars.contains_key(&key) {
         if cache.grammars.len() >= MAX_CACHED_GRAMMARS
-            && let Some(evict) = cache.grammar_order.pop_front()
+            && let Some(evict) = cache.grammar_order.first().cloned()
         {
+            cache.grammar_order.remove(0);
             cache.grammars.remove(&evict);
         }
-        cache.grammar_order.push_back(key.clone());
+        cache.grammar_order.push(key.clone());
         cache.grammars.insert(
             key,
             CachedGrammarEntry {

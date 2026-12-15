@@ -78,6 +78,17 @@ pub async fn run_server(
                 .resolve_model(drafter_ref.clone())
                 .await?
                 .with_context(|| format!("Drafter model not found: {drafter_ref}"))?;
+            let downloader = engine.download(&resolved_d).await.context("Failed to start drafter model download")?;
+            let spinner = ProgressBar::new_spinner();
+            spinner.enable_steady_tick(Duration::from_millis(100));
+            spinner.set_message(format!("Downloading drafter: {}", resolved_d.identifier));
+            while let Some(update) = downloader.next().await {
+                spinner.set_message(format!("Downloading drafter {}: {:.0}%", resolved_d.identifier, update.progress() * 100.0));
+                if let DownloadPhase::Error { message } = update.phase {
+                    bail!("Failed to download drafter {}: {message}", resolved_d.identifier);
+                }
+            }
+            spinner.finish_with_message(format!("Loaded drafter: {}", resolved_d.identifier));
             resolved_d.filesystem_path().map(PathBuf::from)
         }
     } else {
@@ -108,10 +119,16 @@ pub async fn run_server(
     };
 
     if enable_ane_lfm3 {
-        if let Some(sidecar_fs) = resolved_sidecar.as_ref().and_then(|s| s.filesystem_path()) {
-            uzu::engine::bridge::UzuLlmBackend::set_enable_ane_lfm3(PathBuf::from(sidecar_fs), true);
+        if let Some(sidecar_fs) = resolved_sidecar.as_ref().and_then(|sidecar| sidecar.filesystem_path()) {
+            let sidecar_path = PathBuf::from(sidecar_fs);
+            uzu::engine::bridge::UzuLlmBackend::set_enable_ane_lfm3(sidecar_path.clone(), true);
+            tracing::info!(model = %sidecar_path.display(), "ANE LFM3 enabled for sidecar model");
         } else if let Some(model_fs) = resolved.filesystem_path() {
-            uzu::engine::bridge::UzuLlmBackend::set_enable_ane_lfm3(PathBuf::from(model_fs), true);
+            let primary_path = PathBuf::from(model_fs);
+            uzu::engine::bridge::UzuLlmBackend::set_enable_ane_lfm3(primary_path.clone(), true);
+            tracing::info!(model = %primary_path.display(), "ANE LFM3 enabled for primary model");
+        } else {
+            tracing::warn!("ANE LFM3 requested but neither model has a resolved filesystem path");
         }
     }
 

@@ -46,6 +46,8 @@ fn seed_maps_to_reply_sampling_seed() {
                 min_p: None,
                 repetition_penalty: None,
                 suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None,
             },
         }
     );
@@ -434,6 +436,8 @@ fn response_format_composes_with_sampling_options() {
                 min_p: None,
                 repetition_penalty: None,
                 suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None,
             },
         }
     );
@@ -443,7 +447,7 @@ fn response_format_composes_with_sampling_options() {
     assert_eq!(
         greedy.sampling_policy,
         uzu::types::basic::SamplingPolicy::Custom {
-            method: SamplingMethod::Greedy {},
+            method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
         }
     );
 }
@@ -461,6 +465,8 @@ fn sampling_temperature_modes_cover_default_stochastic_and_greedy() {
                 min_p: None,
                 repetition_penalty: None,
                 suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None,
             },
         }
     );
@@ -475,6 +481,8 @@ fn sampling_temperature_modes_cover_default_stochastic_and_greedy() {
                 min_p: None,
                 repetition_penalty: None,
                 suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None,
             },
         }
     );
@@ -489,6 +497,8 @@ fn sampling_temperature_modes_cover_default_stochastic_and_greedy() {
                 min_p: None,
                 repetition_penalty: None,
                 suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None,
             },
         }
     );
@@ -496,7 +506,7 @@ fn sampling_temperature_modes_cover_default_stochastic_and_greedy() {
     assert_eq!(
         reply_config(r#"{"messages":[],"temperature":0.0}"#).sampling_policy,
         uzu::types::basic::SamplingPolicy::Custom {
-            method: SamplingMethod::Greedy {},
+            method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
         }
     );
 }
@@ -783,6 +793,36 @@ fn prefix_match_treats_coerced_arguments_as_equal() {
     let echoed_array =
         vec![assistant_call(r#"{"edits":[{"a":1},2]}"#), ChatMessage::user().with_text("more".to_string())];
     assert!(messages_have_prefix(&echoed_array, &stored_text));
+}
+
+#[test]
+fn presence_and_frequency_penalties_validate_and_propagate() {
+    for (body, param) in [
+        (r#"{"messages":[],"presence_penalty":-2.1}"#, "presence_penalty"),
+        (r#"{"messages":[],"presence_penalty":2.1}"#, "presence_penalty"),
+        (r#"{"messages":[],"frequency_penalty":-2.1}"#, "frequency_penalty"),
+        (r#"{"messages":[],"frequency_penalty":2.1}"#, "frequency_penalty"),
+    ] {
+        let error = validate_sampling(&request(body)).expect_err("out-of-range penalty should be rejected");
+        assert_eq!(error.0, param);
+    }
+
+    let config = reply_config(
+        r#"{"messages":[],"temperature":0.7,"presence_penalty":1.5,"frequency_penalty":-0.25}"#,
+    );
+    let uzu::types::basic::SamplingPolicy::Custom { method } = config.sampling_policy else {
+        panic!("expected custom sampling policy");
+    };
+    let SamplingMethod::Stochastic {
+        presence_penalty,
+        frequency_penalty,
+        ..
+    } = method
+    else {
+        panic!("expected stochastic sampling");
+    };
+    assert_eq!(presence_penalty, Some(1.5));
+    assert_eq!(frequency_penalty, Some(-0.25));
 }
 
 #[test]

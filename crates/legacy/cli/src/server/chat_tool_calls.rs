@@ -31,18 +31,24 @@ pub struct OaiFunctionCall {
     pub arguments: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct OaiTool {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub function: OaiToolFunction,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct OaiToolFunction {
     pub name: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub parameters: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_loading: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -88,9 +94,16 @@ pub fn choose_tools<'t>(
             if selected.is_empty() {
                 return Err(format!("tool_choice names function {:?} but tools does not declare it", function.name));
             }
+
             Ok(selected)
         },
     }
+}
+
+pub fn tool_choice_is_required(tool_choice: Option<&serde_json::Value>) -> bool {
+    tool_choice
+        .and_then(|choice| serde_json::from_value::<OaiToolChoice>(choice.clone()).ok())
+        .is_some_and(|choice| matches!(choice, OaiToolChoice::Mode(mode) if mode == "required"))
 }
 
 pub fn tool_parameter_types(tools: Option<&[OaiTool]>) -> ToolParameterTypes {

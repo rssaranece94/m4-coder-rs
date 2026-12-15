@@ -9,4 +9,6 @@ pub struct SamplingParameters {
     pub min_p: Option<f64>,
     pub repetition_penalty: Option<f64>,
     pub suffix_repetition_length: Option<i64>,
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
 }

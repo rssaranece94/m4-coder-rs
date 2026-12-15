@@ -34,7 +34,7 @@ use crate::{
         chat_tool_calls::{
             OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, backfill_tool_result_names, choose_tools,
             coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
-            to_tool_call, tool_call_result_block, tool_parameter_types, withhold_stream_text,
+            to_tool_call, tool_call_result_block, tool_choice_is_required, tool_parameter_types, withhold_stream_text,
         },
         compactor::{CompactorConfig, ToolOutputFilterCache, maybe_compact_episodes, maybe_filter_tool_outputs},
         content_part::{OaiContentPart, deserialize_message_content},
@@ -210,6 +210,10 @@ pub struct ChatCompletionRequest {
     pub top_k: Option<i64>,
     #[serde(default)]
     pub seed: Option<i64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
     // Raw value (not typed) so a bad response_format is our 400, not Rocket's 422.
     #[serde(default)]
     pub response_format: Option<serde_json::Value>,
@@ -570,6 +574,11 @@ fn build_messages_with_default_effort(
     let tools =
         choose_tools(request.tools.as_deref(), request.tool_choice.as_ref()).map_err(MessageBuildError::ToolChoice)?;
     if let Some(message) = request.messages.iter().find(|message| message.has_image() && message.role != "user") {
+        if message.role == "tool" {
+            return Err(MessageBuildError::Content(
+                "image_url content parts are not supported for tool-role messages; send the image in a user message instead".to_string(),
+            ));
+        }
         return Err(MessageBuildError::Content(format!(
             "image_url content parts are only supported in user messages, got role: {}",
             message.role
@@ -604,7 +613,7 @@ fn build_messages_with_default_effort(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ResponseFormatError {
+pub(crate) enum ResponseFormatError {
     InvalidResponseFormat(String),
     InvalidJsonSchema(String),
 }
@@ -676,6 +685,16 @@ fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static st
     {
         return Err(("top_k", format!("top_k must be at least 1, got {top_k}")));
     }
+    for (name, value) in [
+        ("presence_penalty", request.presence_penalty),
+        ("frequency_penalty", request.frequency_penalty),
+    ] {
+        if let Some(value) = value
+            && (!value.is_finite() || !(-2.0..=2.0).contains(&value))
+        {
+            return Err((name, format!("{name} must be between -2 and 2, got {value}")));
+        }
+    }
     Ok(())
 }
 
@@ -702,12 +721,21 @@ fn build_reply_config_with_budget(
     Ok(config.with_max_thinking_tokens(thinking_budget))
 }
 
-fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig, ResponseFormatError> {
+pub(crate) fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig, ResponseFormatError> {
     let token_limit = request.max_completion_tokens.or(request.max_tokens);
     let mut config = ChatReplyConfig::default().with_token_limit(token_limit);
 
     if request.temperature.is_some_and(|temperature| temperature <= 0.0) {
-        config = config.with_sampling_method(SamplingMethod::Greedy {});
+        config = config.with_sampling_method(SamplingMethod::Greedy {
+            temperature: None,
+            top_k: request.top_k,
+            top_p: request.top_p,
+            min_p: None,
+            repetition_penalty: None,
+            suffix_repetition_length: None,
+            presence_penalty: request.presence_penalty.map(f64::from),
+            frequency_penalty: request.frequency_penalty.map(f64::from),
+        });
     } else {
         // The model configuration can leave every sampler field unset. In that
         // case stochastic sampling reaches the engine with no temperature or
@@ -721,12 +749,42 @@ fn build_reply_config(request: &ChatCompletionRequest) -> Result<ChatReplyConfig
             min_p: None,
             repetition_penalty: None,
             suffix_repetition_length: None,
+            presence_penalty: request.presence_penalty.map(f64::from),
+            frequency_penalty: request.frequency_penalty.map(f64::from),
         });
     }
     if let Some(seed) = request.seed {
         config = config.with_sampling_seed(SamplingSeed::Custom {
             seed,
         });
+    }
+
+    let active_tools = choose_tools(request.tools.as_deref(), request.tool_choice.as_ref())
+        .map_err(|error| ResponseFormatError::InvalidResponseFormat(error))?;
+    if let Some(strict_tool) = active_tools
+        .iter()
+        .find(|tool| tool.function.strict == Some(true))
+    {
+        let schema = strict_tool
+            .function
+            .parameters
+            .as_ref()
+            .map(|parameters| parameters.json.clone())
+            .unwrap_or_else(|| r#"{"type":"object"}"#.to_string());
+        serde_json::from_str::<serde_json::Value>(&schema)
+            .map_err(|error| ResponseFormatError::InvalidJsonSchema(error.to_string()))?;
+        jsonschema::meta::validate(
+            &serde_json::from_str::<serde_json::Value>(&schema)
+                .map_err(|error| ResponseFormatError::InvalidJsonSchema(error.to_string()))?,
+        )
+        .map_err(|error| ResponseFormatError::InvalidJsonSchema(error.to_string()))?;
+        config = config.with_grammar(Some(Grammar::JsonSchema {
+            schema,
+        }));
+    } else if tool_choice_is_required(request.tool_choice.as_ref()) && !active_tools.is_empty() {
+        config = config.with_grammar(Some(Grammar::Regex {
+            pattern: r#"(?s)^(\s*<function=[^>]+>|\s*\{\s*"name"\s*:)"#.to_string(),
+        }));
     }
 
     let response_format = match &request.response_format {

@@ -138,6 +138,8 @@ fn check_kernel<B: Backend, T: DataTypeRepr + Float + Debug>() {
                             VOCAB_SIZE as u32,
                             range.start as u32,
                             range.len() as u32,
+                            0.0,
+                            0.0,
                             &mut command_buffer,
                         );
                         drop(trie);
@@ -164,6 +166,8 @@ fn check_sampling<B: Backend, T: DataTypeRepr + Float + Debug>() {
         min_p: None,
         repetition_penalty: Some(2.0),
         suffix_repetition_length: Some(3),
+        presence_penalty: None,
+        frequency_penalty: None,
     };
     for flat in [false, true] {
         let topology = batch_topology(&*context, &nodes(flat), flat);

@@ -28,7 +28,25 @@ async fn read_sampling_defaults(model_path: &Path) -> Result<Option<SamplingMeth
 
 fn sampling_method(method: UzuSamplingMethod) -> SamplingMethod {
     match method {
-        UzuSamplingMethod::Greedy => SamplingMethod::Greedy {},
+        UzuSamplingMethod::Greedy {
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            repetition_penalty,
+            suffix_repetition_length,
+            presence_penalty,
+            frequency_penalty,
+        } => SamplingMethod::Greedy {
+            temperature: temperature.map(sampling_float),
+            top_k: top_k.map(i64::from),
+            top_p: top_p.map(sampling_float),
+            min_p: min_p.map(sampling_float),
+            repetition_penalty: repetition_penalty.map(sampling_float),
+            suffix_repetition_length: suffix_repetition_length.map(i64::from),
+            presence_penalty: presence_penalty.map(sampling_float),
+            frequency_penalty: frequency_penalty.map(sampling_float),
+        },
         UzuSamplingMethod::Stochastic {
             temperature,
             top_k,
@@ -36,6 +54,8 @@ fn sampling_method(method: UzuSamplingMethod) -> SamplingMethod {
             min_p,
             repetition_penalty,
             suffix_repetition_length,
+            presence_penalty,
+            frequency_penalty,
         } => SamplingMethod::Stochastic {
             temperature: temperature.map(sampling_float),
             top_k: top_k.map(i64::from),
@@ -43,6 +63,8 @@ fn sampling_method(method: UzuSamplingMethod) -> SamplingMethod {
             min_p: min_p.map(sampling_float),
             repetition_penalty: repetition_penalty.map(sampling_float),
             suffix_repetition_length: suffix_repetition_length.map(i64::from),
+            presence_penalty: presence_penalty.map(sampling_float),
+            frequency_penalty: frequency_penalty.map(sampling_float),
         },
     }
 }
@@ -59,7 +81,7 @@ mod tests {
 
     #[test]
     fn sampling_method_maps_all_fields() {
-        assert_eq!(sampling_method(UzuSamplingMethod::Greedy), SamplingMethod::Greedy {});
+        assert_eq!(sampling_method(UzuSamplingMethod::GREEDY), SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None });
         assert_eq!(
             sampling_method(UzuSamplingMethod::Stochastic {
                 temperature: Some(0.6),
@@ -68,6 +90,8 @@ mod tests {
                 min_p: Some(0.05),
                 repetition_penalty: Some(1.1),
                 suffix_repetition_length: Some(64),
+                presence_penalty: None,
+                frequency_penalty: None,
             }),
             SamplingMethod::Stochastic {
                 temperature: Some(0.6),
@@ -76,6 +100,8 @@ mod tests {
                 min_p: Some(0.05),
                 repetition_penalty: Some(1.1),
                 suffix_repetition_length: Some(64),
+                presence_penalty: None,
+                frequency_penalty: None,
             }
         );
         assert_eq!(
@@ -86,6 +112,8 @@ mod tests {
                 min_p: None,
                 repetition_penalty: None,
                 suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None,
             }),
             SamplingMethod::Stochastic {
                 temperature: None,
@@ -94,6 +122,8 @@ mod tests {
                 min_p: None,
                 repetition_penalty: None,
                 suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None,
             }
         );
     }

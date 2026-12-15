@@ -623,7 +623,7 @@ fn real_weights_lfm3_64_token_ollama_parity() {
 
         let mut state = model.create_empty_state(Some(512), 42).expect("create LFM3 state");
         let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
-            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
@@ -699,7 +699,7 @@ fn real_weights_qwen4_64_token_ollama_parity() {
 
         let mut state = model.create_empty_state(Some(512), 42).expect("create Qwen4 state");
         let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
-            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
@@ -779,7 +779,7 @@ fn real_weights_qwen4_tg128_speed() {
 
         let mut state = model.create_empty_state(Some(512), 42).expect("create Qwen4 state");
         let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
-            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
@@ -885,7 +885,7 @@ fn gate5_dual_model_coresident_soak_test() {
         let coder_guard = arbiter.acquire_coder();
         assert!(arbiter.try_acquire_sidecar().is_none(), "sidecar must yield to active coder");
         let c0_options = crate::engine::language_model::stream::LanguageModelStreamOptions {
-            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: None,
             grammar: None,
             max_thinking_tokens: Some(4),
@@ -1127,7 +1127,7 @@ fn real_weights_qwen4_profile_1tok() {
         let mut state = model.create_empty_state(Some(512), 42).expect("create Qwen4 state");
         {
             let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
-                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,
@@ -1152,7 +1152,7 @@ fn real_weights_qwen4_profile_1tok() {
         let mut state2 = model.create_empty_state(Some(512), 42).expect("create Qwen4 state2");
         let wall_per_tok: Vec<f64> = {
             let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
-                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
                 timestamps: Some(sender),
                 grammar: None,
                 max_thinking_tokens: None,
@@ -1268,7 +1268,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
             let prompt_ids: Vec<u64> = encoded.get_ids().iter().map(|&id| id as u64).collect();
             let mut state = model.create_empty_state(Some(512), 42).expect("base state");
             let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
-                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,
@@ -1320,7 +1320,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
         // 2a. Bit-for-bit greedy parity on 64-token coding prompt.
         let mut state64 = spec_model.create_empty_state(Some(512), 42).expect("spec state 64");
         let options64 = crate::engine::language_model::stream::LanguageModelStreamOptions {
-            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
@@ -1352,7 +1352,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
         // 2b. Sustained 128-token speculative decode benchmark on coding prompt.
         let mut state128 = spec_model.create_empty_state(Some(512), 42).expect("spec state 128");
         let options128 = crate::engine::language_model::stream::LanguageModelStreamOptions {
-            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: None,
             grammar: None,
             max_thinking_tokens: None,
@@ -1410,7 +1410,7 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
         let mut state_prof = spec_model.create_empty_state(Some(512), 42).expect("spec prof state");
         let (tx, rx) = std::sync::mpsc::channel();
         let options_prof = crate::engine::language_model::stream::LanguageModelStreamOptions {
-            sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+            sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: Some(crate::utils::timestamps::TimestampSender::from(tx)),
             grammar: None,
             max_thinking_tokens: None,
@@ -1755,7 +1755,7 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
 
         fn stream_options() -> LanguageModelStreamOptions {
             LanguageModelStreamOptions {
-                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,
@@ -2288,7 +2288,7 @@ fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
         let run_qwen4_tg128 = async || -> f64 {
             let mut state = qwen4.create_empty_state(Some(512), 42).expect("q4 state");
             let opts = crate::engine::language_model::stream::LanguageModelStreamOptions {
-                sampling_method: crate::encodable_block::sampling::SamplingMethod::Greedy,
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,

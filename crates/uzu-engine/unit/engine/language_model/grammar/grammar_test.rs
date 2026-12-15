@@ -108,3 +108,25 @@ fn compiled_grammar_cache_hits_on_repeated_schema() {
     assert!(after_first.misses >= before.misses + 1);
     assert!(after_second.hits >= after_first.hits + 1);
 }
+
+#[uzu_test]
+fn grammar_compile_cache_promotes_hot_entries_as_lru() {
+    let hot = GrammarConfig::regex("hot-lru".into(), false);
+    let before = super::grammar_cache_stats();
+    let _ = grammar(&hot, None);
+    for index in 0..255 {
+        let config = GrammarConfig::regex(format!("lru-fill-{index}"), false);
+        let _ = grammar(&config, None);
+    }
+    let _ = grammar(&hot, None);
+    let after_capacity = GrammarConfig::regex("lru-after-capacity".into(), false);
+    let _ = grammar(&after_capacity, None);
+
+    let after = super::grammar_cache_stats();
+    let hits_before_hot_lookup = after.hits;
+    let _ = grammar(&hot, None);
+    let after_hot_lookup = super::grammar_cache_stats();
+    assert!(after_hot_lookup.hits >= hits_before_hot_lookup + 1);
+    assert!(after_hot_lookup.entries <= 256);
+    assert!(after_hot_lookup.misses >= before.misses + 257);
+}

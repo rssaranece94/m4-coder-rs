@@ -147,6 +147,8 @@ async fn test_engine_chat_reply_seed() {
             min_p: None,
             repetition_penalty: None,
             suffix_repetition_length: None,
+            presence_penalty: None,
+            frequency_penalty: None,
         });
     let with_seed = |seed| {
         config.with_sampling_seed(SamplingSeed::Custom {

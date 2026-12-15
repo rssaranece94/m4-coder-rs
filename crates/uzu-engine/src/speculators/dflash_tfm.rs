@@ -496,7 +496,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             DFlashTfmTreeConstructionMethod::CandidateSelector => {
                 let chain_length = shape.tree_budget - 1;
                 if let Some(sel) = &self.candidate_selector
-                    && matches!(sampling_method, SamplingMethod::Greedy)
+                    && matches!(sampling_method, SamplingMethod::Greedy { .. })
                 {
                     let row_bytes = size_for_shape(&[sel.model_dim], DataType::BF16);
                     let hidden_bytes = chain_length as usize * row_bytes;
@@ -562,7 +562,16 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                                 None::<&B::ConstantBuffer>,
                                 &batch_topology,
                                 (0..chain_length).into(),
-                                &SamplingMethod::Greedy,
+                                &SamplingMethod::Greedy {
+                                    temperature: None,
+                                    top_k: None,
+                                    top_p: None,
+                                    min_p: None,
+                                    repetition_penalty: None,
+                                    suffix_repetition_length: None,
+                                    presence_penalty: None,
+                                    frequency_penalty: None,
+                                },
                                 command_buffer,
                             )
                             .map_err(DFlashTreeError::Backend)?;
@@ -583,7 +592,16 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                             None::<&B::ConstantBuffer>,
                             &batch_topology,
                             (0..chain_length).into(),
-                            &SamplingMethod::Greedy,
+                            &SamplingMethod::Greedy {
+                                temperature: None,
+                                top_k: None,
+                                top_p: None,
+                                min_p: None,
+                                repetition_penalty: None,
+                                suffix_repetition_length: None,
+                                presence_penalty: None,
+                                frequency_penalty: None,
+                            },
                             command_buffer,
                         )
                         .map_err(DFlashTreeError::Backend)?;
@@ -606,7 +624,16 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                         None::<&B::ConstantBuffer>,
                         &batch_topology,
                         (0..chain_length).into(),
-                        &SamplingMethod::Greedy,
+                        &SamplingMethod::Greedy {
+                            temperature: None,
+                            top_k: None,
+                            top_p: None,
+                            min_p: None,
+                            repetition_penalty: None,
+                            suffix_repetition_length: None,
+                            presence_penalty: None,
+                            frequency_penalty: None,
+                        },
                         command_buffer,
                     )
                     .map_err(DFlashTreeError::Backend)?;
@@ -627,7 +654,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     .map(|depth| prng.derive(*root_position as u64 + depth as u64))
                     .collect::<Box<[u64]>>();
                 let (head, prune_sigma) = match sampling_method {
-                    SamplingMethod::Greedy => (None, None),
+                    SamplingMethod::Greedy { .. } => (None, None),
                     SamplingMethod::Stochastic {
                         ..
                     } => match &self.confidence_head {

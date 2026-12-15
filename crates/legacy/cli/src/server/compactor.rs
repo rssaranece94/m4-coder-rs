@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     hash::{Hash, Hasher},
     sync::{Arc, Mutex},
 };
@@ -102,14 +102,20 @@ impl Default for CompactorConfig {
 #[derive(Default)]
 pub struct ToolOutputFilterCache {
     entries: HashMap<u64, String>,
-    order: VecDeque<u64>,
+    order: Vec<u64>,
 }
 
 impl ToolOutputFilterCache {
     pub fn get(
-        &self,
+        &mut self,
         key: u64,
     ) -> Option<&str> {
+        if self.entries.contains_key(&key) {
+            if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+                self.order.remove(position);
+                self.order.push(key);
+            }
+        }
         self.entries.get(&key).map(String::as_str)
     }
 
@@ -120,14 +126,19 @@ impl ToolOutputFilterCache {
     ) {
         if self.entries.contains_key(&key) {
             self.entries.insert(key, filtered);
+            if let Some(position) = self.order.iter().position(|candidate| *candidate == key) {
+                self.order.remove(position);
+                self.order.push(key);
+            }
             return;
         }
         if self.entries.len() >= MAX_FILTER_CACHE_ENTRIES
-            && let Some(evict) = self.order.pop_front()
+            && let Some(evict) = self.order.first().copied()
         {
+            self.order.remove(0);
             self.entries.remove(&evict);
         }
-        self.order.push_back(key);
+        self.order.push(key);
         self.entries.insert(key, filtered);
     }
 
@@ -224,7 +235,7 @@ async fn run_sidecar_prompt(
         return None;
     }
     let config =
-        ChatReplyConfig::default().with_token_limit(Some(token_limit)).with_sampling_method(SamplingMethod::Greedy {});
+        ChatReplyConfig::default().with_token_limit(Some(token_limit)).with_sampling_method(SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None });
     let input = vec![ChatMessage::user().with_text(prompt)];
     let stream = session.reply_with_stream(input, config).await;
     let mut final_text = None;
@@ -269,7 +280,10 @@ pub async fn maybe_filter_tool_outputs(
             continue;
         }
         let key = hash_text(&raw_text);
-        let cached = cache.lock().unwrap().get(key).map(str::to_string);
+        let cached = {
+            let mut cache = cache.lock().unwrap();
+            cache.get(key).map(str::to_string)
+        };
         let compressed = if let Some(hit) = cached {
             hit
         } else {
@@ -452,6 +466,19 @@ mod tests {
     use uzu_engine::engine::governor::{MemoryGovernorConfig, ModelRole};
 
     use super::*;
+
+    #[test]
+    fn tool_output_filter_cache_keeps_hot_hits_across_capacity_insertions() {
+        let mut cache = ToolOutputFilterCache::default();
+        cache.insert(1, "one".to_string());
+        cache.insert(2, "two".to_string());
+        assert_eq!(cache.get(1), Some("one"));
+
+        for key in 3..=(MAX_FILTER_CACHE_ENTRIES as u64 + 1) {
+            cache.insert(key, format!("value-{key}"));
+        }
+        assert_eq!(cache.get(1), Some("one"));
+    }
 
     fn oai_msg(
         role: &str,

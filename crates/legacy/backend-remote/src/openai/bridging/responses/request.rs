@@ -42,7 +42,7 @@ pub fn build(
         SamplingPolicy::Custom {
             method,
         } => match method {
-            SamplingMethod::Greedy {} => (None, None),
+            SamplingMethod::Greedy { .. } => (None, None),
             SamplingMethod::Stochastic {
                 temperature,
                 top_k: _,
@@ -50,6 +50,8 @@ pub fn build(
                 min_p: _,
                 repetition_penalty: _,
                 suffix_repetition_length: _,
+                presence_penalty: _,
+                frequency_penalty: _,
             } => (temperature.map(|value| value as f32), top_p.map(|value| value as f32)),
         },
     };

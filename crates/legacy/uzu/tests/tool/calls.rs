@@ -140,7 +140,7 @@ async fn run_tool_calls_test(
         messages.push(ChatMessage::user().with_text(case.prompt.to_string()));
 
         let reply_config = ChatReplyConfig::default().with_sampling_policy(SamplingPolicy::Custom {
-            method: SamplingMethod::Greedy {},
+            method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
         });
         let replies = session.reply(messages, reply_config).await.unwrap();
         let final_reply = replies.last().expect("Expected at least one reply");

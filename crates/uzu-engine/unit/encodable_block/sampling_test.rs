@@ -125,7 +125,16 @@ fn sampling_case() -> impl Strategy<Value = SamplingCase> {
             let min_p = prop_oneof![Just(None), (0.0f32..=1.0).prop_map(Some),];
 
             prop_oneof![
-                Just(SamplingMethod::Greedy),
+                Just(SamplingMethod::Greedy {
+                    temperature: None,
+                    top_k: None,
+                    top_p: None,
+                    min_p: None,
+                    repetition_penalty: None,
+                    suffix_repetition_length: None,
+                    presence_penalty: None,
+                    frequency_penalty: None,
+                }),
                 (temperature, top_k, top_p, min_p).prop_map(|(temperature, top_k, top_p, min_p)| {
                     SamplingMethod::Stochastic {
                         temperature,
@@ -134,6 +143,8 @@ fn sampling_case() -> impl Strategy<Value = SamplingCase> {
                         min_p,
                         repetition_penalty: None,       // TODO
                         suffix_repetition_length: None, // TODO
+                        presence_penalty: None,
+                        frequency_penalty: None,
                     }
                 },),
             ]
@@ -176,6 +187,113 @@ fn default_stochastic_sampling_selects_a_clear_peak_logit() {
     check_default_stochastic_sampling_selects_a_clear_peak_logit().expect("sampler should select the peak token");
 }
 
+#[uzu_test]
+fn presence_and_frequency_penalties_apply_to_greedy_and_stochastic_sampling() {
+    check_presence_and_frequency_penalties().expect("penalties should apply on greedy and stochastic paths");
+}
+
+fn check_presence_and_frequency_penalties() -> Result<(), TestCaseError> {
+    let contextes = TestContextes::new();
+    let logits = [10.0f32, 9.0, 8.0];
+    let ring = [0u32, 2, 0, 0];
+    let token_ids = [0u32];
+    let seeds = [42u64];
+
+    for method in [
+        SamplingMethod::Greedy {
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            min_p: None,
+            repetition_penalty: None,
+            suffix_repetition_length: Some(2),
+            presence_penalty: Some(1.5),
+            frequency_penalty: Some(0.5),
+        },
+        SamplingMethod::Stochastic {
+            temperature: Some(0.1),
+            top_k: Some(1),
+            top_p: None,
+            min_p: None,
+            repetition_penalty: None,
+            suffix_repetition_length: Some(2),
+            presence_penalty: Some(1.5),
+            frequency_penalty: Some(0.5),
+        },
+    ] {
+        for_each_context!(contextes, |context: C| {
+            let sampling = Sampling::<<C as Context>::Backend>::new(3, DataType::F32);
+            let mut command_buffer = context.create_command_buffer(None, None).unwrap();
+            let logits = command_buffer.allocate_constant_from_slice(&logits).unwrap();
+            let ring = command_buffer.allocate_constant_from_slice(&ring).unwrap();
+            let token_ids = command_buffer.allocate_constant_from_slice(&token_ids).unwrap();
+            let seeds_buffer = matches!(method, SamplingMethod::Stochastic { .. })
+                .then(|| command_buffer.allocate_constant_from_slice(&seeds).unwrap());
+            let output = sampling
+                .encode(
+                    &logits,
+                    seeds_buffer.as_ref(),
+                    None::<&<<C as Context>::Backend as Backend>::GlobalGpuBuffer>,
+                    Some(&ring),
+                    Some(&token_ids),
+                    &BatchTopology::flat(1),
+                    (0..1).into(),
+                    &method,
+                    &mut command_buffer,
+                )
+                .unwrap();
+            drop(logits);
+            drop(ring);
+            drop(token_ids);
+            drop(seeds_buffer);
+            block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
+            let sampled = block_on(context.copyout::<u32>(&output)).unwrap();
+            assert_eq!(sampled, [1], "presence/frequency penalties should lower token 0");
+            Ok::<_, TestCaseError>(SamplingTestResults(sampled))
+        })
+        .compare_results()
+        .unwrap();
+    }
+    Ok(())
+}
+
+#[uzu_test]
+fn penalties_with_empty_context_do_not_panic() {
+    check_empty_context_penalties().expect("empty penalty context should be safe");
+}
+
+fn check_empty_context_penalties() -> Result<(), TestCaseError> {
+    let contextes = TestContextes::new();
+    let logits = [4.0f32, 3.0, 2.0];
+    let method = SamplingMethod::Greedy {
+        temperature: None,
+        top_k: None,
+        top_p: None,
+        min_p: None,
+        repetition_penalty: None,
+        suffix_repetition_length: None,
+        presence_penalty: Some(1.5),
+        frequency_penalty: Some(0.5),
+    };
+    for_each_context!(contextes, |context: C| {
+        let result = do_sampling_backend::<<C as Context>::Backend, f32>(
+            context,
+            &logits,
+            None,
+            None,
+            logits.len(),
+            &method,
+            1,
+        )
+        .unwrap();
+        assert_eq!(result.0, [0]);
+        Ok::<_, TestCaseError>(result)
+    })
+    .compare_results()
+    .unwrap();
+    Ok(())
+}
+
 fn check_default_stochastic_sampling_selects_a_clear_peak_logit() -> Result<(), TestCaseError> {
     let contextes = TestContextes::new();
     let logits = [-1000.0f32, 1000.0, -1000.0];
@@ -187,6 +305,8 @@ fn check_default_stochastic_sampling_selects_a_clear_peak_logit() -> Result<(), 
         min_p: None,
         repetition_penalty: None,
         suffix_repetition_length: None,
+        presence_penalty: None,
+        frequency_penalty: None,
     };
 
     for_each_context!(contextes, |context: C| {

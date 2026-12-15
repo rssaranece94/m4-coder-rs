@@ -11,8 +11,8 @@ pub struct GenerationConfig {
     pub min_p: Option<f32>,
     pub banned_tokens: Option<Unsupported>,
     pub repetition_penalty: Option<f32>,
-    pub presence_penalty: Option<Unsupported>,
-    pub frequency_penalty: Option<Unsupported>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
     pub suffix_repetition_length: Option<u32>,
 }
 
@@ -25,6 +25,8 @@ impl GenerationConfig {
             min_p: self.min_p,
             repetition_penalty: self.repetition_penalty,
             suffix_repetition_length: self.suffix_repetition_length,
+            presence_penalty: self.presence_penalty,
+            frequency_penalty: self.frequency_penalty,
         }
     }
 }

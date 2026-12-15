@@ -89,6 +89,8 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
             min_p: generation_config.min_p.map(|value| value as f64),
             repetition_penalty: generation_config.repetition_penalty.map(|value| value as f64),
             suffix_repetition_length: generation_config.suffix_repetition_length.map(|value| value as i64),
+            presence_penalty: generation_config.presence_penalty.map(|value| value as f64),
+            frequency_penalty: generation_config.frequency_penalty.map(|value| value as f64),
         };
         let max_context_length = get_max_context_length(&model, config.context_length.clone());
 

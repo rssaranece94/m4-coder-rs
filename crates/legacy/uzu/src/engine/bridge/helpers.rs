@@ -188,8 +188,24 @@ pub fn get_sampling_method<B: Backend>(
 fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplingMethod, String> {
     match method {
         ShojiSamplingMethod::Greedy {
-            ..
-        } => Ok(UzuSamplingMethod::Greedy),
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            repetition_penalty,
+            suffix_repetition_length,
+            presence_penalty,
+            frequency_penalty,
+        } => Ok(UzuSamplingMethod::Greedy {
+            temperature: temperature.map(|value| value as f32),
+            top_k: top_k.map(|value| value as u32),
+            top_p: top_p.map(|value| value as f32),
+            min_p: min_p.map(|value| value as f32),
+            repetition_penalty: repetition_penalty.map(|value| value as f32),
+            suffix_repetition_length: suffix_repetition_length.map(|value| value as u32),
+            presence_penalty: presence_penalty.map(|value| value as f32),
+            frequency_penalty: frequency_penalty.map(|value| value as f32),
+        }),
         ShojiSamplingMethod::Stochastic {
             temperature,
             top_k,
@@ -197,6 +213,8 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
             min_p,
             repetition_penalty,
             suffix_repetition_length,
+            presence_penalty,
+            frequency_penalty,
         } => {
             if let Some(temperature) = temperature
                 && (temperature.is_nan() || *temperature <= 0.0)
@@ -233,6 +251,13 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
             if repetition_penalty.is_some() && suffix_repetition_length.is_none() {
                 return Err("repetition_penalty needs suffix_repetition_length".to_string());
             }
+            for (name, value) in [("presence_penalty", presence_penalty), ("frequency_penalty", frequency_penalty)] {
+                if let Some(value) = value
+                    && (!value.is_finite() || !(-2.0..=2.0).contains(value))
+                {
+                    return Err(format!("{name} must be between -2 and 2, got {value}"));
+                }
+            }
             Ok(UzuSamplingMethod::Stochastic {
                 temperature: temperature.map(|value| value as f32),
                 top_k: top_k.map(|value| value as u32),
@@ -240,6 +265,8 @@ fn get_custom_sampling_method(method: &ShojiSamplingMethod) -> Result<UzuSamplin
                 min_p: min_p.map(|value| value as f32),
                 repetition_penalty: repetition_penalty.map(|value| value as f32),
                 suffix_repetition_length: suffix_repetition_length.map(|value| value as u32),
+                presence_penalty: presence_penalty.map(|value| value as f32),
+                frequency_penalty: frequency_penalty.map(|value| value as f32),
             })
         },
     }
@@ -483,6 +510,8 @@ mod sampling_tests {
             min_p: None,
             repetition_penalty: None,
             suffix_repetition_length: None,
+            presence_penalty: None,
+            frequency_penalty: None,
         }
     }
 
@@ -514,6 +543,8 @@ mod sampling_tests {
             min_p: None,
             repetition_penalty,
             suffix_repetition_length,
+            presence_penalty: None,
+            frequency_penalty: None,
         }
     }
 
@@ -552,6 +583,8 @@ mod sampling_tests {
             min_p,
             repetition_penalty: None,
             suffix_repetition_length: None,
+            presence_penalty: None,
+            frequency_penalty: None,
         }
     }
 

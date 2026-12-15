@@ -346,7 +346,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     ) -> Result<Self, LanguageModelStreamError<B>> {
         let allocation_pool = model.engine.context.create_allocation_pool();
 
-        let context_ring = if let Some(suffix_repetition_length) = options.sampling_method.suffix_repetition_length() {
+        let context_ring_length = options.sampling_method.context_length();
+        let context_ring = if let Some(suffix_repetition_length) = context_ring_length {
             let mut context_ring = model
                 .engine
                 .context
@@ -611,7 +612,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &mut command_buffer,
             )
             .map_err(LanguageModelStreamError::Backend)?;
-        if let Some(length) = self.options.sampling_method.suffix_repetition_length() {
+        if let Some(length) = self.options.sampling_method.context_length() {
             self.model.context_ring_update.encode(
                 &prompt_ids,
                 self.context_ring.as_mut().unwrap(),
@@ -939,7 +940,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             )
             .map_err(LanguageModelStreamError::Backend)?;
 
-        if let Some(suffix_repetition_length) = self.options.sampling_method.suffix_repetition_length() {
+        if let Some(suffix_repetition_length) = self.options.sampling_method.context_length() {
             self.model.context_ring_update.encode(
                 &token_ids,
                 self.context_ring.as_mut().unwrap(),
@@ -1334,7 +1335,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )?;
             }
 
-            if let Some(suffix_repetition_length) = self.options.sampling_method.suffix_repetition_length() {
+            if let Some(suffix_repetition_length) = self.options.sampling_method.context_length() {
                 self.model.context_ring_update.encode(
                     &token_ids,
                     self.context_ring.as_mut().unwrap(),
@@ -1410,7 +1411,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             )?;
         }
 
-        if let Some(suffix_repetition_length) = self.options.sampling_method.suffix_repetition_length() {
+        if let Some(suffix_repetition_length) = self.options.sampling_method.context_length() {
             // TODO: This can be provided by a `verify_trie` kernel.
             let accepted_input_token_ids_const = command_buffer
                 .allocate_constant_from_slice(
@@ -1493,7 +1494,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         Self::accept_prefill(model, model_state, &batch_dim, &output.hidden_features, prefill_end, command_buffer)?;
         model_state.tokens.extend_from_slice(tokens);
 
-        if !sample && let Some(length) = options.sampling_method.suffix_repetition_length() {
+        if !sample && let Some(length) = options.sampling_method.context_length() {
             model.context_ring_update.encode(&token_ids, context_ring.unwrap(), length, row_count, command_buffer);
         }
 

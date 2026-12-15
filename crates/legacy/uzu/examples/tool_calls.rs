@@ -61,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = ChatReplyConfig {
         sampling_policy: SamplingPolicy::Custom {
-            method: SamplingMethod::Greedy {},
+            method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
         },
         ..ChatReplyConfig::default()
     };

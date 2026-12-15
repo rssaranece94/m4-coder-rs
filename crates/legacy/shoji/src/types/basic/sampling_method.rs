@@ -3,7 +3,16 @@ use serde::{Deserialize, Serialize};
 #[bindings::export(Enumeration)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SamplingMethod {
-    Greedy {},
+    Greedy {
+        temperature: Option<f64>,
+        top_k: Option<i64>,
+        top_p: Option<f64>,
+        min_p: Option<f64>,
+        repetition_penalty: Option<f64>,
+        suffix_repetition_length: Option<i64>,
+        presence_penalty: Option<f64>,
+        frequency_penalty: Option<f64>,
+    },
     Stochastic {
         temperature: Option<f64>,
         top_k: Option<i64>,
@@ -11,5 +20,7 @@ pub enum SamplingMethod {
         min_p: Option<f64>,
         repetition_penalty: Option<f64>,
         suffix_repetition_length: Option<i64>,
+        presence_penalty: Option<f64>,
+        frequency_penalty: Option<f64>,
     },
 }

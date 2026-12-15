@@ -44,7 +44,16 @@ impl<B: Backend> Sampling<B> {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum SamplingMethod {
-    Greedy,
+    Greedy {
+        temperature: Option<f32>,
+        top_k: Option<u32>,
+        top_p: Option<f32>,
+        min_p: Option<f32>,
+        repetition_penalty: Option<f32>,
+        suffix_repetition_length: Option<u32>,
+        presence_penalty: Option<f32>,
+        frequency_penalty: Option<f32>,
+    },
     Stochastic {
         temperature: Option<f32>,
         top_k: Option<u32>,
@@ -52,17 +61,64 @@ pub enum SamplingMethod {
         min_p: Option<f32>,
         repetition_penalty: Option<f32>,
         suffix_repetition_length: Option<u32>,
+        presence_penalty: Option<f32>,
+        frequency_penalty: Option<f32>,
     },
 }
 
 impl SamplingMethod {
+    pub const GREEDY: Self = Self::Greedy {
+        temperature: None,
+        top_k: None,
+        top_p: None,
+        min_p: None,
+        repetition_penalty: None,
+        suffix_repetition_length: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+    };
+
     pub fn suffix_repetition_length(&self) -> Option<u32> {
         match self {
-            SamplingMethod::Greedy => None,
+            SamplingMethod::Greedy {
+                suffix_repetition_length,
+                ..
+            } => *suffix_repetition_length,
             SamplingMethod::Stochastic {
                 suffix_repetition_length,
                 ..
             } => *suffix_repetition_length,
+        }
+    }
+
+    pub fn presence_penalty(&self) -> Option<f32> {
+        match self {
+            SamplingMethod::Greedy { presence_penalty, .. }
+            | SamplingMethod::Stochastic { presence_penalty, .. } => *presence_penalty,
+        }
+    }
+
+    pub fn frequency_penalty(&self) -> Option<f32> {
+        match self {
+            SamplingMethod::Greedy { frequency_penalty, .. }
+            | SamplingMethod::Stochastic { frequency_penalty, .. } => *frequency_penalty,
+        }
+    }
+
+    pub fn context_length(&self) -> Option<u32> {
+        self.suffix_repetition_length().or_else(|| {
+            if self.presence_penalty().is_some() || self.frequency_penalty().is_some() {
+                Some(4096)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn repetition_penalty(&self) -> Option<f32> {
+        match self {
+            SamplingMethod::Greedy { repetition_penalty, .. }
+            | SamplingMethod::Stochastic { repetition_penalty, .. } => *repetition_penalty,
         }
     }
 }
@@ -96,9 +152,18 @@ impl<B: Backend> Sampling<B> {
 
         let sampling_length = sampling_range.end - sampling_range.start;
 
-        let (is_stochastic, temperature, top_k, top_p, min_p, repetition_penalty, suffix_repetition_length) =
+        let (is_stochastic, temperature, top_k, top_p, min_p, repetition_penalty, suffix_repetition_length, presence_penalty, frequency_penalty) =
             match sampling_method {
-                SamplingMethod::Greedy => (false, None, None, None, None, None, None),
+                SamplingMethod::Greedy {
+                    temperature,
+                    top_k,
+                    top_p,
+                    min_p,
+                    repetition_penalty,
+                    suffix_repetition_length,
+                    presence_penalty,
+                    frequency_penalty,
+                } => (false, *temperature, *top_k, *top_p, *min_p, *repetition_penalty, *suffix_repetition_length, *presence_penalty, *frequency_penalty),
                 SamplingMethod::Stochastic {
                     temperature,
                     top_k,
@@ -106,7 +171,9 @@ impl<B: Backend> Sampling<B> {
                     min_p,
                     repetition_penalty,
                     suffix_repetition_length,
-                } => (true, *temperature, *top_k, *top_p, *min_p, *repetition_penalty, *suffix_repetition_length),
+                    presence_penalty,
+                    frequency_penalty,
+                } => (true, *temperature, *top_k, *top_p, *min_p, *repetition_penalty, *suffix_repetition_length, *presence_penalty, *frequency_penalty),
             };
 
         assert_eq!(is_stochastic, seeds.is_some(), "mismatch between sampling method type and seeds presence");
@@ -120,14 +187,20 @@ impl<B: Backend> Sampling<B> {
             has_min_p: min_p.is_some(),
         };
 
-        let penalized_logits = if let Some(repetition_penalty) = repetition_penalty {
-            let suffix_repetition_length =
-                suffix_repetition_length.expect("suffix_repetition_length is required for repetition_penalty");
+        let needs_penalty_context = repetition_penalty.is_some() || presence_penalty.is_some() || frequency_penalty.is_some();
+        let penalized_logits = if needs_penalty_context {
+            let suffix_repetition_length = suffix_repetition_length.unwrap_or(
+                context_ring.as_ref().map(|_| 4096).unwrap_or(0),
+            );
             let trie = if batch_dim.is_flat() {
                 None
             } else {
                 batch_dim.nodes()
             };
+
+            if suffix_repetition_length == 0 {
+                None
+            } else if let (Some(context_ring), Some(token_ids)) = (context_ring, token_ids) {
 
             let mut logits_copy = command_buffer.allocate_scratch(logits.size())?;
             let copy_size = self.vocab_size as usize * sampling_length as usize * self.data_type.size_in_bytes();
@@ -141,17 +214,22 @@ impl<B: Backend> Sampling<B> {
             repetition_penalty_kernel.encode(
                 logits,
                 &mut logits_copy,
-                context_ring.expect("context_ring is required for repetition_penalty"),
-                token_ids.expect("token_ids is required for repetition_penalty"),
+                context_ring,
+                token_ids,
                 trie,
-                repetition_penalty,
+                repetition_penalty.unwrap_or(1.0),
                 suffix_repetition_length,
                 self.vocab_size,
                 sampling_range.start,
                 sampling_length,
+                presence_penalty.unwrap_or(0.0),
+                frequency_penalty.unwrap_or(0.0),
                 command_buffer,
             );
             Some(logits_copy)
+            } else {
+                None
+            }
         } else {
             None
         };

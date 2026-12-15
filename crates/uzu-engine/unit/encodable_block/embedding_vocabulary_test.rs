@@ -138,13 +138,13 @@ fn check_order<B: Backend>(tied: bool) {
     let zeros = create_buffer_with_data::<B, _>(&context, &[0.0f32; DIM as usize]);
     let ties = embedding.encode_readout(&zeros, 1, VOCAB, none, true, &mut cb).unwrap();
     let tied_winner = sample
-        .encode(&ties, none, none, none, none, &BatchTopology::flat(1), (0..1).into(), &SamplingMethod::Greedy, &mut cb)
+        .encode(&ties, none, none, none, none, &BatchTopology::flat(1), (0..1).into(), &SamplingMethod::GREEDY, &mut cb)
         .unwrap();
     let topology = BatchTopology::flat(2);
     // Only allow official tokens 0 and 1 in each row. Their packed rows are 21 and 22.
     let mask = create_buffer_with_data::<B, _>(&context, &[3u32, 0, 3, 0]);
     let masked = sample
-        .encode(&full, none, Some(&mask), none, none, &topology, (0..2).into(), &SamplingMethod::Greedy, &mut cb)
+        .encode(&full, none, Some(&mask), none, none, &topology, (0..2).into(), &SamplingMethod::GREEDY, &mut cb)
         .unwrap();
     // With top-k = 1, penalizing the max positive logit moves the winner from token 42 to 41.
     let seeds = create_buffer_with_data::<B, _>(&context, &[1u64]);
@@ -157,6 +157,8 @@ fn check_order<B: Backend>(tied: bool) {
         min_p: None,
         repetition_penalty: Some(2.0),
         suffix_repetition_length: Some(1),
+        presence_penalty: None,
+        frequency_penalty: None,
     };
     let penalized = sample
         .encode(
