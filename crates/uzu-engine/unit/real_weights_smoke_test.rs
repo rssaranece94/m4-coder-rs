@@ -872,6 +872,8 @@ fn gate5_dual_model_coresident_soak_test() {
         skip_or_fail("gate5_soak", "local /Users/Shared/ollama manifests not present");
         return;
     }
+    // Loads Qwen4 + LFM3 (~40 GiB wired): never overlap with another real-weight test.
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     use crate::engine::{
         language_model::grammar::{Grammar, GrammarConfig, grammar_cache_stats},
