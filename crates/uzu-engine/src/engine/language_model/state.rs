@@ -9,6 +9,7 @@ use crate::{
         transformer::{TransformerSnapshot, TransformerState},
     },
     engine::language_model::LanguageModel,
+    speculators::prompt_lookup::PromptLookup,
 };
 
 /// CPU-side snapshot of a [`LanguageModelState`].
@@ -26,6 +27,10 @@ pub struct LanguageModelState<B: Backend> {
     pub(super) transformer_state: TransformerState<B>,
     pub(super) speculator_state: Option<DFlashState<B>>,
     pub(super) max_context_length: Option<u32>,
+    /// Prompt-lookup index. Lives with the session so it persists across requests (its `sync` handles prefix-cache
+    /// rewinds and truncation) instead of being rebuilt on every request. Allocated lazily, only when prompt lookup
+    /// is enabled and a speculator exists.
+    pub(super) prompt_lookup: Option<PromptLookup>,
 }
 
 impl<B: Backend> LanguageModelState<B> {
@@ -151,6 +156,7 @@ impl<B: Backend> LanguageModel<B> {
             transformer_state,
             speculator_state,
             max_context_length,
+            prompt_lookup: None,
         })
     }
 }

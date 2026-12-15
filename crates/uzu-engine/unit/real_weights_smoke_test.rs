@@ -1518,6 +1518,305 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
     });
 }
 
+/// Fixed source file (~1.5k tokens) that the gate7 copy prompt asks the model to reproduce with one rename.
+const GATE7_SOURCE: &str = r#"use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Account {
+    pub id: u64,
+    pub owner: String,
+    pub balance_cents: i64,
+    pub history: Vec<Transaction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Transaction {
+    Deposit { amount_cents: i64 },
+    Withdrawal { amount_cents: i64 },
+    Transfer { to: u64, amount_cents: i64 },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LedgerError {
+    UnknownAccount(u64),
+    InsufficientFunds { needed_cents: i64, available_cents: i64 },
+    InvalidAmount(i64),
+}
+
+#[derive(Default)]
+pub struct Ledger {
+    accounts: HashMap<u64, Account>,
+    next_id: u64,
+}
+
+impl Ledger {
+    pub fn new() -> Self {
+        Self {
+            accounts: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn open_account(&mut self, owner: &str) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.accounts.insert(
+            id,
+            Account {
+                id,
+                owner: owner.to_string(),
+                balance_cents: 0,
+                history: Vec::new(),
+            },
+        );
+        id
+    }
+
+    pub fn deposit(&mut self, id: u64, amount_cents: i64) -> Result<i64, LedgerError> {
+        if amount_cents <= 0 {
+            return Err(LedgerError::InvalidAmount(amount_cents));
+        }
+        let account = self.accounts.get_mut(&id).ok_or(LedgerError::UnknownAccount(id))?;
+        account.balance_cents += amount_cents;
+        account.history.push(Transaction::Deposit { amount_cents });
+        Ok(account.balance_cents)
+    }
+
+    pub fn withdraw(&mut self, id: u64, amount_cents: i64) -> Result<i64, LedgerError> {
+        if amount_cents <= 0 {
+            return Err(LedgerError::InvalidAmount(amount_cents));
+        }
+        let account = self.accounts.get_mut(&id).ok_or(LedgerError::UnknownAccount(id))?;
+        if account.balance_cents < amount_cents {
+            return Err(LedgerError::InsufficientFunds {
+                needed_cents: amount_cents,
+                available_cents: account.balance_cents,
+            });
+        }
+        account.balance_cents -= amount_cents;
+        account.history.push(Transaction::Withdrawal { amount_cents });
+        Ok(account.balance_cents)
+    }
+
+    pub fn transfer(&mut self, from: u64, to: u64, amount_cents: i64) -> Result<(), LedgerError> {
+        if amount_cents <= 0 {
+            return Err(LedgerError::InvalidAmount(amount_cents));
+        }
+        if !self.accounts.contains_key(&to) {
+            return Err(LedgerError::UnknownAccount(to));
+        }
+        let source = self.accounts.get_mut(&from).ok_or(LedgerError::UnknownAccount(from))?;
+        if source.balance_cents < amount_cents {
+            return Err(LedgerError::InsufficientFunds {
+                needed_cents: amount_cents,
+                available_cents: source.balance_cents,
+            });
+        }
+        source.balance_cents -= amount_cents;
+        source.history.push(Transaction::Transfer { to, amount_cents });
+        let target = self.accounts.get_mut(&to).ok_or(LedgerError::UnknownAccount(to))?;
+        target.balance_cents += amount_cents;
+        target.history.push(Transaction::Deposit { amount_cents });
+        Ok(())
+    }
+
+    pub fn balance(&self, id: u64) -> Result<i64, LedgerError> {
+        self.accounts.get(&id).map(|account| account.balance_cents).ok_or(LedgerError::UnknownAccount(id))
+    }
+}
+"#;
+
+/// The same non-copy coding prompt gate6b uses: lookup should find (almost) nothing to copy here.
+const GATE7_CODING_PROMPT: &str = "<|im_start|>system\nYou are a helpful coding assistant. Output concise, idiomatic Rust code.<|im_end|>\n<|im_start|>user\nImplement `pub fn binary_search(nums: &[i32], target: i32) -> Option<usize>` in Rust.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n";
+
+/// Restores the process-global prompt-lookup setting when dropped, also while unwinding from a failed assert.
+struct PromptLookupRestore(crate::engine::prompt_lookup_config::PromptLookupConfig);
+
+impl Drop for PromptLookupRestore {
+    fn drop(&mut self) {
+        crate::engine::prompt_lookup_config::set_prompt_lookup_config(self.0);
+    }
+}
+
+fn gate7_set_lookup(enabled: bool) {
+    let current = crate::engine::prompt_lookup_config::prompt_lookup_config();
+    crate::engine::prompt_lookup_config::set_prompt_lookup_config(
+        crate::engine::prompt_lookup_config::PromptLookupConfig {
+            enabled,
+            ..current
+        },
+    );
+}
+
+/// Decodes up to `max_tokens` from `prompt_ids` on a fresh state (fixed seed 42). Returns the tokens, the stream
+/// metrics and the decode wall time (excluding the prefill + first token). The prompt-lookup setting is read when
+/// the stream is created.
+async fn gate7_decode(
+    model: &crate::engine::language_model::LanguageModel<Metal>,
+    prompt_ids: &[u64],
+    max_tokens: usize,
+    sampling_method: crate::encodable_block::sampling::SamplingMethod,
+) -> (Vec<u64>, shoji::traits::backend::chat_token::TokenStreamMetrics, f64) {
+    let mut state = model.create_empty_state(Some(4096), 42).expect("gate7 state");
+    let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+        sampling_method,
+        timestamps: None,
+        grammar: None,
+        max_thinking_tokens: None,
+        anchor_c0_tokens: None,
+    };
+    let mut stream = model
+        .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_ids)], &mut state, options)
+        .expect("gate7 stream");
+    let mut tokens = Vec::with_capacity(max_tokens);
+    let first = stream.generate().await.expect("gate7 first token");
+    tokens.extend(first);
+    let started = Instant::now();
+    while tokens.len() < max_tokens {
+        match stream.generate().await.expect("gate7 token") {
+            Some(token) => tokens.push(token),
+            None => break,
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let metrics = stream.metrics().clone();
+    stream.close().await.expect("gate7 close");
+    (tokens, metrics, elapsed)
+}
+
+fn gate7_report(
+    label: &str,
+    run: &(Vec<u64>, shoji::traits::backend::chat_token::TokenStreamMetrics, f64),
+) -> f64 {
+    let (tokens, metrics, secs) = run;
+    let tok_per_s = tokens.len().saturating_sub(1) as f64 / secs;
+    eprintln!(
+        "[gate7] {label}: {} tok in {secs:.3}s = {tok_per_s:.2} tok/s, passes={} tok/pass={:.2}, lookup_passes={} proposed={} accepted={}",
+        tokens.len(),
+        metrics.num_decode_forward_passes,
+        metrics.num_tokens_returned as f64 / metrics.num_decode_forward_passes.max(1) as f64,
+        metrics.num_lookup_passes,
+        metrics.num_lookup_tokens_proposed,
+        metrics.num_lookup_tokens_accepted,
+    );
+    tok_per_s
+}
+
+/// Hardware correctness + speed gate for the prompt-lookup (copy-from-context) drafter, to be run on the M4 Pro:
+/// `cargo test -p uzu-engine --release --lib gate7_prompt_lookup -- --nocapture`.
+///
+/// Correctness (always asserted): the verifier emits the target's own samples, so output must be identical with
+/// lookup off and on, for greedy decode AND for stochastic decode with the same seed, on a copy task.
+/// Speed (printed; asserted only with `UZU_GATE7_REQUIRE_SPEEDUP=1`): copy task and the non-copy gate6b coding
+/// prompt, on vs off; lookup must not be slower than 0.95x on either.
+#[uzu_test]
+fn gate7_prompt_lookup_greedy_parity_and_speed() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !Path::new(QWEN4_MANIFEST).exists() || !Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
+        skip_or_fail("gate7", "qwen4 base or dflash2 Ollama manifest not present");
+        return;
+    }
+    // Process-global setting: restored on every exit path, including a failed assert below.
+    let _restore = PromptLookupRestore(crate::engine::prompt_lookup_config::prompt_lookup_config());
+    let require_speedup = std::env::var("UZU_GATE7_REQUIRE_SPEEDUP").as_deref() == Ok("1");
+
+    let copy_prompt = format!(
+        "<|im_start|>system\nYou are a precise coding assistant. Output only code.<|im_end|>\n<|im_start|>user\n\
+         Here is a Rust file:\n\n```rust\n{GATE7_SOURCE}\n```\n\nRewrite the file exactly as it is, but rename the struct \
+         `Ledger` to `Bank`. Output the whole file.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n"
+    );
+    const MAX_TOKENS: usize = 256;
+    let stochastic = crate::encodable_block::sampling::SamplingMethod::Stochastic {
+        temperature: Some(0.7),
+        top_k: None,
+        top_p: None,
+        min_p: None,
+        repetition_penalty: None,
+        suffix_repetition_length: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+    };
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let model = engine
+            .load_language_model_with_drafter(Path::new(QWEN4_MANIFEST), Some(Path::new(QWEN4_DFLASH2_MANIFEST)))
+            .await
+            .expect("load Qwen4 + DFlash2");
+        let encode = |text: &str| -> Vec<u64> {
+            model.tokenizer().encode(text, false).expect("encode").get_ids().iter().map(|&id| id as u64).collect()
+        };
+        let copy_ids = encode(&copy_prompt);
+        let coding_ids = encode(GATE7_CODING_PROMPT);
+        eprintln!("[gate7] copy prompt tokens: {}, coding prompt tokens: {}", copy_ids.len(), coding_ids.len());
+        let greedy = || crate::encodable_block::sampling::SamplingMethod::GREEDY;
+
+        // Warm-up (shader compilation, caches), once per prompt, so no timed run pays for it.
+        gate7_set_lookup(false);
+        let _ = gate7_decode(&model, &copy_ids, 16, greedy()).await;
+        let _ = gate7_decode(&model, &coding_ids, 16, greedy()).await;
+
+        // Alternating order (off, on, on, off) cancels warm-cache / thermal drift between the two modes.
+        let mut copy_runs: Vec<(bool, _)> = Vec::new();
+        for enabled in [false, true, true, false] {
+            gate7_set_lookup(enabled);
+            copy_runs.push((enabled, gate7_decode(&model, &copy_ids, MAX_TOKENS, greedy()).await));
+        }
+        let mut speeds = [Vec::new(), Vec::new()];
+        for (enabled, run) in &copy_runs {
+            speeds[usize::from(*enabled)].push(gate7_report(if *enabled { "copy greedy on " } else { "copy greedy off" }, run));
+        }
+        let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+        let (copy_off_tps, copy_on_tps) = (mean(&speeds[0]), mean(&speeds[1]));
+        eprintln!("[gate7] copy greedy mean tok/s: off={copy_off_tps:.2} on={copy_on_tps:.2} ({:.2}x)", copy_on_tps / copy_off_tps);
+
+        let reference = &copy_runs[0].1;
+        assert_eq!(reference.1.num_lookup_passes, 0, "lookup must not run when disabled");
+        for (enabled, run) in &copy_runs {
+            let matched = reference.0.iter().zip(&run.0).take_while(|(a, b)| a == b).count();
+            assert_eq!(
+                run.0, reference.0,
+                "prompt lookup (enabled={enabled}) changed greedy output (first {matched} of {} tokens match)",
+                reference.0.len()
+            );
+            if !*enabled {
+                assert_eq!(run.1.num_lookup_passes, 0, "lookup ran while disabled");
+            }
+        }
+        let on_run = &copy_runs.iter().find(|(enabled, _)| *enabled).unwrap().1;
+        assert!(on_run.1.num_lookup_passes > 0, "lookup never triggered on a copy task: the gate proves nothing");
+
+        // Stochastic, same seed: the verifier's per-position seeds make the result independent of the drafter.
+        gate7_set_lookup(false);
+        let stochastic_off = gate7_decode(&model, &copy_ids, MAX_TOKENS, stochastic.clone()).await;
+        gate7_set_lookup(true);
+        let stochastic_on = gate7_decode(&model, &copy_ids, MAX_TOKENS, stochastic.clone()).await;
+        gate7_report("copy stochastic off", &stochastic_off);
+        gate7_report("copy stochastic on ", &stochastic_on);
+        assert_eq!(stochastic_on.0, stochastic_off.0, "prompt lookup changed same-seed stochastic output");
+
+        // Non-copy prompt: lookup should rarely trigger and must not slow decode down.
+        let mut coding = [Vec::new(), Vec::new()];
+        for enabled in [false, true, true, false] {
+            gate7_set_lookup(enabled);
+            let run = gate7_decode(&model, &coding_ids, MAX_TOKENS, greedy()).await;
+            coding[usize::from(enabled)].push((gate7_report(if enabled { "coding greedy on " } else { "coding greedy off" }, &run), run.0));
+        }
+        let coding_off_tps = mean(&coding[0].iter().map(|(tps, _)| *tps).collect::<Vec<_>>());
+        let coding_on_tps = mean(&coding[1].iter().map(|(tps, _)| *tps).collect::<Vec<_>>());
+        eprintln!("[gate7] coding greedy mean tok/s: off={coding_off_tps:.2} on={coding_on_tps:.2} ({:.2}x)", coding_on_tps / coding_off_tps);
+        for (_, tokens) in coding.iter().flatten() {
+            assert_eq!(tokens, &coding[0][0].1, "prompt lookup changed greedy output on the coding prompt");
+        }
+
+        if require_speedup {
+            assert!(copy_on_tps >= copy_off_tps * 0.95, "lookup slower on the copy task: {copy_on_tps:.2} vs {copy_off_tps:.2}");
+            assert!(coding_on_tps >= coding_off_tps * 0.95, "lookup slower on the coding prompt: {coding_on_tps:.2} vs {coding_off_tps:.2}");
+        }
+    });
+}
+
 #[uzu_test]
 fn gate6b_standalone_mtp_drafter_flag_test() {
     if !Path::new(QWEN4_MANIFEST).exists() {

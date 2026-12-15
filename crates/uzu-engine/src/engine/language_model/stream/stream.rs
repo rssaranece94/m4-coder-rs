@@ -25,14 +25,20 @@ use crate::{
         sampling::SamplingMethod,
         vision::model::VisionEncodeError,
     },
-    engine::language_model::{
-        LanguageModel,
-        grammar::Grammar,
-        state::LanguageModelState,
-        stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
+    engine::{
+        language_model::{
+            LanguageModel,
+            grammar::Grammar,
+            state::LanguageModelState,
+            stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
+        },
+        prompt_lookup_config::prompt_lookup_config,
+        radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
     },
-    engine::radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
-    speculators::dflash_tfm::TreeDraft,
+    speculators::{
+        dflash_tfm::{DFlashTfmTreeShape, TreeDraft},
+        prompt_lookup::{LookupGate, PromptLookup, build_chain},
+    },
     trie,
     utils::{
         size_for_shape::size_for_shape,
@@ -174,8 +180,32 @@ struct StreamEnqueuer<'a, B: Backend> {
     context_ring: Option<B::GlobalGpuBuffer>,
     metrics: TokenStreamMetrics,
     propose_trie: bool,
+    /// Prompt-lookup gate. `Some` only when lookup is enabled process-wide AND a DFlash speculator is loaded;
+    /// `None` keeps the decode path identical to before. The index itself lives in
+    /// `LanguageModelState::prompt_lookup` so it persists across requests.
+    lookup_gate: Option<LookupGate>,
     thinking_guard: Option<ThinkingGuard>,
     prefix_coordinator: Option<&'a mut HybridPrefixCoordinator<B>>,
+}
+
+/// A draft chain built by the prompt-lookup drafter and uploaded in place of a DFlash tree.
+struct LookupPass<B: Backend> {
+    topology: BatchTopology<B>,
+    token_ids: B::GlobalGpuBuffer,
+    seeds: Option<B::GlobalGpuBuffer>,
+    /// The CPU copy of the trie, so the downstream code never needs `copyout_trie` for this pass.
+    trie_cpu: (Vec<TrieNodeGpu>, Vec<u32>),
+    /// Draft tokens in the chain, excluding the root.
+    draft_len: usize,
+}
+
+fn upload<B: Backend, T: bytemuck::NoUninit + bytemuck::AnyBitPattern>(
+    context: &B::Context,
+    values: &[T],
+) -> Result<B::GlobalGpuBuffer, B::Error> {
+    let mut staging = context.create_buffer_cpu_gpu(size_of_val(values))?;
+    staging.copyin(values);
+    staging.handoff()
 }
 
 enum GenerationJob<B: Backend> {
@@ -190,6 +220,8 @@ enum GenerationJob<B: Backend> {
         hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
         pendings: Box<[<<B as Backend>::CommandBuffer as CommandBuffer>::Pending]>,
+        /// Draft tokens (excluding the root) when this pass was drafted by prompt lookup, else 0.
+        lookup_draft_len: usize,
     },
     Resolved(ResolvedJob<B>),
     Invalid,
@@ -205,6 +237,10 @@ struct ResolvedJob<B: Backend> {
     capture_span: Option<CaptureMatcherSpan>,
     /// Set once `output_tokens` were fed to the `ThinkingGuard`, so the job is never counted twice.
     guard_observed: bool,
+    /// Prompt-lookup draft tokens this pass carried (0 if none).
+    lookup_draft_len: usize,
+    /// Set once this pass was counted in the lookup metrics / gate EWMAs, so it is never counted twice.
+    gate_observed: bool,
 }
 
 impl<B: Backend> ResolvedJob<B> {
@@ -269,6 +305,7 @@ impl<B: Backend> GenerationJob<B> {
                 hidden_features,
                 capture_span,
                 pendings,
+                lookup_draft_len,
             } => {
                 let _span = CpuSpan::start(timestamps, "resolve");
                 for pending in pendings {
@@ -313,6 +350,8 @@ impl<B: Backend> GenerationJob<B> {
                     accepted_indices_and_input_tokens,
                     capture_span,
                     guard_observed: false,
+                    lookup_draft_len,
+                    gate_observed: false,
                 }
             },
             GenerationJob::Resolved(resolved) => resolved,
@@ -404,6 +443,59 @@ fn prefill_token_chunks(
         .collect()
 }
 
+/// Asks the prompt-lookup drafter for a chain continuing `root` (the previous pass's sampled token) and, if it
+/// finds one, builds the padded chain trie on the CPU and uploads it. `None` means "run DFlash as usual".
+fn lookup_pass<B: Backend>(
+    lookup: &mut PromptLookup,
+    gate: &mut LookupGate,
+    tokens: &[u64],
+    sampling_method: &SamplingMethod,
+    prng_seed: u64,
+    context: &B::Context,
+    root: u32,
+    shape: &DFlashTfmTreeShape,
+    context_length: u32,
+) -> Result<Option<LookupPass<B>>, LanguageModelStreamError<B>> {
+    // The drafter's context must end with the root. It does when every token of the previous pass was emitted
+    // (the normal case); anything else (e.g. the final `close()` pass) just falls back to DFlash.
+    if tokens.last().copied() != Some(root as u64) {
+        return Ok(None);
+    }
+    let budget = shape.tree_budget as usize;
+    if budget < 2 {
+        return Ok(None);
+    }
+    // Row `d` of the chain is at depth `d`: honour both the batch size and the shape's depth limit (which
+    // shrinks near the end of the context window).
+    let max_draft = (budget - 1).min(shape.max_tree_depth as usize);
+    let Some((draft, match_len)) = lookup.propose_match(tokens, max_draft) else {
+        return Ok(None);
+    };
+    // Match-quality and adaptive gates: lookup must never be expected to lose to the DFlash tree.
+    if !gate.should_use(match_len, draft.len()) {
+        return Ok(None);
+    }
+
+    let stochastic = matches!(sampling_method, SamplingMethod::Stochastic { .. });
+    let (nodes, token_ids, seeds) = build_chain(root as u64, &draft, budget, prng_seed, context_length, stochastic);
+    let nodes_buffer = upload::<B, _>(context, &nodes).map_err(LanguageModelStreamError::Backend)?;
+    let token_buffer = upload::<B, _>(context, &token_ids).map_err(LanguageModelStreamError::Backend)?;
+    let seeds_buffer = seeds
+        .as_deref()
+        .map(|seeds| upload::<B, _>(context, seeds))
+        .transpose()
+        .map_err(LanguageModelStreamError::Backend)?;
+
+    Ok(Some(LookupPass {
+        // A chain is "flat", like DFlash's argmax chain.
+        topology: BatchTopology::trie(nodes_buffer, budget as u32, true),
+        token_ids: token_buffer,
+        seeds: seeds_buffer,
+        trie_cpu: (nodes, token_ids),
+        draft_len: draft.len().min(budget - 1),
+    }))
+}
+
 impl<'a, B: Backend> StreamEnqueuer<'a, B> {
     fn new(
         model: &'a LanguageModel<B>,
@@ -444,6 +536,21 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .max_thinking_tokens
             .and_then(|limit| ThinkingGuard::for_model(limit, model.tokenizer(), model.vocab_size));
 
+        // Only with a DFlash speculator: the lookup chain replaces its draft on passes where it finds a match.
+        let config = prompt_lookup_config();
+        let lookup_gate = if model.speculator.is_some() && config.enabled {
+            let config = config.sanitized();
+            // Keep the session's index across requests; rebuild it only if the tuning changed.
+            if model_state.prompt_lookup.as_ref().is_none_or(|lookup| *lookup.config() != config) {
+                model_state.prompt_lookup = Some(PromptLookup::new(config));
+            }
+            Some(LookupGate::new(&config))
+        } else {
+            // Disabled: release any index left from an earlier enabled request.
+            model_state.prompt_lookup = None;
+            None
+        };
+
         Ok(StreamEnqueuer {
             model,
             model_state,
@@ -452,6 +559,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             context_ring,
             metrics,
             propose_trie: true,
+            lookup_gate,
             thinking_guard,
             prefix_coordinator,
         })
@@ -735,6 +843,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             hidden_features: Box::new([]),
             capture_span: None,
             pendings: vec![pending].into_boxed_slice(),
+            lookup_draft_len: 0,
         }))
     }
 
@@ -748,9 +857,29 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if let Some(guard) = self.thinking_guard.as_mut() {
             resolved.observe_with(guard);
         }
-        let GenerationJob::Resolved(resolved) = job else {
+        let GenerationJob::Resolved(mut resolved) = job else {
             unreachable!()
         };
+
+        // Feed the lookup metrics and the adaptive gate once per pass (the job can pass through here again).
+        if !resolved.gate_observed {
+            resolved.gate_observed = true;
+            let emitted = resolved.output_tokens.len();
+            if resolved.lookup_draft_len > 0 {
+                // Accepted-in-pass: the path is the root plus the accepted draft tokens and ends with the target's
+                // bonus sample, so accepted draft tokens = `path - 1`. Counted when the pass resolves, even if the
+                // consumer stops before emitting all of them.
+                self.metrics.num_lookup_tokens_accepted += emitted.saturating_sub(1);
+                if let Some(gate) = self.lookup_gate.as_mut() {
+                    gate.observe_lookup(emitted);
+                }
+            } else if !resolved.batch_dim.full_accept()
+                && let Some(gate) = self.lookup_gate.as_mut()
+            {
+                // A DFlash tree pass: the baseline lookup has to beat.
+                gate.observe_dflash(emitted);
+            }
+        }
 
         Ok(resolved)
     }
@@ -1047,6 +1176,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         pendings.push(command_buffer.end_encoding().submit());
 
+        // Index the prompt for prompt lookup while the GPU runs the prefill (incremental: only new tokens).
+        if self.lookup_gate.is_some()
+            && let Some(lookup) = self.model_state.prompt_lookup.as_mut()
+        {
+            lookup.sync_tokens(&self.model_state.tokens);
+        }
+
         Ok(GenerationJob::Pending {
             output_norm,
             output_tokens: output_token,
@@ -1058,6 +1194,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             hidden_features: decoder_output.hidden_features,
             capture_span: None,
             pendings: pendings.into_boxed_slice(),
+            lookup_draft_len: 0,
         })
     }
 
@@ -1081,6 +1218,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut cpu_token = None;
         let mut trie_cpu = None;
         let mut tree_draft = None;
+        let mut lookup_draft_len = 0;
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
@@ -1119,33 +1257,61 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
             };
 
-            let mut draft = speculator.encode_draft(
-                self.model_state.speculator_state.as_mut().unwrap(),
-                target_output_token,
-                self.model.decoder.embedding(),
-                &shape,
-                &mut command_buffer,
-            )?;
+            // Prompt lookup (opt-in): when the recent tokens repeat an earlier span of the context, propose the
+            // span's continuation as a chain INSTEAD of running the DFlash draft for this pass. Needs the root
+            // (previous sampled token) on the CPU, which is only already the case after a trie job resolved
+            // (`cpu_token`); otherwise it is skipped rather than adding a CPU bubble.
+            let lookup_pass = match (self.lookup_gate.as_mut(), self.model_state.prompt_lookup.as_mut(), cpu_token) {
+                (Some(gate), Some(lookup), Some(root)) => lookup_pass::<B>(
+                    lookup,
+                    gate,
+                    &self.model_state.tokens,
+                    &self.options.sampling_method,
+                    self.model_state.prng.seed(),
+                    &self.model.engine.context,
+                    root,
+                    &shape,
+                    context_length,
+                )?,
+                _ => None,
+            };
+            if let Some(lookup) = lookup_pass {
+                // Everything downstream (verify, grammar, n-gram reads, accept, `encode_accept` of the speculator
+                // from the target's hidden features) works on any trie; DFlash is simply not drafted this pass.
+                lookup_draft_len = lookup.draft_len;
+                self.metrics.num_lookup_passes += 1;
+                self.metrics.num_lookup_tokens_proposed += lookup.draft_len;
+                trie_cpu = Some(lookup.trie_cpu);
+                (lookup.topology, lookup.token_ids, lookup.seeds, None)
+            } else {
+                let mut draft = speculator.encode_draft(
+                    self.model_state.speculator_state.as_mut().unwrap(),
+                    target_output_token,
+                    self.model.decoder.embedding(),
+                    &shape,
+                    &mut command_buffer,
+                )?;
 
-            let draft_pending = command_buffer.end_encoding().submit();
-            command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
+                let draft_pending = command_buffer.end_encoding().submit();
+                command_buffer = self.start_recording(&format!("decode {round} (tree)"))?;
 
-            let proposal = speculator.propose_tree(
-                &mut draft,
-                target_output_norm,
-                target_output_token,
-                self.model.decoder.embedding(),
-                shape,
-                &self.options.sampling_method,
-                &self.model_state.prng,
-                &mut command_buffer,
-            )?;
+                let proposal = speculator.propose_tree(
+                    &mut draft,
+                    target_output_norm,
+                    target_output_token,
+                    self.model.decoder.embedding(),
+                    shape,
+                    &self.options.sampling_method,
+                    &self.model_state.prng,
+                    &mut command_buffer,
+                )?;
 
-            tree_draft = Some(draft);
-            let trie_pending = command_buffer.end_encoding().submit();
-            command_buffer = self.start_recording(&format!("decode {round} (forward pass)"))?;
+                tree_draft = Some(draft);
+                let trie_pending = command_buffer.end_encoding().submit();
+                command_buffer = self.start_recording(&format!("decode {round} (forward pass)"))?;
 
-            (proposal.topology, proposal.token_ids, proposal.seeds, Some([draft_pending, trie_pending]))
+                (proposal.topology, proposal.token_ids, proposal.seeds, Some([draft_pending, trie_pending]))
+            }
         } else {
             let batch_dim = BatchTopology::flat(1);
             let context = command_buffer.context();
@@ -1465,6 +1631,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             hidden_features: decoder_output.hidden_features,
             capture_span,
             pendings: pendings.into_boxed_slice(),
+            lookup_draft_len,
         };
 
         // Return results
