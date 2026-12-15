@@ -58,4 +58,11 @@ pub trait Context: Sized + Send + Sync {
     ) -> Result<<Self::Backend as Backend>::CaptureSpan, <Self::Backend as Backend>::Error>;
 
     fn device_capabilities(&self) -> DeviceCapabilities;
+
+    /// Whether building an MoE layer repacks the routed/shared expert weights into a second
+    /// buffer (transient, next to the originals). Used only for load-time memory accounting.
+    /// Defaults to `false`; the Metal context returns `supports_mxu`.
+    fn repacks_moe_experts(&self) -> bool {
+        false
+    }
 }

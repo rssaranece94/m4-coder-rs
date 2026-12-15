@@ -270,4 +270,6 @@ impl Context for MetalContext {
         }
         capabilities
     }
+
+    fn repacks_moe_experts(&self) -> bool { self.supports_mxu }
 }

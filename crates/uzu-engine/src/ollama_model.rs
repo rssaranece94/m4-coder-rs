@@ -2036,6 +2036,14 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
     };
 
     let data_type = DataType::BF16;
+    // Holds the peak transient MoE repack bytes until the decoder is built (released on error too).
+    let moe_load_transient = crate::engine::moe_load_transient::MoeLoadTransientReservation::reserve_for_decoder(
+        engine.governor(),
+        &manifest_path.display().to_string(),
+        &config.decoder_config,
+        crate::backends::common::Context::repacks_moe_experts(engine.context().as_ref()),
+    )
+    .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
     let decoder = Decoder::new(
         data_type,
         &config.decoder_config,
@@ -2045,6 +2053,7 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         engine.context().as_ref(),
     )
     .await?;
+    drop(moe_load_transient);
 
     let speculator = match drafter_source {
         DrafterSource::VirtualDFlash2(cfg, shape) => Some(

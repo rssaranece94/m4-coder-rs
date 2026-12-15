@@ -222,6 +222,15 @@ impl<B: Backend> Engine<B> {
 
         let data_type = DataType::BF16;
 
+        // Holds the peak transient MoE repack bytes until the decoder is built (released on error too).
+        let moe_load_transient =
+            crate::engine::moe_load_transient::MoeLoadTransientReservation::reserve_for_decoder(
+                &self.governor,
+                &model_path.display().to_string(),
+                &config.decoder_config,
+                self.context.repacks_moe_experts(),
+            )
+            .map_err(|e| EngineLoadLanguageModelError::IO(io::Error::other(e.to_string())))?;
         let decoder = Decoder::new(
             data_type,
             &config.decoder_config,
@@ -231,6 +240,7 @@ impl<B: Backend> Engine<B> {
             self.context.as_ref(),
         )
         .await?;
+        drop(moe_load_transient);
 
         assert!(
             resolved_speculator.is_none() || decoder.speculation_supported(),
