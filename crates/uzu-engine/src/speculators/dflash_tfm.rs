@@ -71,12 +71,106 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     ConfidenceHead(#[from] ConfidenceHeadError<B>),
     #[error("invalid DFlash candidate selector: {0}")]
     InvalidCandidateSelector(String),
+    #[error("unsupported speculator for the DFlash TFM loader: {0}")]
+    UnsupportedSpeculator(String),
+    #[error("invalid tree shape: {0}")]
+    InvalidTreeShape(String),
+}
+
+/// Checks a tree shape that needs no model state, so decode never has to panic on it.
+fn validate_tree_shape(shape: &DFlashTfmTreeShape) -> Result<(), String> {
+    if shape.tree_budget < 2 {
+        return Err(format!("tree_budget {} needs at least a root and one draft token (>= 2)", shape.tree_budget));
+    }
+    Ok(())
+}
+
+/// Checks a tree shape against the components the loaded speculator actually has.
+fn validate_shape_components(
+    shape: &DFlashTfmTreeShape,
+    has_weaver: bool,
+) -> Result<(), String> {
+    validate_tree_shape(shape)?;
+    if matches!(shape.construction_method, DFlashTfmTreeConstructionMethod::Weaver { .. }) && !has_weaver {
+        return Err("Weaver tree construction requires a speculator with weaver weights".to_string());
+    }
+    Ok(())
+}
+
+/// Checks `shape` against the draft block size and the weaver's depth, returning the number of draft rows it uses.
+/// Pure so it can run at load time as well as on every decode.
+fn validate_shape_bounds(
+    shape: &DFlashTfmTreeShape,
+    block_size: u32,
+    weaver_max_depth: Option<u32>,
+) -> Result<u32, String> {
+    validate_tree_shape(shape)?;
+
+    let dflash_depth = shape.dflash_depth_override.unwrap_or(block_size);
+    if !(2..=block_size).contains(&dflash_depth) {
+        return Err(format!("dflash depth {dflash_depth} is outside 2..={block_size}"));
+    }
+
+    match &shape.construction_method {
+        DFlashTfmTreeConstructionMethod::Argmax | DFlashTfmTreeConstructionMethod::CandidateSelector => {
+            if shape.tree_budget > dflash_depth {
+                return Err(format!(
+                    "argmax chain of {} nodes needs {} draft rows, dflash depth is {}",
+                    shape.tree_budget,
+                    shape.tree_budget - 1,
+                    dflash_depth
+                ));
+            }
+        },
+        DFlashTfmTreeConstructionMethod::Weaver {
+            ..
+        } => {
+            let weaver_max_depth =
+                weaver_max_depth.ok_or("weaver tree construction requires a speculator with weaver weights")?;
+            // `max_depth` counts the root; the weaver's `max_depth` counts edges.
+            if shape.max_tree_depth < 2 || shape.max_tree_depth > weaver_max_depth + 1 {
+                return Err(format!(
+                    "tree max_depth {} is outside 2..={}",
+                    shape.max_tree_depth,
+                    weaver_max_depth + 1
+                ));
+            }
+            if shape.max_tree_depth > dflash_depth {
+                return Err(format!(
+                    "tree of max_depth {} needs {} draft rows, dflash depth is {}",
+                    shape.max_tree_depth,
+                    shape.max_tree_depth - 1,
+                    dflash_depth
+                ));
+            }
+        },
+    }
+
+    Ok(dflash_depth)
+}
+
+fn validate_candidate_selector_vocab(
+    selector_vocab_size: u32,
+    draft_vocab_size: u32,
+) -> Result<(), String> {
+    if selector_vocab_size != draft_vocab_size {
+        return Err(format!(
+            "candidate selector vocab_size {selector_vocab_size} does not match draft vocab size {draft_vocab_size}"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_candidate_selector_bounds(
     rank: u32,
     top_k: u32,
 ) -> Result<(), String> {
+    if rank < 1 {
+        return Err("rank must be at least 1".to_string());
+    }
+    if top_k < 1 {
+        return Err("top_k must be at least 1".to_string());
+    }
     if rank > 512 {
         return Err(format!("rank {rank} exceeds DFlashCandidateSelect threadgroup capacity 512"));
     }
@@ -213,9 +307,16 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
         let config = match serde_json::from_slice(&file::read(model_path.join("config.json")).await?)? {
             AnySpeculatorConfig::DFlashSpeculatorConfig(config) => config,
-            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => todo!("DFlare speculator"),
-            AnySpeculatorConfig::MtpSpeculatorConfig(_) => todo!("Mtp speculator via DFlashTfm loader"),
+            AnySpeculatorConfig::DFlareSpeculatorConfig(_) => {
+                return Err(DFlashSpeculatorLoadError::UnsupportedSpeculator("DFlare speculator".to_string()));
+            },
+            AnySpeculatorConfig::MtpSpeculatorConfig(_) => {
+                return Err(DFlashSpeculatorLoadError::UnsupportedSpeculator(
+                    "Mtp speculator via DFlashTfm loader".to_string(),
+                ));
+            },
         };
+        validate_tree_shape(&shape).map_err(DFlashSpeculatorLoadError::InvalidTreeShape)?;
 
         Ok(Some(ResolvedDFlashTfmSpeculator {
             model_path: model_path.to_path_buf(),
@@ -272,9 +373,14 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 )
                 .await?,
             ),
-            Some(AnyDraftAdapterConfig::DSparkConfig(_)) => todo!("DSpark adapter"),
+            Some(AnyDraftAdapterConfig::DSparkConfig(_)) => {
+                return Err(DFlashSpeculatorLoadError::UnsupportedSpeculator("DSpark adapter".to_string()));
+            },
             None => None,
         };
+        validate_shape_components(&shape, weaver.is_some()).map_err(DFlashSpeculatorLoadError::InvalidTreeShape)?;
+        validate_shape_bounds(&shape, dflash.block_size(), weaver.as_ref().map(Weaver::max_depth))
+            .map_err(DFlashSpeculatorLoadError::InvalidTreeShape)?;
         let confidence_head = match &config.confidence_head_config {
             Some(head_config) => Some(
                 ConfidenceHead::new(
@@ -292,6 +398,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let candidate_selector = match &config.candidate_selector_config {
             Some(sel) => {
                 validate_candidate_selector_bounds(sel.rank, sel.top_k)
+                    .map_err(DFlashSpeculatorLoadError::InvalidCandidateSelector)?;
+                validate_candidate_selector_vocab(sel.vocab_size, draft_vocab_size)
                     .map_err(DFlashSpeculatorLoadError::InvalidCandidateSelector)?;
                 let sel_tree = speculator_tree.subtree("candidate_selector");
                 let hidden_projection = <dyn Linear<B>>::new(
@@ -413,52 +521,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         &self,
         shape: &DFlashTfmTreeShape,
     ) -> Result<u32, DFlashTreeError<B>> {
-        assert!(shape.tree_budget >= 2, "tree budget needs at least a root and one draft token");
-
-        let block_size = self.dflash.block_size();
-        let dflash_depth = shape.dflash_depth_override.unwrap_or(block_size);
-        if !(2..=block_size).contains(&dflash_depth) {
-            return Err(DFlashTreeError::InvalidTreeShape(format!(
-                "dflash depth {dflash_depth} is outside 2..={block_size}"
-            )));
-        }
-
-        match &shape.construction_method {
-            DFlashTfmTreeConstructionMethod::Argmax | DFlashTfmTreeConstructionMethod::CandidateSelector => {
-                if shape.tree_budget > dflash_depth {
-                    return Err(DFlashTreeError::InvalidTreeShape(format!(
-                        "argmax chain of {} nodes needs {} draft rows, dflash depth is {}",
-                        shape.tree_budget,
-                        shape.tree_budget - 1,
-                        dflash_depth
-                    )));
-                }
-            },
-            DFlashTfmTreeConstructionMethod::Weaver {
-                ..
-            } => {
-                let weaver =
-                    self.weaver.as_ref().expect("weaver tree construction requires a speculator with weaver weights");
-                // `max_depth` counts the root; the weaver's `max_depth` counts edges.
-                if shape.max_tree_depth < 2 || shape.max_tree_depth > weaver.max_depth() + 1 {
-                    return Err(DFlashTreeError::InvalidTreeShape(format!(
-                        "tree max_depth {} is outside 2..={}",
-                        shape.max_tree_depth,
-                        weaver.max_depth() + 1
-                    )));
-                }
-                if shape.max_tree_depth > dflash_depth {
-                    return Err(DFlashTreeError::InvalidTreeShape(format!(
-                        "tree of max_depth {} needs {} draft rows, dflash depth is {}",
-                        shape.max_tree_depth,
-                        shape.max_tree_depth - 1,
-                        dflash_depth
-                    )));
-                }
-            },
-        }
-
-        Ok(dflash_depth)
+        validate_shape_bounds(shape, self.dflash.block_size(), self.weaver.as_ref().map(Weaver::max_depth))
+            .map_err(DFlashTreeError::InvalidTreeShape)
     }
 
     /// Encodes the draft that [`Self::propose_tree`] builds a tree of `shape` from.
@@ -666,7 +730,11 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 prune_sigma,
             } => {
                 let weaver =
-                    self.weaver.as_ref().expect("weaver tree construction requires a speculator with weaver weights");
+                    self.weaver.as_ref().ok_or_else(|| {
+                    DFlashTreeError::InvalidTreeShape(
+                        "weaver tree construction requires a speculator with weaver weights".to_string(),
+                    )
+                })?;
                 let depth_seeds = (0..weaver.max_depth())
                     .map(|depth| prng.derive(*root_position as u64 + depth as u64))
                     .collect::<Box<[u64]>>();
@@ -703,7 +771,9 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     target_output_norm,
                     &dflash_output.draft_hidden,
                     target_embedding,
-                    candidates.as_ref().expect("weaver drafts are ranked"),
+                    candidates.as_ref().ok_or_else(|| {
+                        DFlashTreeError::InvalidTreeShape("weaver drafts were not ranked".to_string())
+                    })?,
                     &depth_seeds,
                     target_output_token,
                     weaver_shape,

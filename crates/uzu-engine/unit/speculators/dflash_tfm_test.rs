@@ -1,6 +1,9 @@
 use uzu_engine_macros::uzu_test;
 
-use super::{DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape, validate_candidate_selector_bounds};
+use super::{
+    DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape, validate_candidate_selector_bounds,
+    validate_candidate_selector_vocab, validate_shape_bounds, validate_shape_components, validate_tree_shape,
+};
 
 fn weaver_shape(construction_method: &str) -> DFlashTfmTreeShape {
     serde_json::from_str(&format!(
@@ -58,4 +61,76 @@ fn wp6_dflash_candidate_selector_bounds_reject_oversized_buffers() {
     assert!(validate_candidate_selector_bounds(513, 32).is_err());
     assert!(validate_candidate_selector_bounds(512, 33).is_err());
     assert!(validate_candidate_selector_bounds(512, 32).is_ok());
+}
+
+fn shape_with(
+    tree_budget: u32,
+    construction_method: DFlashTfmTreeConstructionMethod,
+) -> DFlashTfmTreeShape {
+    DFlashTfmTreeShape {
+        tree_budget,
+        max_tree_depth: 4,
+        dflash_depth_override: None,
+        construction_method,
+    }
+}
+
+#[uzu_test]
+fn tree_shape_validation_rejects_tiny_budgets_instead_of_panicking() {
+    for budget in [0, 1] {
+        assert!(validate_tree_shape(&shape_with(budget, DFlashTfmTreeConstructionMethod::Argmax)).is_err());
+    }
+    assert!(validate_tree_shape(&shape_with(2, DFlashTfmTreeConstructionMethod::Argmax)).is_ok());
+}
+
+#[uzu_test]
+fn weaver_shape_requires_weaver_weights() {
+    let weaver = DFlashTfmTreeConstructionMethod::Weaver {
+        rounds: 4,
+        expand_per_round: 2,
+        expand_width: 2,
+        prune_sigma: None,
+    };
+    assert!(validate_shape_components(&shape_with(8, weaver.clone()), false).is_err());
+    assert!(validate_shape_components(&shape_with(8, weaver), true).is_ok());
+    assert!(validate_shape_components(&shape_with(8, DFlashTfmTreeConstructionMethod::Argmax), false).is_ok());
+}
+
+#[uzu_test]
+fn candidate_selector_requires_positive_rank_top_k_and_matching_vocab() {
+    assert!(validate_candidate_selector_bounds(0, 4).is_err());
+    assert!(validate_candidate_selector_bounds(8, 0).is_err());
+    assert!(validate_candidate_selector_bounds(8, 4).is_ok());
+    assert!(validate_candidate_selector_vocab(100, 101).is_err());
+    assert!(validate_candidate_selector_vocab(100, 100).is_ok());
+}
+
+#[uzu_test]
+fn shape_bounds_fail_at_load_not_first_decode() {
+    let weaver = |max_tree_depth| DFlashTfmTreeShape {
+        tree_budget: 8,
+        max_tree_depth,
+        dflash_depth_override: None,
+        construction_method: DFlashTfmTreeConstructionMethod::Weaver {
+            rounds: 4,
+            expand_per_round: 2,
+            expand_width: 2,
+            prune_sigma: None,
+        },
+    };
+    // block size 8, weaver of 5 edges: depth must be in 2..=6 and fit the 8 draft rows.
+    assert_eq!(validate_shape_bounds(&weaver(4), 8, Some(5)), Ok(8));
+    assert!(validate_shape_bounds(&weaver(1), 8, Some(5)).is_err());
+    assert!(validate_shape_bounds(&weaver(7), 8, Some(5)).is_err());
+    assert!(validate_shape_bounds(&weaver(9), 8, Some(8)).is_err());
+    assert!(validate_shape_bounds(&weaver(4), 8, None).is_err());
+
+    let mut argmax = shape_with(9, DFlashTfmTreeConstructionMethod::Argmax);
+    assert!(validate_shape_bounds(&argmax, 8, None).is_err());
+    argmax.tree_budget = 8;
+    assert_eq!(validate_shape_bounds(&argmax, 8, None), Ok(8));
+    argmax.dflash_depth_override = Some(9);
+    assert!(validate_shape_bounds(&argmax, 8, None).is_err());
+    argmax.dflash_depth_override = Some(1);
+    assert!(validate_shape_bounds(&argmax, 8, None).is_err());
 }
