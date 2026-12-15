@@ -29,6 +29,46 @@ use crate::{
     },
 };
 
+#[uzu_test]
+fn attention_selects_paged_kv_by_head_dimension() {
+    use crate::backends::common::kernel::kv_page_layout::KVQuantFormat;
+
+    let mut config = AttentionKernelConfig {
+        head_dim: 256,
+        num_groups: 8,
+        num_kv_heads: 8,
+        num_q_heads: 8,
+        max_context_length: Some(4096),
+        has_sinks: false,
+        gate_row_stride: None,
+        per_head_gate: false,
+        is_kv_cache_ring: false,
+        is_causal: true,
+        sliding_window_size: None,
+        scale: None,
+        data_type: DataType::BF16,
+        sparse_compression_ratio: None,
+    };
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), Some(KVQuantFormat::Nvfp4));
+    config.head_dim = 128;
+    assert_eq!(
+        AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(),
+        Some(KVQuantFormat::Int8Wht)
+    );
+    assert_eq!(
+        AttentionMetalKernel::select_paged_format_for(&config, "paged").unwrap(),
+        Some(KVQuantFormat::AsymmetricWht { k_bits: 8, v_bits: 4 })
+    );
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "int8_wht").unwrap(), None);
+
+    let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
+    let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, false).unwrap();
+    assert_eq!(kernel.paged_kv_layout().unwrap().format, KVQuantFormat::Int8Wht);
+    config.head_dim = 256;
+    let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, false).unwrap();
+    assert_eq!(kernel.paged_kv_layout().unwrap().format, KVQuantFormat::Nvfp4);
+}
+
 const COMPRESSION_RATIO: usize = 4;
 
 type AttentionShape = (usize, usize, usize, usize, usize, bool);
@@ -133,7 +173,9 @@ fn attention_matches_cpu() {
             let config = AttentionKernelConfig {
                 head_dim: head_dim as u32,
                 num_groups: kv_heads as u32,
+                num_kv_heads: kv_heads as u32,
                 num_q_heads: q_heads as u32,
+                max_context_length: None,
                 has_sinks: false,
                 gate_row_stride: gates.as_ref().map(|_| gate_stride as u32),
                 per_head_gate: false,

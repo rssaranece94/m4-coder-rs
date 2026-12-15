@@ -1,6 +1,8 @@
 use uzu_engine_macros::uzu_test;
 
-use super::{ATTENTION_PREFILL_CHUNK_SIZE, ATTENTION_SUFFIX_CAPACITY, KVCacheState, max_cache_elements, suffix_capacity};
+use super::{
+    ATTENTION_PREFILL_CHUNK_SIZE, ATTENTION_SUFFIX_CAPACITY, KVCacheState, max_cache_elements, suffix_capacity,
+};
 use crate::{
     backends::cpu::Cpu,
     encodable_block::{
@@ -62,10 +64,7 @@ fn kv_cache_state_sliding_window_suffix_allocation_tracks_prefill_chunk_and_wrap
 
     assert_eq!(suffix_capacity, ATTENTION_PREFILL_CHUNK_SIZE);
     assert_eq!(allocated_elements, 512);
-    assert_eq!(
-        allocated_elements,
-        prefix_capacity + ATTENTION_PREFILL_CHUNK_SIZE
-    );
+    assert_eq!(allocated_elements, prefix_capacity + ATTENTION_PREFILL_CHUNK_SIZE);
     assert!(allocated_elements < prefix_capacity + ATTENTION_SUFFIX_CAPACITY);
 
     let mut state = KVCacheState::new(0, Some(prefix_capacity));
@@ -90,18 +89,9 @@ fn kv_cache_state_sliding_window_suffix_allocation_tracks_prefill_chunk_and_wrap
 #[uzu_test]
 fn kv_cache_state_ane_import_ranges_keep_full_context_and_trim_sliding_window_tail() {
     let prompt_length = 2_655;
-    assert_eq!(
-        super::ane_import_ranges(prompt_length, None),
-        [0..prompt_length]
-    );
-    assert_eq!(
-        super::ane_import_ranges(prompt_length, Some(256)),
-        [prompt_length - 256..prompt_length]
-    );
-    assert_eq!(
-        super::ane_import_ranges(9_000, None),
-        [0..4_096, 4_096..8_192, 8_192..9_000]
-    );
+    assert_eq!(super::ane_import_ranges(prompt_length, None), [0..prompt_length]);
+    assert_eq!(super::ane_import_ranges(prompt_length, Some(256)), [prompt_length - 256..prompt_length]);
+    assert_eq!(super::ane_import_ranges(9_000, None), [0..4_096, 4_096..8_192, 8_192..9_000]);
 }
 
 #[uzu_test]

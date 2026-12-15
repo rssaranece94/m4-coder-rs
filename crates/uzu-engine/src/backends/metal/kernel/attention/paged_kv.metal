@@ -7,9 +7,31 @@
 #include "rope.h"
 #include "../generated/qkv_norm.h"
 #include "../generated/rope.h"
+#include "../common/sigmoid.h"
 
 using namespace metal;
 using uzu::rope::RoPEKind;
+
+template <typename T>
+VARIANTS(T, bfloat, float)
+KERNEL(PagedApplyGate)(
+    const device T* gate,
+    device T* output,
+    const constant uint32_t& num_q_heads,
+    const constant uint32_t& suffix_length,
+    const constant uint32_t& head_dim,
+    const constant uint32_t& gate_row_stride,
+    const constant bool& per_head_gate,
+    const uint32_t position AXIS(num_q_heads * suffix_length * head_dim, 256)
+) {
+  const uint32_t channel = position % head_dim;
+  const uint32_t query = position / head_dim;
+  const uint32_t q_head = query % num_q_heads;
+  const uint32_t q_tok = query / num_q_heads;
+  const uint32_t gate_channel = per_head_gate ? q_head : q_head * head_dim + channel;
+  const size_t gate_offset = size_t(q_tok) * gate_row_stride + gate_channel;
+  output[position] = T(sigmoid_gate(float(output[position]), float(gate[gate_offset])));
+}
 
 namespace {
 
@@ -227,6 +249,18 @@ METAL_FUNC void accumulate_v_lane(
         acc[v] = fma(prob, fma(s, q, z), acc[v]);
       }
     }
+  } else if constexpr (KV_MODE == 3) {
+    constexpr size_t CODE_BYTES = HEAD_DIM;
+    const device int8_t* codes =
+        reinterpret_cast<const device int8_t*>(v_pages + head_page_base + size_t(tok_in_page) * CODE_BYTES);
+    const device bfloat* scale_ptr = reinterpret_cast<const device bfloat*>(
+        v_pages + head_page_base + size_t(tokens_per_page) * CODE_BYTES + size_t(tok_in_page) * sizeof(bfloat)
+    );
+    const float s = float(*scale_ptr);
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      acc[v] = fma(prob, float(codes[lane * VALUES_PER_LANE + v]) * s, acc[v]);
+    }
   } else {
     constexpr size_t CODE_BYTES = (HEAD_DIM * 3) / 8;
     const device uchar* codes = v_pages + head_page_base + size_t(tok_in_page) * CODE_BYTES;
@@ -274,7 +308,7 @@ METAL_FUNC float4 simd_sum_float4(float4 v) {
 template <typename ElementT, uint HEAD_DIM, uint KV_MODE>
 VARIANTS(ElementT, bfloat, float)
 VARIANTS(HEAD_DIM, 128, 256)
-VARIANTS(KV_MODE, 0, 1, 2)
+VARIANTS(KV_MODE, 0, 1, 2, 3)
 KERNEL(PagedKVPrepare)(
     const device ElementT* qkvg,
     device bfloat* q_out OPTIONAL(has_queries),
@@ -469,6 +503,29 @@ KERNEL(PagedKVPrepare)(
     if (lane_index == 0) {
       *dst_scale = scale;
     }
+  } else if constexpr (KV_MODE == 3) {
+    constexpr size_t CODE_BYTES = HEAD_DIM;
+    device int8_t* dst_codes =
+        reinterpret_cast<device int8_t*>(v_pages + page_base + size_t(tok_in_page) * CODE_BYTES);
+    device bfloat* dst_scale = reinterpret_cast<device bfloat*>(
+        v_pages + page_base + size_t(tokens_per_page) * CODE_BYTES + size_t(tok_in_page) * sizeof(bfloat)
+    );
+    float abs_max = 0.0f;
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      abs_max = max(abs_max, fabs(values[v]));
+    }
+    abs_max = simd_max(abs_max);
+    const bfloat scale = bfloat(abs_max > 0.0f ? metal::precise::divide(abs_max, Q8_MAX) : 1.0f);
+    const float scale_f = float(scale);
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      const int code = int(clamp(rint(metal::precise::divide(values[v], scale_f)), -Q8_MAX, Q8_MAX));
+      dst_codes[uint(lane_index) * VALUES_PER_LANE + v] = int8_t(code);
+    }
+    if (lane_index == 0) {
+      *dst_scale = scale;
+    }
   } else {
     float l_min = values[0];
     float l_max = values[0];
@@ -539,7 +596,7 @@ KERNEL(PagedKVPrepare)(
 
 template <uint HEAD_DIM, uint KV_MODE>
 VARIANTS(HEAD_DIM, 128, 256)
-VARIANTS(KV_MODE, 0, 1, 2)
+VARIANTS(KV_MODE, 0, 1, 2, 3)
 KERNEL(PagedSplitKAttention)(
     const device bfloat* q_prepared,
     const device uchar* k_pages,
@@ -725,7 +782,7 @@ KERNEL(PagedSplitKAttention)(
 template <typename OutT, uint HEAD_DIM, uint KV_MODE>
 VARIANTS(OutT, bfloat, float)
 VARIANTS(HEAD_DIM, 128, 256)
-VARIANTS(KV_MODE, 0, 1, 2)
+VARIANTS(KV_MODE, 0, 1, 2, 3)
 KERNEL(PagedSplitKCombine)(
     const device float* partial_out,
     const device float* partial_maxs,

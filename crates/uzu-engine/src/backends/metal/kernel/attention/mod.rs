@@ -5,7 +5,11 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding,
-            kernel::{AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig, kv_layout::KVLayout},
+            kernel::{
+                AttentionArguments, AttentionInput, AttentionKernel, AttentionKernelConfig,
+                kv_layout::KVLayout,
+                kv_page_layout::{KVQuantFormat, PageBlockedHeadMajorLayout, PagedAttentionConfig},
+            },
         },
         metal::{
             Metal,
@@ -21,6 +25,7 @@ use crate::{
 
 pub struct AttentionMetalKernel {
     config: AttentionKernelConfig,
+    paged: Option<(PageBlockedHeadMajorLayout, paged::PagedAttentionMetal)>,
     use_mxu: bool,
     tiles: Vec<KernelTile>,
     vector: Vec<[AttentionVectorMetalKernel; 2]>,
@@ -61,10 +66,47 @@ struct SparseKernels {
 }
 
 impl AttentionMetalKernel {
+    fn select_paged_format_for(
+        config: &AttentionKernelConfig,
+        selection: &str,
+    ) -> Result<Option<KVQuantFormat>, MetalError> {
+        match selection {
+            "auto" => Ok(match config.head_dim {
+                256 => Some(KVQuantFormat::Nvfp4),
+                128 if config.max_context_length.is_some() => Some(KVQuantFormat::Int8Wht),
+                _ => None,
+            }),
+            "paged" => match config.head_dim {
+                256 => Ok(Some(KVQuantFormat::Nvfp4)),
+                128 => Ok(Some(KVQuantFormat::AsymmetricWht {
+                    k_bits: 8,
+                    v_bits: 4,
+                })),
+                dim => Err(MetalError::CannotCreateFunction(format!(
+                    "paged KV is supported for head dimensions 128 and 256, got {dim}"
+                ))),
+            },
+            "int8_wht" => Ok(None),
+            value => Err(MetalError::CannotCreateFunction(format!(
+                "UZU_KV_LAYOUT must be auto, paged, or int8_wht, got {value:?}"
+            ))),
+        }
+    }
+
     fn new_with_mxu(
         context: &MetalContext,
         config: &AttentionKernelConfig,
         use_mxu: bool,
+    ) -> Result<Self, MetalError> {
+        let selection = std::env::var("UZU_KV_LAYOUT").unwrap_or_else(|_| "auto".into());
+        Self::new_with_kv_layout_selection(context, config, use_mxu, &selection)
+    }
+
+    pub fn new_with_kv_layout_selection(
+        context: &MetalContext,
+        config: &AttentionKernelConfig,
+        use_mxu: bool,
+        selection: &str,
     ) -> Result<Self, MetalError> {
         let slices = (config.head_dim
             / if use_mxu {
@@ -154,8 +196,31 @@ impl AttentionMetalKernel {
                 vector.push([kernel(false)?, kernel(true)?]);
             }
         }
+        let paged = Self::select_paged_format_for(config, selection)?
+            .filter(|_| config.max_context_length.is_some())
+            .map(|format| {
+                let max_context = config.max_context_length.or(config.sliding_window_size).unwrap_or(4096);
+                let provisional =
+                    PageBlockedHeadMajorLayout::new(config.head_dim, config.num_kv_heads, 1, format, None);
+                let max_pages = max_context.div_ceil(provisional.tokens_per_page()).max(1);
+                let layout =
+                    PageBlockedHeadMajorLayout::new(config.head_dim, config.num_kv_heads, max_pages, format, None);
+                let paged_config = PagedAttentionConfig {
+                    layout,
+                    num_q_heads: config.num_q_heads,
+                    data_type: config.data_type,
+                    is_causal: config.is_causal,
+                    sliding_window_size: config.sliding_window_size,
+                    scale: config.scale,
+                    has_sinks: config.has_sinks,
+                };
+                paged::PagedAttentionMetal::new(context, paged_config).map(|kernel| (layout, kernel))
+            })
+            .transpose()?;
+
         Ok(Self {
             config: *config,
+            paged,
             use_mxu,
             tiles,
             vector,
@@ -242,6 +307,69 @@ impl AttentionKernel for AttentionMetalKernel {
         KVLayout::new(self.config.head_dim, self.config.num_groups, kv_layout::TILE_KEYS, layout as u32)
     }
 
+    fn paged_kv_layout(&self) -> Option<PageBlockedHeadMajorLayout> {
+        self.paged.as_ref().map(|(layout, _)| *layout)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_paged(
+        &self,
+        config: PagedAttentionConfig,
+        rope_kind: crate::backends::common::gpu_types::rope::RoPEKind,
+        append_kv: bool,
+        has_queries: bool,
+        has_query_norm_scales: bool,
+        has_key_norm_scales: bool,
+        has_value_norm_scales: bool,
+        qkvg: impl BufferRef<Backend = Metal>,
+        q_out: Option<impl BufferMut<Backend = Metal>>,
+        k_pages: Option<impl BufferMut<Backend = Metal>>,
+        v_pages: Option<impl BufferMut<Backend = Metal>>,
+        rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
+        query_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        value_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        norm_params: crate::backends::common::gpu_types::qkv_norm::QKVNormParams,
+        rope_dim: Option<u32>,
+        rope_scale: Option<f32>,
+        rope_position_offset: Option<u32>,
+        kv_token_offset: u32,
+        input_row_stride: u32,
+        suffix_length: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let prepare = paged::PagedKVPrepareMetal::new_with_kv_only_input(
+            command_buffer.context(),
+            config,
+            rope_kind,
+            append_kv,
+            has_queries,
+            append_kv && !has_queries,
+            has_query_norm_scales,
+            has_key_norm_scales,
+            has_value_norm_scales,
+        )?;
+        prepare.encode(
+            qkvg,
+            q_out,
+            k_pages,
+            v_pages,
+            rope_inverse_frequencies,
+            query_norm_scales,
+            key_norm_scales,
+            value_norm_scales,
+            norm_params,
+            rope_dim,
+            rope_scale,
+            rope_position_offset,
+            kv_token_offset,
+            input_row_stride,
+            suffix_length,
+            command_buffer,
+        );
+        Ok(())
+    }
+
     fn new(
         context: &MetalContext,
         config: AttentionKernelConfig,
@@ -278,6 +406,37 @@ impl AttentionKernel for AttentionMetalKernel {
         let (head_dim, num_q_heads, num_groups) = (config.head_dim, config.num_q_heads, config.num_groups);
         let prefix_len = cache.prefix_len();
         let kv_length = prefix_len + suffix_length;
+
+        if let Some((_, paged)) = &self.paged {
+            let selected_blocks = key_blocks.map(|blocks| (blocks.query_blocks, blocks.blocks_per_query));
+            if let Some(gate) = gate {
+                return paged.encode_gated(
+                    input.query_codes,
+                    input.k_codes,
+                    input.v_codes,
+                    selected_blocks,
+                    sinks,
+                    gate,
+                    self.config.gate_row_stride.expect("gate enabled without a gate row stride"),
+                    self.config.per_head_gate,
+                    prefix_len,
+                    suffix_length,
+                    None,
+                    command_buffer,
+                );
+            }
+            return paged.encode(
+                input.query_codes,
+                input.k_codes,
+                input.v_codes,
+                selected_blocks,
+                sinks,
+                prefix_len,
+                suffix_length,
+                None,
+                command_buffer,
+            );
+        }
 
         assert!(
             cache

@@ -1,7 +1,14 @@
 use std::error::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, Kernels, kernel::kv_layout::KVLayout},
+    backends::common::{
+        Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
+        gpu_types::{qkv_norm::QKVNormParams, rope::RoPEKind},
+        kernel::{
+            kv_layout::KVLayout,
+            kv_page_layout::{PageBlockedHeadMajorLayout, PagedAttentionConfig},
+        },
+    },
     data_type::DataType,
     encodable_block::mixer::attention::KVCacheState,
 };
@@ -16,6 +23,40 @@ pub trait AttentionKernel: Sized + Send + Sync {
     ) -> Result<Self, Self::Error>;
 
     fn kv_layout(&self) -> KVLayout;
+
+    fn paged_kv_layout(&self) -> Option<PageBlockedHeadMajorLayout> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_paged(
+        &self,
+        _config: PagedAttentionConfig,
+        _rope_kind: RoPEKind,
+        _append_kv: bool,
+        _has_queries: bool,
+        _has_query_norm_scales: bool,
+        _has_key_norm_scales: bool,
+        _has_value_norm_scales: bool,
+        _qkvg: impl BufferRef<Backend = Self::Backend>,
+        _q_out: Option<impl BufferMut<Backend = Self::Backend>>,
+        _k_pages: Option<impl BufferMut<Backend = Self::Backend>>,
+        _v_pages: Option<impl BufferMut<Backend = Self::Backend>>,
+        _rope_inverse_frequencies: Option<impl BufferRef<Backend = Self::Backend>>,
+        _query_norm_scales: Option<impl BufferRef<Backend = Self::Backend>>,
+        _key_norm_scales: Option<impl BufferRef<Backend = Self::Backend>>,
+        _value_norm_scales: Option<impl BufferRef<Backend = Self::Backend>>,
+        _norm_params: QKVNormParams,
+        _rope_dim: Option<u32>,
+        _rope_scale: Option<f32>,
+        _rope_position_offset: Option<u32>,
+        _kv_token_offset: u32,
+        _input_row_stride: u32,
+        _suffix_length: u32,
+        _command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        panic!("paged KV prepare is unsupported by this attention backend")
+    }
 
     fn encode(
         &self,
@@ -39,7 +80,9 @@ pub trait AttentionKernel: Sized + Send + Sync {
 pub struct AttentionKernelConfig {
     pub head_dim: u32,
     pub num_groups: u32,
+    pub num_kv_heads: u32,
     pub num_q_heads: u32,
+    pub max_context_length: Option<u32>,
     pub has_sinks: bool,
     pub gate_row_stride: Option<u32>,
     pub per_head_gate: bool,

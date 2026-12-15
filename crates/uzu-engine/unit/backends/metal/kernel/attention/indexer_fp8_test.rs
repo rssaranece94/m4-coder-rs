@@ -8,8 +8,8 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::{
         common::{
-            Backend, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable,
-            CommandBufferPending, Context,
+            Backend, CommandBufferCompleted, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending,
+            Context,
             gpu_types::{
                 kv_layout,
                 qkv_norm::{QKVL2Op, QKVNormParams},
@@ -197,11 +197,13 @@ fn fp8_prepare_and_cache_update_matches_cpu() {
     let q_norm: Vec<f32> = (0..HEAD_DIM).map(|_| rng.random_range(0.5..1.5)).collect();
     let k_norm: Vec<f32> = (0..HEAD_DIM).map(|_| rng.random_range(0.5..1.5)).collect();
     let inv_freqs: Vec<f32> = (0..rope_dim / 2).map(|i| 10000.0f32.powf(-(i as f32) * 2.0 / rope_dim as f32)).collect();
-    let qkv_bf16: Vec<bf16> = (0..suffix as usize * stride).map(|_| bf16::from_f32(rng.random_range(-1.5..1.5))).collect();
+    let qkv_bf16: Vec<bf16> =
+        (0..suffix as usize * stride).map(|_| bf16::from_f32(rng.random_range(-1.5..1.5))).collect();
 
     let mut q_fp8 = create_buffer::<Metal, u8>(&metal, NUM_HEADS * suffix as usize * HEAD_DIM);
     let mut k_fp8 = create_buffer::<Metal, u8>(&metal, (cached_block_row as usize + 16) * HEAD_DIM);
-    let mut unpooled_keys = create_buffer::<Metal, bf16>(&metal, (COMPRESSION_RATIO as usize - 1 + suffix as usize) * HEAD_DIM);
+    let mut unpooled_keys =
+        create_buffer::<Metal, bf16>(&metal, (COMPRESSION_RATIO as usize - 1 + suffix as usize) * HEAD_DIM);
     let mut draft_rows = create_buffer::<Metal, i32>(&metal, suffix as usize * COMPRESSION_RATIO as usize);
 
     let norm_params = QKVNormParams {
@@ -259,16 +261,12 @@ fn fp8_prepare_and_cache_update_matches_cpu() {
     // Verify queries against CPU reference.
     for h in 0..NUM_HEADS {
         for t in 0..suffix as usize {
-            let raw: Vec<f32> = qkv_bf16[t * stride + h * HEAD_DIM..][..HEAD_DIM]
-                .iter()
-                .map(|x| x.to_f32())
-                .collect();
-            let expected_f32 = prepare_fp32_vector(&raw, Some(&q_norm), eps, &inv_freqs, rope_scale, t as u32, rope_dim, &signs);
+            let raw: Vec<f32> = qkv_bf16[t * stride + h * HEAD_DIM..][..HEAD_DIM].iter().map(|x| x.to_f32()).collect();
+            let expected_f32 =
+                prepare_fp32_vector(&raw, Some(&q_norm), eps, &inv_freqs, rope_scale, t as u32, rope_dim, &signs);
             let expected_deq: Vec<f32> = expected_f32.iter().map(|&v| e4m3_to_f32(f32_to_e4m3(v))).collect();
-            let actual_deq: Vec<f32> = actual_q[(h * suffix as usize + t) * HEAD_DIM..][..HEAD_DIM]
-                .iter()
-                .map(|&b| e4m3_to_f32(b))
-                .collect();
+            let actual_deq: Vec<f32> =
+                actual_q[(h * suffix as usize + t) * HEAD_DIM..][..HEAD_DIM].iter().map(|&b| e4m3_to_f32(b)).collect();
             assert_parity("IndexerPrepareFp8_Q", &expected_deq, &actual_deq, 0.15, 0.06);
         }
     }
@@ -303,10 +301,8 @@ fn fp8_prepare_and_cache_update_matches_cpu() {
             &actual_k[cached_slot * HEAD_DIM..][..HEAD_DIM],
             "IndexerCacheUpdateFp8 should copy completed block {block}"
         );
-        let actual_deq: Vec<f32> = actual_k[cached_slot * HEAD_DIM..][..HEAD_DIM]
-            .iter()
-            .map(|&b| e4m3_to_f32(b))
-            .collect();
+        let actual_deq: Vec<f32> =
+            actual_k[cached_slot * HEAD_DIM..][..HEAD_DIM].iter().map(|&b| e4m3_to_f32(b)).collect();
         assert_parity("IndexerPrepareFp8_K", &expected_deq, &actual_deq, 0.15, 0.06);
     }
 }
@@ -345,12 +341,10 @@ fn fp8_score_split_k_and_reduce_matches_cpu() {
         };
         let candidates = cached + suffix_candidates;
         let key_rows = cached_row + cached.max(rows) + suffix_candidates + COMPRESSION_RATIO * 2;
-        let q_bytes: Vec<u8> = (0..NUM_HEADS * rows as usize * HEAD_DIM)
-            .map(|_| f32_to_e4m3(rng.random_range(-2.0f32..2.0f32)))
-            .collect();
-        let k_bytes: Vec<u8> = (0..key_rows as usize * HEAD_DIM)
-            .map(|_| f32_to_e4m3(rng.random_range(-2.0f32..2.0f32)))
-            .collect();
+        let q_bytes: Vec<u8> =
+            (0..NUM_HEADS * rows as usize * HEAD_DIM).map(|_| f32_to_e4m3(rng.random_range(-2.0f32..2.0f32))).collect();
+        let k_bytes: Vec<u8> =
+            (0..key_rows as usize * HEAD_DIM).map(|_| f32_to_e4m3(rng.random_range(-2.0f32..2.0f32))).collect();
 
         let mut expected = vec![f16::NEG_INFINITY; (rows * candidates) as usize];
         for row in 0..rows {
@@ -448,9 +442,8 @@ fn fp8_end_to_end_top_k_recall_and_microbench() {
 
         // Build suffix QKV (4 tokens -> 4 query rows, 1 suffix block) through IndexerPrepareFp8.
         let stride = (NUM_HEADS + 1) * HEAD_DIM;
-        let qkv_bf16: Vec<bf16> = (0..suffix as usize * stride)
-            .map(|_| bf16::from_f32(rng.random_range(-1.5..1.5)))
-            .collect();
+        let qkv_bf16: Vec<bf16> =
+            (0..suffix as usize * stride).map(|_| bf16::from_f32(rng.random_range(-1.5..1.5))).collect();
         let mut q_fp8_buf = create_buffer::<Metal, u8>(&metal, NUM_HEADS * suffix as usize * HEAD_DIM);
         let mut k_fp8_vec = vec![0u8; (cached_block_row + candidates) as usize * HEAD_DIM];
         let mut k_fp8_f32 = vec![0.0f32; candidates as usize * HEAD_DIM];
@@ -494,7 +487,8 @@ fn fp8_end_to_end_top_k_recall_and_microbench() {
         }
 
         let mut k_fp8_buf = create_buffer_with_data::<Metal, u8>(&metal, &k_fp8_vec);
-        let mut unpooled_keys = create_buffer::<Metal, bf16>(&metal, (COMPRESSION_RATIO as usize - 1 + suffix as usize) * HEAD_DIM);
+        let mut unpooled_keys =
+            create_buffer::<Metal, bf16>(&metal, (COMPRESSION_RATIO as usize - 1 + suffix as usize) * HEAD_DIM);
         let mut draft_rows = create_buffer::<Metal, i32>(&metal, suffix as usize * COMPRESSION_RATIO as usize);
         let inv_freq_buf = create_buffer_with_data::<Metal, f32>(&metal, &inv_freqs);
         let q_norm_buf = create_buffer_with_data::<Metal, f32>(&metal, &q_norm);
@@ -502,7 +496,13 @@ fn fp8_end_to_end_top_k_recall_and_microbench() {
         let qkv_buf = create_buffer_with_data::<Metal, bf16>(&metal, &qkv_bf16);
 
         let mut cmd = metal.create_command_buffer(None, None).unwrap();
-        kernel.prepare_draft_blocks(None::<&<Metal as Backend>::ConstantBuffer>, suffix, prefix, &mut draft_rows, &mut cmd);
+        kernel.prepare_draft_blocks(
+            None::<&<Metal as Backend>::ConstantBuffer>,
+            suffix,
+            prefix,
+            &mut draft_rows,
+            &mut cmd,
+        );
         kernel.prepare_fp8(
             &qkv_buf,
             Some(&mut q_fp8_buf),
@@ -534,20 +534,10 @@ fn fp8_end_to_end_top_k_recall_and_microbench() {
         let q_row = (suffix - 1) as usize;
         let mut q_fp32 = vec![vec![0.0f32; HEAD_DIM]; NUM_HEADS];
         for h in 0..NUM_HEADS {
-            let raw: Vec<f32> = qkv_bf16[q_row * stride + h * HEAD_DIM..][..HEAD_DIM]
-                .iter()
-                .map(|x| x.to_f32())
-                .collect();
-            q_fp32[h] = prepare_fp32_vector(
-                &raw,
-                Some(&q_norm),
-                eps,
-                &inv_freqs,
-                1.0,
-                prefix + q_row as u32,
-                rope_dim,
-                &signs,
-            );
+            let raw: Vec<f32> =
+                qkv_bf16[q_row * stride + h * HEAD_DIM..][..HEAD_DIM].iter().map(|x| x.to_f32()).collect();
+            q_fp32[h] =
+                prepare_fp32_vector(&raw, Some(&q_norm), eps, &inv_freqs, 1.0, prefix + q_row as u32, rope_dim, &signs);
         }
 
         let mut ref_scores = vec![0.0f32; candidates as usize];
@@ -621,10 +611,8 @@ fn fp8_end_to_end_top_k_recall_and_microbench() {
         submit_command_buffer(cmd);
 
         let all_selected = buffer_to_vec::<Metal, i32>(&metal, &selected);
-        let actual_ids: HashSet<u32> = all_selected[q_row * top_k as usize..][..top_k as usize]
-            .iter()
-            .map(|&id| id as u32)
-            .collect();
+        let actual_ids: HashSet<u32> =
+            all_selected[q_row * top_k as usize..][..top_k as usize].iter().map(|&id| id as u32).collect();
         let mut ref_ranked: Vec<(f32, u32)> = ref_scores.iter().copied().zip(0..candidates).collect();
         ref_ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let ref_top: HashSet<u32> = ref_ranked.iter().take(top_k as usize).map(|&(_, id)| id).collect();
@@ -690,7 +678,11 @@ fn fp8_end_to_end_top_k_recall_and_microbench() {
                     }
                 }
             }
-            let us = if gpu_ns > 0.0 { gpu_ns } else { wall_ns } / (iters as f64 * 1e3);
+            let us = if gpu_ns > 0.0 {
+                gpu_ns
+            } else {
+                wall_ns
+            } / (iters as f64 * 1e3);
             us
         };
 

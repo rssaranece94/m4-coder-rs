@@ -82,7 +82,9 @@ impl<B: Backend> WeaverLayer<B> {
             AttentionKernelConfig {
                 head_dim,
                 num_groups: num_heads,
+                num_kv_heads: num_heads,
                 num_q_heads: num_heads,
+                max_context_length: None,
                 has_sinks: false,
                 gate_row_stride: None,
                 per_head_gate: false,

@@ -35,6 +35,8 @@ fn bench_backend<B: Backend>(c: &mut Criterion) {
         AttentionKernelConfig {
             head_dim: HEAD_DIM,
             num_groups: NUM_KV_HEADS,
+            num_kv_heads: NUM_KV_HEADS,
+            max_context_length: None,
             num_q_heads: NUM_Q_HEADS,
             has_sinks: false,
             gate_row_stride: Some(PROJECTION_DIM),

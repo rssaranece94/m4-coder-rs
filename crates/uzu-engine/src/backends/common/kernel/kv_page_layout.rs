@@ -28,9 +28,8 @@ pub enum KVQuantFormat {
 
 impl KVQuantFormat {
     /// Returns the Metal `KV_MODE` specialization constant for formats implemented in `paged_kv.metal`.
-    /// Int8Wht and K8V8 are deliberately unsupported by this shader: its three
-    /// specializations are NVFP4, K8V4, and K8V3. Callers must use the legacy
-    /// attention path for those formats.
+    /// Metal specializations are NVFP4, K8V4, K8V3, and Int8Wht. K8V8 remains
+    /// unsupported by the paged shader.
     pub const fn metal_kv_mode(&self) -> Option<u32> {
         match *self {
             Self::Nvfp4 => Some(0),
@@ -42,6 +41,7 @@ impl KVQuantFormat {
                 k_bits: 8,
                 v_bits: 3,
             } => Some(2),
+            Self::Int8Wht => Some(3),
             _ => None,
         }
     }

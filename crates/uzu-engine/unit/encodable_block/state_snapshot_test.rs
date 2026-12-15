@@ -45,7 +45,7 @@ const FULL_PRECISION_SPEC: &str = r#"{"type": "FullPrecisionSpec", "layout": "ou
 
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
-struct SafetensorsBuilder {
+pub(crate) struct SafetensorsBuilder {
     metadata: serde_json::Map<String, serde_json::Value>,
     tensors: serde_json::Map<String, serde_json::Value>,
     data: Vec<u8>,
@@ -53,7 +53,7 @@ struct SafetensorsBuilder {
 }
 
 impl SafetensorsBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             metadata: serde_json::Map::new(),
             tensors: serde_json::Map::new(),
@@ -68,7 +68,7 @@ impl SafetensorsBuilder {
         s
     }
 
-    fn add_bf16_linear(
+    pub(crate) fn add_bf16_linear(
         &mut self,
         prefix: &str,
         out_dim: u32,
@@ -131,7 +131,7 @@ impl SafetensorsBuilder {
         });
     }
 
-    fn write_temp(
+    pub(crate) fn write_temp(
         &self,
         tag: &str,
     ) -> PathBuf {
@@ -182,7 +182,7 @@ fn common_sublayer(
     }
 }
 
-fn unscaled_rope_config(
+pub(crate) fn unscaled_rope_config(
     head_dim: u32,
     base: f32,
     max_sequence_length: u32,
@@ -200,9 +200,7 @@ fn synthetic_activations(
     model_dim: u32,
     offset: f32,
 ) -> Vec<bf16> {
-    (0..rows as usize * model_dim as usize)
-        .map(|i| bf16::from_f32(0.5 * ((i as f32 * 0.19 + offset).sin())))
-        .collect()
+    (0..rows as usize * model_dim as usize).map(|i| bf16::from_f32(0.5 * ((i as f32 * 0.19 + offset).sin()))).collect()
 }
 
 fn run_step<B: Backend>(
@@ -262,9 +260,10 @@ fn verify_snapshot_rewind_bit_exact<B: Backend>(
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let transformer = runtime.block_on(async {
         let loader = ParameterLoader::<B>::new(weights_path, &context).await.expect("load synthetic safetensors");
-        let transformer = Transformer::new(DataType::BF16, DataType::BF16, None, config, None, &loader.tree(), &context)
-            .await
-            .unwrap_or_else(|e| panic!("construct Transformer failed: {e}"));
+        let transformer =
+            Transformer::new(DataType::BF16, DataType::BF16, None, config, None, &loader.tree(), &context)
+                .await
+                .unwrap_or_else(|e| panic!("construct Transformer failed: {e}"));
         loader.assert_all_tensors_read().expect("every synthetic tensor read");
         transformer
     });
@@ -315,9 +314,8 @@ fn verify_snapshot_rewind_bit_exact<B: Backend>(
                 let mut conv_buf = context.create_buffer_gpu(conv_bytes).expect("alloc conv checkpoint");
                 let mut ssm_buf =
                     (ssm_bytes > 0).then(|| context.create_buffer_gpu(ssm_bytes).expect("alloc ssm checkpoint"));
-                let supported = layer_state
-                    .snapshot_to_gpu(&mut conv_buf, ssm_buf.as_mut(), &mut cb)
-                    .expect("snapshot_to_gpu");
+                let supported =
+                    layer_state.snapshot_to_gpu(&mut conv_buf, ssm_buf.as_mut(), &mut cb).expect("snapshot_to_gpu");
                 assert!(supported);
                 gpu_checkpoints.push(Some((conv_buf, ssm_buf)));
             } else {
@@ -328,8 +326,7 @@ fn verify_snapshot_rewind_bit_exact<B: Backend>(
     }
 
     // Run divergent 4 tokens
-    let _ =
-        run_step::<B>(&context, &allocation_pool, &transformer, &mut gpu_state, config.model_dim, &divergent_4, 4);
+    let _ = run_step::<B>(&context, &allocation_pool, &transformer, &mut gpu_state, config.model_dim, &divergent_4, 4);
 
     // Restore recurrent layers via restore_from_gpu and attention layers via rewind_kv (or CPU SWA ring if wrapped)
     {
@@ -338,9 +335,8 @@ fn verify_snapshot_rewind_bit_exact<B: Backend>(
             gpu_state.states_mut().iter_mut().zip(gpu_checkpoints.iter()).zip(snapshot_c0.layers.iter())
         {
             if let Some((conv_buf, ssm_buf)) = checkpoint {
-                let supported = layer_state
-                    .restore_from_gpu(conv_buf, ssm_buf.as_ref(), false, &mut cb)
-                    .expect("restore_from_gpu");
+                let supported =
+                    layer_state.restore_from_gpu(conv_buf, ssm_buf.as_ref(), false, &mut cb).expect("restore_from_gpu");
                 assert!(supported);
             } else if matches!(
                 layer_snap,
@@ -762,9 +758,10 @@ fn state_snapshot_metal_sparse_page_reclaim() {
     let attention = runtime.block_on(async {
         let loader = ParameterLoader::<Metal>::new(&weights_path, &context).await.expect("load safetensors");
         let rope_cfg = unscaled_rope_config(64, 10_000.0, 16_384);
-        let (attn, _) = Attention::new(model_dim, DataType::BF16, Some(&rope_cfg), &attn_config, None, &loader.tree(), &context)
-            .await
-            .expect("construct Attention");
+        let (attn, _) =
+            Attention::new(model_dim, DataType::BF16, Some(&rope_cfg), &attn_config, None, &loader.tree(), &context)
+                .await
+                .expect("construct Attention");
         loader.assert_all_tensors_read().expect("all tensors read");
         attn
     });
@@ -804,10 +801,7 @@ fn state_snapshot_metal_sparse_page_reclaim() {
         .downcast_ref::<<Metal as Backend>::SparseBuffer>()
         .unwrap()
         .mapped_page_count();
-    assert!(
-        post_rewind_pages < peak_pages,
-        "expected mapped pages to drop from {peak_pages} to {post_rewind_pages}"
-    );
+    assert!(post_rewind_pages < peak_pages, "expected mapped pages to drop from {peak_pages} to {post_rewind_pages}");
 
     let _ = fs::remove_file(&weights_path);
 }

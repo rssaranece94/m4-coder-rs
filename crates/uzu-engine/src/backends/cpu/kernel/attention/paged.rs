@@ -550,7 +550,10 @@ impl PagedAttentionCpu {
                             }
                         }
                     },
-                    KVQuantFormat::Int8Wht | KVQuantFormat::AsymmetricWht { .. } => {
+                    KVQuantFormat::Int8Wht
+                    | KVQuantFormat::AsymmetricWht {
+                        ..
+                    } => {
                         let s = (*base.add(scale_off).cast::<bf16>()).to_f32();
                         for c in 0..dim {
                             out[c] = (*base.add(code_off + c).cast::<i8>()) as f32 * s;

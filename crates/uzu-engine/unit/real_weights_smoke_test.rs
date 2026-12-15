@@ -1644,32 +1644,41 @@ fn gate6c_ane_lfm3_parity_and_leak_test() {
                 .expect("ANE prefill");
             let ane_ms = t_ane.elapsed().as_secs_f64() * 1000.0;
 
-            let seq = prompt.len() as u32;
             let ctx = lfm3.engine().context();
+            let seq = prompt.len() as u32;
             let mut tstate = lfm3.decoder().create_empty_state(Some(seq + 64), ctx.as_ref()).expect("create state");
-            tstate.prepare(0, seq).expect("prepare state");
-            let mut cb = ctx.create_command_buffer(Some("gate6c_metal_ref"), None).expect("cb");
-            let tok_buf = cb.allocate_constant_from_slice(prompt).expect("token buf");
-            let out_bytes = seq as usize * 2048 * std::mem::size_of::<bf16>();
-            let mut out_gpu = ctx.create_buffer_gpu(out_bytes).expect("out gpu buf");
-            let batch_dim = BatchTopology::flat(seq);
+            let chunk_capacity = lfm3.decoder().transformer().prefill_chunk_capacity() as usize;
+            let mut metal_hidden = Vec::with_capacity(seq as usize * 2048);
+            for (chunk_index, chunk) in prompt.chunks(chunk_capacity).enumerate() {
+                let context_length = (chunk_index * chunk_capacity) as u32;
+                let chunk_length = chunk.len() as u32;
+                tstate.prepare(context_length, chunk_length).expect("prepare state");
+                let mut cb = ctx.create_command_buffer(Some("gate6c_metal_ref"), None).expect("cb");
+                let tok_buf = cb.allocate_constant_from_slice(chunk).expect("token buf");
+                let mut out_gpu = ctx
+                    .create_buffer_gpu(chunk.len() * 2048 * std::mem::size_of::<bf16>())
+                    .expect("out gpu buf");
+                let batch_dim = BatchTopology::flat(chunk_length);
 
-            let pass = lfm3
-                .decoder()
-                .begin(&tok_buf, &batch_dim, Some((0..seq).into()), &mut cb)
-                .expect("decoder begin");
-            let dec_out = lfm3
-                .decoder()
-                .finish(pass, &batch_dim, &mut tstate, &mut cb)
-                .expect("decoder finish");
-            let fh = dec_out.final_hidden.expect("final_hidden");
-            cb.encode_copy(&fh, &mut out_gpu);
-            drop(fh);
-            drop(tok_buf);
-            cb.end_encoding().submit().wait_until_completed().await.expect("wait metal prefill");
+                let pass = lfm3
+                    .decoder()
+                    .begin(&tok_buf, &batch_dim, Some((0..chunk_length).into()), &mut cb)
+                    .expect("decoder begin");
+                let dec_out = lfm3
+                    .decoder()
+                    .finish(pass, &batch_dim, &mut tstate, &mut cb)
+                    .expect("decoder finish");
+                let fh = dec_out.final_hidden.expect("final_hidden");
+                cb.encode_copy(&fh, &mut out_gpu);
+                tstate
+                    .encode_accept(&batch_dim, &(0..chunk_length).collect::<Vec<_>>(), &mut cb)
+                    .expect("accept Metal prefill chunk");
+                drop(fh);
+                drop(tok_buf);
+                cb.end_encoding().submit().wait_until_completed().await.expect("wait metal prefill");
 
-            let raw_bf16 = ctx.copyout::<bf16>(&out_gpu).await.expect("copyout hidden");
-            let metal_hidden: Vec<f32> = raw_bf16.into_iter().map(|v| v.to_f32()).collect();
+                metal_hidden.extend(ctx.copyout::<bf16>(&out_gpu).await.expect("copyout hidden").into_iter().map(|v| v.to_f32()));
+            }
             let cos = cosine_similarity(&metal_hidden, &ane_out.final_hidden);
             let last_cos = cosine_similarity(
                 &metal_hidden[(seq_len - 1) * 2048..],
@@ -1875,20 +1884,29 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
             state: &crate::encodable_block::transformer::TransformerState<Metal>,
             sequence_length: u32,
             cb: &mut <<Metal as crate::backends::common::Backend>::CommandBuffer as crate::backends::common::CommandBuffer>::Encoding,
-        ) -> Vec<Option<crate::encodable_block::mixer::attention::KVCacheReadback<Metal>>> {
-            state
+        ) -> (Vec<Option<crate::encodable_block::mixer::attention::KVCacheReadback<Metal>>>, usize, usize) {
+            let mut attention_layers = 0;
+            let mut paged_layers = 0;
+            let readbacks = state
                 .states()
                 .iter()
                 .map(|layer_state| {
                     let any = layer_state.as_ref() as &dyn std::any::Any;
                     any.downcast_ref::<crate::encodable_block::mixer::attention::AttentionState<Metal>>()
                         .map(|attention| {
+                        attention_layers += 1;
+                        if attention.kv.paged_layout.is_some() {
+                            paged_layers += 1;
+                            return None;
+                        }
                             attention
                                 .encode_kv_readback_for_test(sequence_length, cb)
                                 .expect("encode sparse KV readback")
                         })
+                    .flatten()
                 })
-                .collect()
+                .collect();
+            (readbacks, attention_layers, paged_layers)
         }
 
         fn logical_kv_code_index(
@@ -2019,7 +2037,11 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
         let mut metal_readback_cb = context
             .create_command_buffer(Some("gate6c_metal_sparse_kv_readback"), None)
             .expect("Metal KV readback command buffer");
-        let metal_kv = encode_sparse_kv_readbacks(&metal_transformer_state, prompt.len() as u32, &mut metal_readback_cb);
+        let (metal_kv, metal_attention_layers, metal_paged_layers) =
+            encode_sparse_kv_readbacks(&metal_transformer_state, prompt.len() as u32, &mut metal_readback_cb);
+        if metal_paged_layers > 0 {
+            eprintln!("[gate6c_stream] skip legacy KV readback for {metal_paged_layers} paged Metal layers");
+        }
         metal_readback_cb
             .end_encoding()
             .submit()
@@ -2029,7 +2051,11 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
         let mut ane_readback_cb = context
             .create_command_buffer(Some("gate6c_ane_sparse_kv_readback"), None)
             .expect("ANE KV readback command buffer");
-        let ane_kv = encode_sparse_kv_readbacks(&ane_transformer_state, prompt.len() as u32, &mut ane_readback_cb);
+        let (ane_kv, ane_attention_layers, ane_paged_layers) =
+            encode_sparse_kv_readbacks(&ane_transformer_state, prompt.len() as u32, &mut ane_readback_cb);
+        if ane_paged_layers > 0 {
+            eprintln!("[gate6c_stream] skip legacy KV readback for {ane_paged_layers} paged ANE layers");
+        }
         ane_readback_cb
             .end_encoding()
             .submit()
@@ -2121,7 +2147,10 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
                 eprintln!("[gate6c_stream] layer2 token0/head0 codes K metal={first_k:02x?} ANE={imported_k:02x?}; V metal={first_v:02x?} ANE={imported_v:02x?}");
             }
         }
-        assert_eq!(compared_kv_layers, 11, "expected six global and five SWA attention layers");
+        assert_eq!(metal_attention_layers, 11, "expected six global and five Metal attention layers");
+        assert_eq!(ane_attention_layers, 11, "expected six global and five ANE attention layers");
+        assert_eq!(compared_kv_layers + metal_paged_layers, metal_attention_layers);
+        assert_eq!(compared_kv_layers + ane_paged_layers, ane_attention_layers);
         let mut max_short_conv_diff = 0.0f32;
         for (layer_idx, (metal_layer, ane_layer)) in metal_state.layers.iter().zip(&ane_state.layers).enumerate() {
             match (metal_layer, ane_layer) {

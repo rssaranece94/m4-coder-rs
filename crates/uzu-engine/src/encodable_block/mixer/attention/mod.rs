@@ -52,6 +52,8 @@ pub struct Attention<B: Backend> {
     num_groups: u32,
     num_kv_heads: Option<u32>,
     ring_capacity: Option<u32>,
+    is_causal: bool,
+    scale: Option<f32>,
     rope: Option<RoPE<B>>,
     data_type: DataType,
     has_gate: bool,
@@ -244,7 +246,9 @@ impl<B: Backend> Attention<B> {
             AttentionKernelConfig {
                 head_dim,
                 num_groups,
+                num_kv_heads: num_kv_heads.unwrap_or(num_groups),
                 num_q_heads,
+                max_context_length: rope.as_ref().map(|rope| rope.max_sequence_length),
                 has_sinks: sinks.is_some(),
                 gate_row_stride: (config.has_gate || config.has_per_head_gate).then_some(projection_dim),
                 per_head_gate: config.has_per_head_gate && !config.has_gate,
@@ -289,6 +293,8 @@ impl<B: Backend> Attention<B> {
             num_groups,
             num_kv_heads,
             ring_capacity,
+            is_causal,
+            scale: config.scale,
             rope,
             data_type,
             has_gate: config.has_gate,
@@ -353,9 +359,12 @@ impl<B: Backend> Attention<B> {
         let attention_output = {
             // Allocated before the indexer so they can't alias the block scores RadixTopK still reads (a false barrier).
             let query_count = self.num_q_heads as usize * batch_dim.size() as usize;
-            let mut queries = command_buffer
-                .allocate_scratch(query_count * self.head_dim as usize)
-                .map_err(AttentionEncodeError::Backend)?;
+            let mut queries = if self.kernel.paged_kv_layout().is_some() {
+                command_buffer.allocate_scratch_for_shape(&[query_count as u32, self.head_dim], DataType::BF16)
+            } else {
+                command_buffer.allocate_scratch(query_count * self.head_dim as usize)
+            }
+            .map_err(AttentionEncodeError::Backend)?;
             let mut query_scales = command_buffer
                 .allocate_scratch(query_count * DataType::BF16.size_in_bytes())
                 .map_err(AttentionEncodeError::Backend)?;
@@ -409,7 +418,8 @@ impl<B: Backend> Attention<B> {
                     batch_dim.size(),
                     trie,
                     command_buffer,
-                );
+                )
+                .map_err(AttentionEncodeError::Backend)?;
                 let input = AttentionInput {
                     query_codes: &queries,
                     query_scales: &query_scales,
@@ -457,7 +467,7 @@ impl<B: Backend> Attention<B> {
         let cache = state.cache();
         let batch_dim = BatchTopology::flat(batch_dim);
         let kv = &mut MaybeMut::Mut(&mut state.kv);
-        self.prepare(key_value, row_stride, None, kv, cache, batch_dim.kind(), batch_dim.size(), None, command_buffer);
+        self.prepare(key_value, row_stride, None, kv, cache, batch_dim.kind(), batch_dim.size(), None, command_buffer)?;
         state.encode_accept(&batch_dim, &(0..batch_dim.size()).collect::<Box<[u32]>>(), command_buffer)?;
         Ok(())
     }
@@ -473,7 +483,52 @@ impl<B: Backend> Attention<B> {
         suffix_length: u32,
         trie: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) {
+    ) -> Result<(), B::Error> {
+        if let Some(layout) = self.kernel.paged_kv_layout() {
+            let (k_pages, v_pages) = match kv {
+                MaybeMut::Mut(kv) => (Some(kv.k_codes.as_mut()), Some(kv.v_codes.as_mut())),
+                MaybeMut::Const(_) => (None, None),
+            };
+            let (query_codes, query_scales) = queries.unzip();
+            let has_queries = query_codes.is_some();
+            let paged_config = crate::backends::common::kernel::kv_page_layout::PagedAttentionConfig {
+                layout,
+                num_q_heads: self.num_q_heads,
+                data_type: self.data_type,
+                is_causal: self.is_causal,
+                sliding_window_size: self.ring_capacity,
+                scale: self.scale,
+                has_sinks: self.sinks.is_some(),
+            };
+            let rope = self.rope.as_ref().map(|rope| rope.arguments(batch_kind, cache));
+            self.kernel.prepare_paged(
+                paged_config,
+                self.rope.as_ref().map_or(RoPEKind::None, RoPE::kind),
+                k_pages.is_some(),
+                has_queries,
+                has_queries && self.qkv_norm_scales[0].is_some(),
+                self.qkv_norm_scales[1].is_some(),
+                self.qkv_norm_scales[2].is_some(),
+                qkvg,
+                query_codes,
+                k_pages,
+                v_pages,
+                rope.as_ref().map(|rope| rope.inverse_frequencies),
+                self.qkv_norm_scales[0].as_ref().filter(|_| has_queries),
+                self.qkv_norm_scales[1].as_ref(),
+                self.qkv_norm_scales[2].as_ref(),
+                self.qkv_norm_params,
+                rope.as_ref().map(|rope| rope.dim),
+                rope.as_ref().map(|rope| rope.scale),
+                rope.as_ref().map(|rope| rope.position_offset),
+                cache.prefix_len(),
+                input_row_stride,
+                suffix_length,
+                command_buffer,
+            )?;
+            let _ = (query_scales, trie);
+            return Ok(());
+        }
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");
         let rope = self.rope.as_ref().map(|rope| rope.arguments(batch_kind, cache));
         let (k_codes, k_scales, v_codes, v_scales) = match kv {
@@ -527,6 +582,7 @@ impl<B: Backend> Attention<B> {
             None::<&mut B::GlobalGpuBuffer>,
             command_buffer,
         );
+        Ok(())
     }
 }
 
@@ -616,3 +672,7 @@ impl<B: Backend> Mixer<B> for Attention<B> {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../unit/encodable_block/attention_paged_live_test.rs"]
+mod paged_live_tests;

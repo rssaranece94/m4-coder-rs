@@ -13,7 +13,8 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             kernel::{
-                PagedKVPrepareMetalKernel, PagedSplitKAttentionMetalKernel, PagedSplitKCombineMetalKernel,
+                PagedApplyGateMetalKernel, PagedKVPrepareMetalKernel, PagedSplitKAttentionMetalKernel,
+                PagedSplitKCombineMetalKernel,
             },
         },
     },
@@ -29,6 +30,7 @@ fn metal_kv_mode(format: KVQuantFormat) -> Result<u32, MetalError> {
 /// Metal 4 wrapper for `PagedKVPrepare`, normalizing/RoPEing Q/K/V and packing K/V into 256 KiB head-major pages.
 pub struct PagedKVPrepareMetal {
     config: PagedAttentionConfig,
+    num_q_heads: u32,
     kernel: PagedKVPrepareMetalKernel,
 }
 
@@ -39,6 +41,31 @@ impl PagedKVPrepareMetal {
         rope_kind: RoPEKind,
         append_kv: bool,
         has_queries: bool,
+        has_query_norm_scales: bool,
+        has_key_norm_scales: bool,
+        has_value_norm_scales: bool,
+    ) -> Result<Self, MetalError> {
+        Self::new_with_kv_only_input(
+            context,
+            config,
+            rope_kind,
+            append_kv,
+            has_queries,
+            false,
+            has_query_norm_scales,
+            has_key_norm_scales,
+            has_value_norm_scales,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_kv_only_input(
+        context: &MetalContext,
+        config: PagedAttentionConfig,
+        rope_kind: RoPEKind,
+        append_kv: bool,
+        has_queries: bool,
+        kv_only_input: bool,
         has_query_norm_scales: bool,
         has_key_norm_scales: bool,
         has_value_norm_scales: bool,
@@ -59,6 +86,7 @@ impl PagedKVPrepareMetal {
         )?;
         Ok(Self {
             config,
+            num_q_heads: if kv_only_input { 0 } else { config.num_q_heads },
             kernel,
         })
     }
@@ -94,7 +122,7 @@ impl PagedKVPrepareMetal {
             key_norm_scales,
             value_norm_scales,
             norm_params,
-            self.config.num_q_heads,
+            self.num_q_heads,
             rope_dim,
             rope_scale,
             rope_position_offset,
@@ -114,6 +142,7 @@ pub struct PagedAttentionMetal {
     dense: PagedSplitKAttentionMetalKernel,
     sparse: PagedSplitKAttentionMetalKernel,
     combine: PagedSplitKCombineMetalKernel,
+    apply_gate: PagedApplyGateMetalKernel,
 }
 
 impl PagedAttentionMetal {
@@ -132,26 +161,16 @@ impl PagedAttentionMetal {
             is_sliding_window,
             false,
         )?;
-        let sparse = PagedSplitKAttentionMetalKernel::new(
-            context,
-            head_dim,
-            kv_mode,
-            config.is_causal,
-            false,
-            true,
-        )?;
-        let combine = PagedSplitKCombineMetalKernel::new(
-            context,
-            config.data_type,
-            head_dim,
-            kv_mode,
-            config.has_sinks,
-        )?;
+        let sparse = PagedSplitKAttentionMetalKernel::new(context, head_dim, kv_mode, config.is_causal, false, true)?;
+        let combine =
+            PagedSplitKCombineMetalKernel::new(context, config.data_type, head_dim, kv_mode, config.has_sinks)?;
+        let apply_gate = PagedApplyGateMetalKernel::new(context, config.data_type)?;
         Ok(Self {
             config,
             dense,
             sparse,
             combine,
+            apply_gate,
         })
     }
 
@@ -178,6 +197,72 @@ impl PagedAttentionMetal {
         num_splits: Option<u32>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
+        self.encode_inner(
+            q_prepared,
+            k_pages,
+            v_pages,
+            selected_blocks,
+            sinks,
+            prefix_length,
+            suffix_length,
+            num_splits,
+            command_buffer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gated(
+        &self,
+        q_prepared: impl BufferRef<Backend = Metal>,
+        k_pages: impl BufferRef<Backend = Metal>,
+        v_pages: impl BufferRef<Backend = Metal>,
+        selected_blocks: Option<(impl BufferRef<Backend = Metal>, u32)>,
+        sinks: Option<impl BufferRef<Backend = Metal>>,
+        gate: impl BufferRef<Backend = Metal>,
+        gate_row_stride: u32,
+        per_head_gate: bool,
+        prefix_length: u32,
+        suffix_length: u32,
+        num_splits: Option<u32>,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
+        let mut output = self.encode_inner(
+            q_prepared,
+            k_pages,
+            v_pages,
+            selected_blocks,
+            sinks,
+            prefix_length,
+            suffix_length,
+            num_splits,
+            command_buffer,
+        )?;
+        self.apply_gate.encode(
+            gate,
+            &mut output,
+            self.config.num_q_heads,
+            suffix_length,
+            self.config.layout.head_dim,
+            gate_row_stride,
+            per_head_gate,
+            command_buffer,
+        );
+        Ok(output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_inner(
+        &self,
+        q_prepared: impl BufferRef<Backend = Metal>,
+        k_pages: impl BufferRef<Backend = Metal>,
+        v_pages: impl BufferRef<Backend = Metal>,
+        selected_blocks: Option<(impl BufferRef<Backend = Metal>, u32)>,
+        sinks: Option<impl BufferRef<Backend = Metal>>,
+        prefix_length: u32,
+        suffix_length: u32,
+        num_splits: Option<u32>,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
         let layout = self.config.layout;
         let head_dim = layout.head_dim;
         let num_q_heads = self.config.num_q_heads;
@@ -193,8 +278,8 @@ impl PagedAttentionMetal {
         let mut partial_out = command_buffer.allocate_scratch_for_shape(&[partial_rows, head_dim], DataType::F32)?;
         let mut partial_maxs = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
         let mut partial_sums = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
-        let mut output =
-            command_buffer.allocate_scratch_for_shape(&[suffix_length, num_q_heads, head_dim], self.config.data_type)?;
+        let mut output = command_buffer
+            .allocate_scratch_for_shape(&[suffix_length, num_q_heads, head_dim], self.config.data_type)?;
 
         match selected_blocks {
             Some((blocks_buf, blocks_per_query)) => {

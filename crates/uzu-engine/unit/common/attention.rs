@@ -16,7 +16,9 @@ pub(crate) fn kv_layout<B: Backend>(
         AttentionKernelConfig {
             head_dim,
             num_groups: num_kv_heads,
+            num_kv_heads,
             num_q_heads: num_kv_heads,
+            max_context_length: None,
             has_sinks: false,
             gate_row_stride: None,
             per_head_gate: false,

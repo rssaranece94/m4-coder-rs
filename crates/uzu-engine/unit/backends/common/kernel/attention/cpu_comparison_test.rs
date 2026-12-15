@@ -252,7 +252,9 @@ fn attention_windows_sinks_and_head_dims() {
             let config = AttentionKernelConfig {
                 head_dim: dim,
                 num_groups: 2,
+                num_kv_heads: 2,
                 num_q_heads: 8,
+                max_context_length: None,
                 has_sinks: window != Some(0),
                 gate_row_stride: Some(8 * dim + 7),
                 per_head_gate: false,
@@ -292,6 +294,8 @@ fn attention_large_tree_and_f32() {
     let config = AttentionKernelConfig {
         head_dim: 128,
         num_groups: 2,
+        num_kv_heads: 2,
+        max_context_length: None,
         num_q_heads: 8,
         has_sinks: false,
         gate_row_stride: None,
@@ -315,6 +319,8 @@ fn attention_large_tree_and_f32() {
         let config = AttentionKernelConfig {
             head_dim: 256,
             num_groups: 4,
+            num_kv_heads: 4,
+            max_context_length: None,
             num_q_heads: 24,
             has_sinks: true,
             gate_row_stride: None,
@@ -349,6 +355,8 @@ fn attention_single_query() {
                     let config = AttentionKernelConfig {
                         head_dim: dim,
                         num_groups: 2,
+                        num_kv_heads: 2,
+                        max_context_length: None,
                         num_q_heads: q_heads,
                         has_sinks: true,
                         gate_row_stride: Some(q_heads * dim + 7),
@@ -388,6 +396,8 @@ fn attention_vector_partial_rows() {
             let config = AttentionKernelConfig {
                 head_dim: 128,
                 num_groups: 3,
+                num_kv_heads: 3,
+                max_context_length: None,
                 num_q_heads: 6,
                 has_sinks: true,
                 gate_row_stride: Some(6 * 128 + 3),
@@ -427,10 +437,16 @@ fn attention_per_head_gate_matches_cpu() {
                 parent: i as i32 - 1,
             })
             .collect();
-        let use_nodes = if suffix == 1 { nodes } else { chain.as_slice() };
+        let use_nodes = if suffix == 1 {
+            nodes
+        } else {
+            chain.as_slice()
+        };
         let config = AttentionKernelConfig {
             head_dim: 128,
             num_groups: 4,
+            num_kv_heads: 4,
+            max_context_length: None,
             num_q_heads: 16,
             has_sinks: false,
             gate_row_stride: Some(3088),
@@ -828,6 +844,8 @@ fn qsa_sparse_attention_matches_reference() {
         let config = AttentionKernelConfig {
             head_dim,
             num_groups: kv_heads,
+            num_kv_heads: kv_heads,
+            max_context_length: None,
             num_q_heads: q_heads,
             has_sinks,
             gate_row_stride: has_gate.then_some(q_heads * head_dim + 5),

@@ -5,7 +5,11 @@ use crate::{
         Backend, Buffer, CommandBuffer, CommandBufferEncoding, Context, DeviceCapabilities, GlobalGpuBuffer, GpuBuffer,
         Kernels, SparseBuffer,
         gpu_types::{kv_cache_update::Copy, ring::RingParams},
-        kernel::{AttentionKernel, KVCacheUpdateKernel, kv_layout::KVLayout},
+        kernel::{
+            AttentionKernel, KVCacheUpdateKernel,
+            kv_layout::KVLayout,
+            kv_page_layout::{PageBlockedHeadMajorLayout, SPARSE_PAGE_BYTES},
+        },
     },
     encodable_block::{
         batch_topology::BatchTopology,
@@ -32,7 +36,10 @@ const fn suffix_capacity(ring_capacity: Option<u32>) -> u32 {
     }
 }
 
-const fn max_cache_elements(prefix_capacity: u32, suffix_capacity: u32) -> u32 {
+const fn max_cache_elements(
+    prefix_capacity: u32,
+    suffix_capacity: u32,
+) -> u32 {
     prefix_capacity + suffix_capacity
 }
 
@@ -132,6 +139,8 @@ impl KVCacheState {
 
 pub struct KVCache<B: Backend> {
     pub layout: KVLayout,
+    pub paged_layout: Option<PageBlockedHeadMajorLayout>,
+    pub sliding_window_size: Option<u32>,
     pub k_codes: Box<dyn GpuBuffer<Backend = B>>,
     pub v_codes: Box<dyn GpuBuffer<Backend = B>>,
     pub k_scales: Box<dyn GpuBuffer<Backend = B>>,
@@ -156,6 +165,8 @@ impl<B: Backend> KVCache<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<Self, B::Error> {
         Ok(Self {
+            paged_layout: None,
+            sliding_window_size: None,
             k_codes: Box::new(command_buffer.allocate_scratch(layout.code_bytes(max_elements))?),
             v_codes: Box::new(command_buffer.allocate_scratch(layout.code_bytes(max_elements))?),
             k_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
@@ -195,7 +206,11 @@ impl<B: Backend> AttentionState<B> {
         &self,
         sequence_length: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
-    ) -> Result<KVCacheReadback<B>, B::Error> {
+    ) -> Result<Option<KVCacheReadback<B>>, B::Error> {
+        if self.kv.paged_layout.is_some() {
+            return Ok(None);
+        }
+
         let code_bytes = self.kv.layout.code_bytes(sequence_length);
         let scale_bytes = self.kv.layout.scale_bytes(sequence_length);
         let context = command_buffer.context();
@@ -207,7 +222,7 @@ impl<B: Backend> AttentionState<B> {
         command_buffer.encode_copy(self.kv.v_codes.as_ref().subrange(..code_bytes), &mut v_codes);
         command_buffer.encode_copy(self.kv.k_scales.as_ref().subrange(..scale_bytes), &mut k_scales);
         command_buffer.encode_copy(self.kv.v_scales.as_ref().subrange(..scale_bytes), &mut v_scales);
-        Ok(KVCacheReadback {
+        Ok(Some(KVCacheReadback {
             k_codes,
             v_codes,
             k_scales,
@@ -215,7 +230,7 @@ impl<B: Backend> AttentionState<B> {
             code_bytes,
             scale_bytes,
             layout: self.kv.layout,
-        })
+        }))
     }
 
     /// Advances past `length` positions that are never read, leaving their keys and values unwritten.
@@ -231,6 +246,31 @@ impl<B: Backend> AttentionState<B> {
         &mut self,
         target_context_length: u32,
     ) -> Result<usize, B::Error> {
+        if let Some(layout) = self.kv.paged_layout {
+            let active_pages = layout.active_page_indices(target_context_length, 0, self.kv.sliding_window_size);
+            let mut reclaimed_bytes = 0usize;
+            for buffer in [&mut self.kv.k_codes, &mut self.kv.v_codes] {
+                let Some(sparse) = (buffer.as_mut() as &mut dyn Any).downcast_mut::<B::SparseBuffer>() else {
+                    continue;
+                };
+                for head in 0..layout.num_kv_heads {
+                    let base = head as usize * layout.head_stride_bytes();
+                    let keep_start = base + active_pages.start as usize * SPARSE_PAGE_BYTES;
+                    let keep_end = base + active_pages.end as usize * SPARSE_PAGE_BYTES;
+                    let head_end = base + layout.head_stride_bytes();
+                    for range in [base..keep_start, keep_end..head_end] {
+                        if range.start < range.end {
+                            let before = sparse.mapped_page_count();
+                            sparse.unmap_range(range.clone())?;
+                            let after = sparse.mapped_page_count();
+                            reclaimed_bytes += before.saturating_sub(after) * sparse.page_size();
+                        }
+                    }
+                }
+            }
+            return Ok(reclaimed_bytes);
+        }
+
         let elements_required = self.cache.required_prefix_len(target_context_length) + self.suffix_capacity;
         let code_bytes = self.kv.layout.code_bytes(elements_required);
         let scale_bytes = self.kv.layout.scale_bytes(elements_required);
@@ -278,7 +318,15 @@ impl<B: Backend> AttentionState<B> {
                 .expect("Cannot create full attention state with unlimited length for with no RoPE")
         });
 
-        let cache = KVCacheState::new(0, attention.ring_capacity);
+        let paged_layout = attention.kernel.paged_kv_layout();
+        let cache = KVCacheState::new(
+            0,
+            if paged_layout.is_some() {
+                None
+            } else {
+                attention.ring_capacity
+            },
+        );
 
         let num_kv_heads = attention.num_kv_heads.unwrap();
         let head_dim = attention.head_dim;
@@ -294,12 +342,19 @@ impl<B: Backend> AttentionState<B> {
                 Box::new(context.create_buffer_gpu(bytes)?)
             })
         };
+        let (k_codes, v_codes, k_scales, v_scales) = if let Some(paged) = paged_layout {
+            (allocate(paged.total_buffer_bytes())?, allocate(paged.total_buffer_bytes())?, allocate(1)?, allocate(1)?)
+        } else {
+            (allocate(code_bytes)?, allocate(code_bytes)?, allocate(scale_bytes)?, allocate(scale_bytes)?)
+        };
         let kv = KVCache {
-            k_codes: allocate(code_bytes)?,
-            v_codes: allocate(code_bytes)?,
-            k_scales: allocate(scale_bytes)?,
-            v_scales: allocate(scale_bytes)?,
+            k_codes,
+            v_codes,
+            k_scales,
+            v_scales,
             layout,
+            paged_layout,
+            sliding_window_size: attention.ring_capacity,
         };
         let kv_cache_update = <B::Kernels as Kernels>::KVCacheUpdateKernel::new(
             context,
@@ -339,6 +394,26 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         suffix_length: u32,
     ) -> Result<(), B::Error> {
         assert!(suffix_length <= self.suffix_capacity, "suffix exceeds allocated capacity");
+
+        if let Some(layout) = self.kv.paged_layout {
+            let pages = layout.active_page_indices(context_length, suffix_length, self.kv.sliding_window_size);
+            let map_pages = |buffer: &mut dyn GpuBuffer<Backend = B>| -> Result<(), B::Error> {
+                let Some(sparse) = (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() else {
+                    return Ok(());
+                };
+                for head in 0..layout.num_kv_heads {
+                    let start = head as usize * layout.head_stride_bytes() + pages.start as usize * SPARSE_PAGE_BYTES;
+                    let end = head as usize * layout.head_stride_bytes() + pages.end as usize * SPARSE_PAGE_BYTES;
+                    if start < end {
+                        sparse.map_range(start..end)?;
+                    }
+                }
+                Ok(())
+            };
+            map_pages(self.kv.k_codes.as_mut())?;
+            map_pages(self.kv.v_codes.as_mut())?;
+            return Ok(());
+        }
 
         let map = |buffer: &mut dyn GpuBuffer<Backend = B>, bytes: usize| -> Result<(), B::Error> {
             match (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {

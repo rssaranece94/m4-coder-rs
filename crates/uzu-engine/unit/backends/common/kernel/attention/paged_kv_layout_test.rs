@@ -7,7 +7,7 @@ use crate::{
 #[uzu_test]
 fn kv_page_layout_mode_coverage_and_footprints() {
     assert_eq!(KVQuantFormat::Nvfp4.metal_kv_mode(), Some(0));
-    assert_eq!(KVQuantFormat::Int8Wht.metal_kv_mode(), None);
+    assert_eq!(KVQuantFormat::Int8Wht.metal_kv_mode(), Some(3));
     assert_eq!(KVQuantFormat::AsymmetricWht { k_bits: 8, v_bits: 4 }.metal_kv_mode(), Some(1));
     assert_eq!(KVQuantFormat::AsymmetricWht { k_bits: 8, v_bits: 3 }.metal_kv_mode(), Some(2));
     assert_eq!(KVQuantFormat::AsymmetricWht { k_bits: 8, v_bits: 8 }.metal_kv_mode(), None);
