@@ -91,6 +91,19 @@ impl ThinkingGuard {
         }
     }
 
+    /// Observes a resolved job's tokens at most once: `observed` is the job's own flag. A resolved job can pass
+    /// through several observation sites (get_and_queue_pass, resolve_take, re-entry with a `Resolved` job).
+    fn observe_once(
+        &mut self,
+        observed: &mut bool,
+        tokens: &[u64],
+    ) {
+        if !*observed {
+            *observed = true;
+            self.observe_tokens(tokens);
+        }
+    }
+
     fn fill_force_close_bitmask(
         &self,
         bitmask: &mut [u32],
@@ -148,6 +161,17 @@ struct ResolvedJob<B: Backend> {
     hidden_features: Box<[B::ScratchBuffer]>,
     accepted_indices_and_input_tokens: Option<(Box<[u32]>, Box<[u64]>)>,
     capture_span: Option<CaptureMatcherSpan>,
+    /// Set once `output_tokens` were fed to the `ThinkingGuard`, so the job is never counted twice.
+    guard_observed: bool,
+}
+
+impl<B: Backend> ResolvedJob<B> {
+    fn observe_with(
+        &mut self,
+        guard: &mut ThinkingGuard,
+    ) {
+        guard.observe_once(&mut self.guard_observed, &self.output_tokens);
+    }
 }
 
 impl<B: Backend> GenerationJob<B> {
@@ -189,7 +213,7 @@ impl<B: Backend> GenerationJob<B> {
         context: &B::Context,
         grammar: Option<&mut Grammar>,
         timestamps: Option<&TimestampSender>,
-    ) -> Result<&ResolvedJob<B>, LanguageModelStreamError<B>> {
+    ) -> Result<&mut ResolvedJob<B>, LanguageModelStreamError<B>> {
         let owned = mem::replace(self, GenerationJob::Invalid);
         let resolved = match owned {
             GenerationJob::Pending {
@@ -246,6 +270,7 @@ impl<B: Backend> GenerationJob<B> {
                     hidden_features,
                     accepted_indices_and_input_tokens,
                     capture_span,
+                    guard_observed: false,
                 }
             },
             GenerationJob::Resolved(resolved) => resolved,
@@ -253,7 +278,7 @@ impl<B: Backend> GenerationJob<B> {
         };
 
         *self = GenerationJob::Resolved(resolved);
-        let GenerationJob::Resolved(resolved) = &*self else {
+        let GenerationJob::Resolved(resolved) = self else {
             unreachable!()
         };
 
@@ -659,7 +684,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .resolve(&self.model.engine.context, self.options.grammar.as_mut(), self.options.timestamps.as_ref())
             .await?;
         if let Some(guard) = self.thinking_guard.as_mut() {
-            guard.observe_tokens(&resolved.output_tokens);
+            resolved.observe_with(guard);
         }
         let GenerationJob::Resolved(resolved) = job else {
             unreachable!()
@@ -1220,7 +1245,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .resolve(&self.model.engine.context, self.options.grammar.as_mut(), self.options.timestamps.as_ref())
                 .await?;
             if let Some(guard) = self.thinking_guard.as_mut() {
-                guard.observe_tokens(&resolved.output_tokens);
+                resolved.observe_with(guard);
             }
         }
 
@@ -1774,6 +1799,36 @@ mod thinking_guard_tests {
     use uzu_engine_macros::uzu_test;
 
     use super::ThinkingGuard;
+
+    fn test_guard(max_thinking_tokens: u32) -> ThinkingGuard {
+        let vocab = ["a", "b", "<think>", "</think>", "<eos>", "<unk>"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, tok)| (tok.to_string(), id as u32))
+            .collect();
+        let tokenizer = Tokenizer::new(WordLevel::builder().vocab(vocab).unk_token("<unk>".into()).build().unwrap());
+        ThinkingGuard::new(max_thinking_tokens, &tokenizer).expect("guard")
+    }
+
+    #[uzu_test]
+    fn thinking_guard_counts_each_job_once_across_observation_sites() {
+        let mut guard = test_guard(100);
+        guard.observe_tokens(&[2]);
+        let tokens = [0u64];
+        let mut job_observed = false;
+        // get_and_queue_pass: job resolved and observed.
+        guard.observe_once(&mut job_observed, &tokens);
+        // resolve_take: same job resolved again (cached) and observed again.
+        guard.observe_once(&mut job_observed, &tokens);
+        // get_and_queue_pass re-entered with GenerationJob::Resolved(same job).
+        guard.observe_once(&mut job_observed, &tokens);
+        assert_eq!(guard.thinking_tokens_used, 1);
+        // The next job has its own flag and is counted once.
+        let mut next_observed = false;
+        guard.observe_once(&mut next_observed, &[1]);
+        guard.observe_once(&mut next_observed, &[1]);
+        assert_eq!(guard.thinking_tokens_used, 2);
+    }
 
     #[uzu_test]
     fn thinking_guard_forces_close_at_token_budget() {
