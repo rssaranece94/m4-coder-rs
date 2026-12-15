@@ -1,12 +1,9 @@
 name: "Merge benchmark"
 
+# Fork: the upstream self-hosted runners/fleet (benchmark fleet / prefect-benchmarks environment) do not exist here, so this runs on manual dispatch only.
+# CI for this fork is m4-coder.yml.
 on:
-  push:
-    branches:
-      - main
-  issue_comment:
-    types:
-      - created
+  workflow_dispatch:
 
 permissions:
   contents: read

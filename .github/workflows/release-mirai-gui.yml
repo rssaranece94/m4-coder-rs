@@ -2,10 +2,10 @@ name: "Build / release mirai-gui"
 
 # The app ships with every engine release under the engine's version, stamped
 # by `cargo tools sync`; the engine's GitHub Release is also the update feed.
+# Fork: the upstream self-hosted runners/fleet (xcode-27) do not exist here, so this runs on manual dispatch only.
+# CI for this fork is m4-coder.yml.
 on:
   workflow_dispatch:
-  release:
-    types: [published]
 
 permissions:
   contents: read

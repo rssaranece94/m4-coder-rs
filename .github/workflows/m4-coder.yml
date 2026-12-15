@@ -1,0 +1,65 @@
+name: "M4 Coder CI"
+
+# CI for this fork on GitHub-hosted runners. The upstream workflows need self-hosted runners and are dispatch-only.
+# `cargo +nightly fmt --check` is not run: it fails on pre-existing code and the repo is not reformatted here.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github.workflow-{{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The repo's rust-toolchain file is plain `nightly` (undated) with many cross targets, so this follows `nightly` too;
+  # pin both to a dated nightly together if reproducibility is needed. Skips the target downloads.
+  RUSTUP_TOOLCHAIN: nightly
+  RUSTC_BOOTSTRAP: "1"
+  MACOSX_DEPLOYMENT_TARGET: "27.0"
+
+jobs:
+  check-and-test:
+    name: Check and test (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cross-crate check (cpu)
+        run: >-
+          cargo check -p uzu-engine -p cli -p uzu -p nagare --no-default-features
+          --features cli/cpu,uzu-engine/cpu,uzu/cpu --tests
+
+      - name: Check uzu-engine (cpu,ane)
+        run: cargo check -p uzu-engine --no-default-features --features cpu,ane --tests
+
+      - name: Check cli (cpu,ane)
+        run: cargo check -p cli --no-default-features --features cpu,ane --tests
+
+      - name: Test uzu-engine (cpu)
+        run: cargo test -p uzu-engine --no-default-features --features cpu --lib
+
+      - name: Test uzu-engine (cpu,ane)
+        run: cargo test -p uzu-engine --no-default-features --features cpu,ane --lib
+
+      - name: Test cli (cpu)
+        run: cargo test -p cli --no-default-features --features cpu
+
+      - name: Test cli (cpu,ane)
+        run: cargo test -p cli --no-default-features --features cpu,ane
+
+      - name: Test uzu (cpu)
+        run: cargo test -p uzu --no-default-features --features cpu --lib

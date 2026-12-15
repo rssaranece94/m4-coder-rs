@@ -1,5 +1,7 @@
 name: "Release"
 
+# Fork: the upstream self-hosted runners/fleet (prefect-github-actions) do not exist here, so this runs on manual dispatch only.
+# CI for this fork is m4-coder.yml.
 on:
   workflow_dispatch:
     inputs:
