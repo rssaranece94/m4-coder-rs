@@ -154,6 +154,34 @@ impl ThinkingGuard {
         self.force_close_root_row(bitmask, vocab_size)
     }
 
+    /// Combines the forced `</think>` with the grammar's mask (grammar fill first, then this).
+    ///
+    /// `grammar_filled` says whether `bitmask` currently holds a grammar mask. If it does and its root row
+    /// disallows `</think>`, the mask is left untouched (the grammar wins; forcing would leave an empty row) and
+    /// `false` is returned. Otherwise a permissive mask is set up when there is no grammar mask, and the root row
+    /// is forced to `</think>` (other rows are untouched). Returns whether the close was forced.
+    fn force_close_unless_grammar_forbids(
+        &self,
+        bitmask: &mut [u32],
+        vocab_size: usize,
+        grammar_filled: bool,
+    ) -> bool {
+        let tok = self.think_end_token_id as usize;
+        if grammar_filled {
+            let allowed = tok < vocab_size && bitmask.get(tok / 32).is_some_and(|word| (word >> (tok % 32)) & 1 == 1);
+            if !allowed {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    eprintln!("[thinking][debug] grammar disallows `</think>` at the root row; grammar wins, not forcing the close");
+                });
+                return false;
+            }
+        } else {
+            bitmask.fill(u32::MAX);
+        }
+        self.force_close_root_row(bitmask, vocab_size)
+    }
+
     /// Overwrites only row 0 of `bitmask` with the force-close mask, leaving other rows (e.g. grammar masks)
     /// untouched. Returns false, changing nothing, when `</think>` cannot be represented.
     fn force_close_root_row(
@@ -777,10 +805,16 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
                 .map_err(LanguageModelStreamError::Backend)?;
             if force_think_close {
-                self.thinking_guard
-                    .as_ref()
-                    .unwrap()
-                    .fill_force_close_bitmask(bitmask.as_slice_mut(), self.model.vocab_size);
+                // Grammar first, then force `</think>` only if the grammar's root row allows it.
+                let grammar_filled = match self.options.grammar.as_mut() {
+                    Some(grammar) => grammar.next_bitmask(bitmask.as_slice_mut()),
+                    None => false,
+                };
+                self.thinking_guard.as_ref().unwrap().force_close_unless_grammar_forbids(
+                    bitmask.as_slice_mut(),
+                    self.model.vocab_size,
+                    grammar_filled,
+                );
                 Some(bitmask)
             } else if let Some(grammar) = self.options.grammar.as_mut()
                 && grammar.next_bitmask(bitmask.as_slice_mut())
@@ -1122,10 +1156,16 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .map_err(LanguageModelStreamError::Backend)?;
 
             if force_think_close {
-                self.thinking_guard
-                    .as_ref()
-                    .unwrap()
-                    .fill_force_close_bitmask(bitmask.as_slice_mut(), self.model.vocab_size);
+                // Grammar first, then force `</think>` only if the grammar's root row allows it.
+                let grammar_filled = match self.options.grammar.as_mut() {
+                    Some(grammar) => grammar.next_bitmask(bitmask.as_slice_mut()),
+                    None => false,
+                };
+                self.thinking_guard.as_ref().unwrap().force_close_unless_grammar_forbids(
+                    bitmask.as_slice_mut(),
+                    self.model.vocab_size,
+                    grammar_filled,
+                );
                 Some(bitmask)
             } else if let Some(grammar) = self.options.grammar.as_mut()
                 && grammar.next_bitmask(bitmask.as_slice_mut())
@@ -1524,14 +1564,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 };
 
                 if force_think_close {
-                    // Rows 1.. keep their grammar masks; only the root row is forced to `</think>`.
-                    if !was_filled {
-                        bitmask.as_slice_mut().fill(u32::MAX);
-                    }
-                    self.thinking_guard
-                        .as_ref()
-                        .unwrap()
-                        .force_close_root_row(bitmask.as_slice_mut(), self.model.vocab_size);
+                    // Rows 1.. keep their grammar masks; the root row is forced to `</think>` unless the
+                    // grammar forbids it there (the grammar wins, so the row is never empty).
+                    self.thinking_guard.as_ref().unwrap().force_close_unless_grammar_forbids(
+                        bitmask.as_slice_mut(),
+                        self.model.vocab_size,
+                        was_filled,
+                    );
                     Some(bitmask)
                 } else {
                     was_filled.then_some(bitmask)
@@ -2152,6 +2191,51 @@ mod thinking_guard_tests {
         guard.observe_tokens(&[2]);
         assert!(guard.should_force_close());
         guard.observe_tokens(&[3]);
+        assert!(!guard.should_force_close());
+    }
+
+    #[uzu_test]
+    fn force_close_yields_to_a_grammar_that_forbids_close() {
+        let guard = test_guard(0);
+        // Row 0 allows only tokens 0 and 1 (not `</think>` = 3); row 1 is arbitrary.
+        let mut bitmask = [0b000011u32, 0b110];
+        assert!(!guard.force_close_unless_grammar_forbids(&mut bitmask, 6, true));
+        assert_eq!(bitmask, [0b000011, 0b110]);
+        assert_ne!(bitmask[0], 0);
+    }
+
+    #[uzu_test]
+    fn force_close_applies_when_grammar_allows_close_or_no_grammar() {
+        let guard = test_guard(0);
+        let mut bitmask = [0b001011u32, 0b110];
+        assert!(guard.force_close_unless_grammar_forbids(&mut bitmask, 6, true));
+        assert_eq!(bitmask, [1 << 3, 0b110]);
+
+        // No grammar mask: stale contents are replaced, later rows stay permissive.
+        let mut bitmask = [0xDEAD_BEEFu32, 0xDEAD_BEEF];
+        assert!(guard.force_close_unless_grammar_forbids(&mut bitmask, 6, false));
+        assert_eq!(bitmask, [1 << 3, u32::MAX]);
+    }
+
+    #[uzu_test]
+    fn thinking_budget_is_enforced_when_the_prompt_opened_think() {
+        let mut guard = test_guard(2);
+        // Prompt (as observed at prefill) ends with `<think>`; the model never emits it itself.
+        guard.observe_tokens(&[0, 1, 2]);
+        assert!(guard.in_thinking);
+        assert!(!guard.should_force_close());
+        guard.observe_tokens(&[0]);
+        assert!(!guard.should_force_close());
+        guard.observe_tokens(&[1]);
+        assert!(guard.should_force_close());
+        guard.observe_tokens(&[3]);
+        assert!(!guard.should_force_close());
+    }
+
+    #[uzu_test]
+    fn closed_think_in_prompt_does_not_arm_the_guard() {
+        let mut guard = test_guard(0);
+        guard.observe_tokens(&[2, 0, 3, 1]);
         assert!(!guard.should_force_close());
     }
 }
