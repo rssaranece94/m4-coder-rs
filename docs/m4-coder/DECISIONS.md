@@ -87,3 +87,15 @@
   4. **Kill switch:** `UZU_GOVERNOR_PER_ENGINE=1` restores isolated per-engine accounting without a code change.
   5. `MemorySnapshot` gains `process_reserved_bytes` (additive); `effective_used_bytes` and pressure use it.
 - **Known limits:** the transient packed weight copies made while building MoE layers (`backends/metal/kernel/moe/mega.rs`) are still not reserved; an engine with a small custom limit can be refused because of another engine's reservations (intended). Rollback: revert the commit, or set `UZU_GOVERNOR_PER_ENGINE=1`.
+
+## ADR-009: Phase 5 Sidecar GPU/ANE Routing (opt-in `auto` mode)
+- **Date:** 2026-12-15
+- **Status:** Accepted
+- **Context:** The user wants the LFM3 sidecar on the GPU when it is free and on the ANE when the Qwen4 coder is using the GPU. Until now ANE use was static (whenever eligible), and compactor jobs waited for every coder request to finish, so they never used the ANE while the coder was busy. User measurements on the M4 Pro: ANE prefill (with CPU attention) ~388 tok/s vs Metal ~1906 tok/s, at higher power, so ANE only pays off while the GPU is busy.
+- **Decisions:**
+  1. **Opt-in mode, default unchanged:** `--sidecar-routing static|auto` (env `UZU_SIDECAR_ROUTING`; the flag wins). `static` is byte-for-byte today's behaviour.
+  2. **Prefill decision in `auto`:** after all ANE eligibility checks (including the 4096-token cap), the sidecar prefills on the ANE only while a coder request is active (`GpuPriorityArbiter::active_coder_count() > 0`), otherwise on Metal. The signal is per coder HTTP request (also counts queued requests; the coder session is serial, so a queued request implies a running one). The decision is made once at prefill start; ANE cannot take over a prefill already running on Metal or vice versa.
+  3. **Compactor in `auto` (user choice: "run now on ANE"):** when a coder is active, the sidecar has an ANE binding, and a conservative size bound (bytes/2.5 + 128 template tokens ≤ cap − cap/8) says the prompt fits, the job starts immediately; its short decode (≤512–768 tokens) shares the GPU with the coder. Otherwise it waits as before. The mode is injected via `CompactorConfig.sidecar_routing`.
+  4. **Decode stays on Metal** (ANE decode is impractical); sidecar chat requests keep running concurrently with the coder as before.
+  5. **Observability:** arbiter counters `sidecar_prefills_on_ane` (successful ANE prefills) and `sidecar_prefills_on_metal_by_routing`, plus log lines; a startup warning when `auto` cannot take effect (no `--enable-ane-lfm3`, no sidecar model, or no ANE binding).
+- **Known limits:** with the default cap the compactor run-now window is narrow (tool outputs of ~8.0–8.2k chars); larger filter inputs and episode summaries still wait. Shrinking filter input to fit the ANE was rejected for now because it lowers summary quality and the summary is cached. Multi-turn sidecar prompts (`context_length > 0`) still cannot use the ANE; that needs Metal→ANE state transfer and is deferred to its own phase (user decision). Counters have no HTTP endpoint yet. Rollback: leave `--sidecar-routing` unset (default `static`), or revert the Phase 5 commits.
