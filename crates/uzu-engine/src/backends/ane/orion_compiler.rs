@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(test)]
 use half::f16;
 
 use super::{ANE_SEQ_BUCKETS, AneError, iosurface_bridge::AneIoSurface, runtime::AneCompiledModel};
@@ -23,6 +24,7 @@ pub fn choose_seq_bucket(seq_len: u32) -> u32 {
 }
 
 /// Builds a 128-byte MIL `BLOBFILE` payload wrapping FP16 weights for ANE 1x1 conv templates.
+#[cfg(test)]
 pub fn build_fp16_blobfile(weights: &[f16]) -> Vec<u8> {
     let data_bytes = std::mem::size_of_val(weights);
     let mut buf = vec![0u8; 128 + data_bytes];
@@ -52,12 +54,14 @@ pub enum OrionTemplateKey {
     },
     /// Fused LFM3 SwiGLU MLP block inside M4 ANE 32 MB SRAM:
     /// `up = W_up @ x`, `gate = W_gate @ x`, `y = W_down @ (up * silu(gate))`.
+    #[cfg(test)]
     SwiGluMlp {
         model_dim: u32,
         hidden_dim: u32,
         seq_bucket: u32,
     },
     /// Static BLOBFILE 1x1 conv template for Orion disk-patch delta reload.
+    #[cfg(test)]
     Conv1x1Static {
         in_c: u32,
         out_c: u32,
@@ -91,6 +95,7 @@ fn mil_linear_1x1(
 
 /// Generates MIL 1.3 text for fused SwiGLU MLP block (`a_x`, `b_w_up`, `c_w_gate`, `d_w_down`).
 /// Alphabetical input naming locks indices `0: a_x, 1: b_w_up, 2: c_w_gate, 3: d_w_down`.
+#[cfg(test)]
 fn mil_swiglu_mlp(
     model_dim: u32,
     hidden_dim: u32,
@@ -128,6 +133,7 @@ fn mil_swiglu_mlp(
     )
 }
 
+#[cfg(test)]
 fn mil_conv1x1_static(
     in_c: u32,
     out_c: u32,
@@ -187,6 +193,7 @@ impl OrionTemplateCache {
         Ok(Arc::clone(map.entry(key).or_insert(compiled)))
     }
 
+    #[cfg(test)]
     pub fn get_or_compile_swiglu_mlp(
         &self,
         model_dim: u32,
@@ -208,6 +215,7 @@ impl OrionTemplateCache {
         Ok(Arc::clone(map.entry(key).or_insert(compiled)))
     }
 
+    #[cfg(test)]
     pub fn compile_static_conv1x1(
         &self,
         in_c: u32,
@@ -242,6 +250,7 @@ impl OrionTemplateCache {
         guard.evaluate(&[x, w], &[y])
     }
 
+    #[cfg(test)]
     pub fn eval_swiglu_mlp(
         &self,
         model_dim: u32,

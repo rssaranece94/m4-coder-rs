@@ -16,6 +16,7 @@ use crate::{
         },
         metal::{
             Metal,
+            buffer::MetalBufferExt,
             command_buffer::MetalCommandBufferEncoding,
             context::MetalContext,
             error::MetalError,
@@ -29,6 +30,20 @@ use crate::{
 };
 
 const MEGA_MAX_BATCH: u32 = 32;
+const METAL_BUFFER_ALIGNMENT_BYTES: usize = 16;
+
+fn validate_mxfp8_host_layout(
+    model_dim: u32,
+    offsets: impl Iterator<Item = usize>,
+) -> Result<(), MetalError> {
+    if !model_dim.is_multiple_of(32) {
+        return Err(MetalError::InvalidArgument("MXFP8 MoE model_dim is not divisible by 32".to_owned()));
+    }
+    if offsets.into_iter().any(|offset| !offset.is_multiple_of(METAL_BUFFER_ALIGNMENT_BYTES)) {
+        return Err(MetalError::InvalidArgument("MXFP8 MoE buffer offset is not 16-byte aligned".to_owned()));
+    }
+    Ok(())
+}
 
 fn fused_shared_batch_bucket(batch_dim: u32) -> Option<(usize, u32)> {
     match batch_dim {
@@ -203,9 +218,21 @@ impl MoeKernel for MetalMoeKernel {
         let Some((bucket_idx, max_batch)) = fused_shared_batch_bucket(batch_dim) else {
             return Ok(false);
         };
+        let offsets = [
+            input.downcast().1,
+            up_codes.downcast().1,
+            up_scales.downcast().1,
+            gate_codes.downcast().1,
+            gate_scales.downcast().1,
+            down_codes.downcast().1,
+            down_scales.downcast().1,
+            routed_output.downcast().1,
+        ];
+        validate_mxfp8_host_layout(model_dim, offsets.iter().copied())?;
         if !model_dim.is_multiple_of(32) || !hidden_dim.is_multiple_of(32) || (max_batch == 1 && hidden_dim > 2048) {
             return Ok(false);
         }
+
         let has_shared_gate = shared_gate_weights.is_some();
         let mut hidden = command_buffer.allocate_scratch_for_shape(&[batch_dim, hidden_dim], DataType::BF16)?;
         let mut gate_scale = if has_shared_gate {
@@ -248,6 +275,18 @@ impl MoeKernel for MetalMoeKernel {
             command_buffer,
         );
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod host_layout_tests {
+    use super::validate_mxfp8_host_layout;
+
+    #[uzu_engine_macros::uzu_test]
+    fn mxfp8_moe_host_layout_rejects_invalid_size_and_offsets() {
+        assert!(validate_mxfp8_host_layout(31, [0].into_iter()).is_err());
+        assert!(validate_mxfp8_host_layout(32, [15].into_iter()).is_err());
+        assert!(validate_mxfp8_host_layout(32, [16].into_iter()).is_ok());
     }
 }
 

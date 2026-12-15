@@ -37,4 +37,6 @@ pub enum MetalError {
         function_name: String,
         error: String,
     },
+    #[error("Invalid Metal host layout: {0}")]
+    InvalidArgument(String),
 }

@@ -2343,25 +2343,42 @@ fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
             n as f64 / dt
         };
 
-        // 1. Solo Qwen4 baseline
-        let solo_tok_s = run_qwen4_tg128().await;
-
-        // 2. Concurrent Qwen4 tg128 (Metal CoderGpuGuard) + LFM3 4K prefill (ANE SidecarAneGuard)
+        // Warm both paths before measuring so Metal/ANE clock ramp-up does not bias either sample.
         let arbiter_bg = engine.governor().arbiter().clone();
-        let ane_handle = std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let out = ane_binding
-                .prefill_tokens(&lfm_ids, Some(&arbiter_bg))
-                .expect("concurrent LFM3 4K ANE prefill");
-            (out.tokens_processed, t0.elapsed().as_secs_f64(), out.compiler_invocations)
-        });
-        let conc_tok_s = run_qwen4_tg128().await;
-        let (ane_toks, ane_sec, compiles) = ane_handle.join().expect("join ANE thread");
+        let run_concurrent = async || {
+            let arbiter_bg = arbiter_bg.clone();
+            let ane_binding = ane_binding.clone();
+            let lfm_ids = lfm_ids.clone();
+            let ane_handle = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let out = ane_binding
+                    .prefill_tokens(&lfm_ids, Some(&arbiter_bg))
+                    .expect("concurrent LFM3 4K ANE prefill");
+                (out.tokens_processed, t0.elapsed().as_secs_f64(), out.compiler_invocations)
+            });
+            let qwen_tok_s = run_qwen4_tg128().await;
+            let (ane_toks, ane_sec, compiles) = ane_handle.join().expect("join ANE thread");
+            (qwen_tok_s, ane_toks, ane_sec, compiles)
+        };
+
+        let _ = run_qwen4_tg128().await;
+        let _ = run_concurrent().await;
+
+        // Alternate steady-state measurements to avoid ordering/ramp-up bias.
+        let solo1 = run_qwen4_tg128().await;
+        let (conc1, ane_toks1, ane_sec1, compiles1) = run_concurrent().await;
+        let (conc2, ane_toks2, ane_sec2, compiles2) = run_concurrent().await;
+        let solo2 = run_qwen4_tg128().await;
+        let solo_tok_s = (solo1 + solo2) / 2.0;
+        let conc_tok_s = (conc1 + conc2) / 2.0;
+        let ane_toks = ane_toks1 + ane_toks2;
+        let ane_sec = ane_sec1 + ane_sec2;
+        let compiles = compiles1 + compiles2;
 
         let slowdown_pct = ((solo_tok_s - conc_tok_s) / solo_tok_s) * 100.0;
         let wired_gib = engine.current_memory_usage().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
         eprintln!(
-            "[gate6c_concurrent] qwen4_solo={solo_tok_s:.2} tok/s qwen4_concurrent={conc_tok_s:.2} tok/s (drop={slowdown_pct:.1}%), lfm3_4k_ane={ane_toks} toks in {ane_sec:.2}s ({:.1} tok/s prefill, compiles={compiles}), wired={wired_gib:.2} GiB",
+            "[gate6c_concurrent] qwen4_solo={solo_tok_s:.2} tok/s (samples={solo1:.2},{solo2:.2}) qwen4_concurrent={conc_tok_s:.2} tok/s (samples={conc1:.2},{conc2:.2}, drop={slowdown_pct:.1}%), lfm3_4k_ane={ane_toks} toks in {ane_sec:.2}s ({:.1} tok/s prefill, compiles={compiles}), wired={wired_gib:.2} GiB",
             ane_toks as f64 / ane_sec
         );
         assert_eq!(engine.governor().arbiter().active_ane_sidecar_count(), 0);

@@ -21,6 +21,32 @@ pub const ANE_PREFILL_MIN_BATCH: u32 = 32;
 
 /// Bucketed Orion MIL sequence lengths compiled once per template (`S in {64, 256, 512}`).
 pub const ANE_SEQ_BUCKETS: [u32; 3] = [64, 256, 512];
+#[cfg(any(test, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) const ANE_COMPILE_WARNING_COUNT: usize = 100;
+#[cfg(any(test, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) const ANE_COMPILE_SAFETY_CAP: usize = 115;
+
+#[cfg(any(test, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn validate_compile_budget(current_count: usize) -> Result<(), AneError> {
+    if current_count >= ANE_COMPILE_SAFETY_CAP {
+        return Err(AneError::CompileBudgetExceeded(format!(
+            "refusing compile {}/{}; Apple ANE has an approximately 119-compilation process limit",
+            current_count + 1,
+            ANE_COMPILE_SAFETY_CAP
+        )));
+    }
+    if current_count >= ANE_COMPILE_WARNING_COUNT {
+        eprintln!(
+            "[ane] compile budget warning: {} of {} safety-cap compiles used",
+            current_count + 1,
+            ANE_COMPILE_SAFETY_CAP
+        );
+    }
+    Ok(())
+}
 
 #[cfg(all(test, feature = "ane", target_os = "macos"))]
 #[path = "../../../unit/backends/ane/iosurface_bridge_test.rs"]
@@ -36,6 +62,8 @@ pub enum AneError {
     },
     #[error("ANE MIL compilation failed: {0}")]
     CompileFailed(String),
+    #[error("ANE compile budget exceeded: {0}")]
+    CompileBudgetExceeded(String),
     #[error("ANE model load failed: {0}")]
     LoadFailed(String),
     #[error("ANE evaluation failed: {0}")]
@@ -55,4 +83,15 @@ pub use runtime::{AneDeviceInfo, device_info, is_available};
 #[cfg(not(all(feature = "ane", target_os = "macos")))]
 pub fn is_available() -> bool {
     false
+}
+
+#[cfg(test)]
+mod compile_budget_tests {
+    use super::{ANE_COMPILE_SAFETY_CAP, validate_compile_budget};
+
+    #[uzu_engine_macros::uzu_test]
+    fn compile_budget_rejects_compiles_above_safety_cap() {
+        assert!(validate_compile_budget(ANE_COMPILE_SAFETY_CAP - 1).is_ok());
+        assert!(validate_compile_budget(ANE_COMPILE_SAFETY_CAP).is_err());
+    }
 }

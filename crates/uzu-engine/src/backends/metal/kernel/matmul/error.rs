@@ -29,6 +29,11 @@ pub enum MatmulMetalError {
         path: &'static str,
         reason: &'static str,
     },
+    #[error("Invalid host layout on path {path}: {reason}")]
+    InvalidHostLayout {
+        path: &'static str,
+        reason: &'static str,
+    },
     #[error("gathered readout requires the GEMV path, but shape (m={m}, n={n}) routes to GEMM")]
     UnsupportedGather {
         m: u32,

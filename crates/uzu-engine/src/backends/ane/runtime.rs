@@ -7,7 +7,10 @@ use std::{
     ffi::{CStr, c_char, c_void},
     path::{Path, PathBuf},
     ptr,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use objc2::{
@@ -16,10 +19,15 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool},
 };
 
-use super::{AneError, iosurface_bridge::AneIoSurface};
+use super::{AneError, iosurface_bridge::AneIoSurface, validate_compile_budget};
 
 const ANE_FRAMEWORK_PATH: &CStr = c"/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine";
 const DEFAULT_ANE_QOS: u32 = 21;
+static ANE_COMPILE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn reserve_compile_slot() -> Result<(), AneError> {
+    validate_compile_budget(ANE_COMPILE_COUNT.fetch_add(1, Ordering::Relaxed))
+}
 
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {
@@ -213,6 +221,7 @@ impl AneCompiledModel {
         if !device_info().is_some_and(|d| d.has_ane) {
             return Err(AneError::Unavailable("host _ANEDeviceInfo.hasANE == false"));
         }
+        reserve_compile_slot()?;
 
         unsafe {
             let mil_data = nsdata(mil_text.as_bytes())?;

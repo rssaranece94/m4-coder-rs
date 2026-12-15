@@ -25,6 +25,31 @@ use crate::{
 };
 
 const MICROFLOAT_GEMV_MAX_BATCH: u32 = 8;
+const METAL_BUFFER_ALIGNMENT_BYTES: usize = 16;
+
+fn validate_microfloat_host_layout(
+    format: MicrofloatFormat,
+    in_vec_size: u32,
+    offsets: impl Iterator<Item = usize>,
+) -> Result<(), MatmulMetalError> {
+    let required_multiple = match format {
+        MicrofloatFormat::Nvfp4 => 16,
+        MicrofloatFormat::Mxfp4 | MicrofloatFormat::Mxfp8 => 32,
+    };
+    if !in_vec_size.is_multiple_of(required_multiple) {
+        return Err(MatmulMetalError::InvalidHostLayout {
+            path: "Microfloat",
+            reason: "in_vec_size is not divisible by the format group alignment",
+        });
+    }
+    if offsets.into_iter().any(|offset| !offset.is_multiple_of(METAL_BUFFER_ALIGNMENT_BYTES)) {
+        return Err(MatmulMetalError::InvalidHostLayout {
+            path: "Microfloat",
+            reason: "buffer offset is not 16-byte aligned",
+        });
+    }
+    Ok(())
+}
 
 fn fused_batch_bucket(batch_size: u32) -> Option<(usize, u32)> {
     match batch_size {
@@ -410,6 +435,17 @@ impl MicrofloatKernel {
         }
 
         let a_sub = a_values.subrange(a_offset..);
+        let mut offsets = [0usize; 4];
+        offsets[0] = a_sub.parts().1.start;
+        offsets[1] = microfloat.codes.parts().1.start;
+        offsets[2] = microfloat.scales.parts().1.start;
+        let offset_count = if let Some(global_scale) = microfloat.global_scale {
+            offsets[3] = global_scale.parts().1.start;
+            4
+        } else {
+            3
+        };
+        validate_microfloat_host_layout(microfloat.format, k, offsets[..offset_count].iter().copied())?;
         let context = command_buffer.context();
 
         if m <= MICROFLOAT_GEMV_MAX_BATCH || gather.is_some() {
@@ -511,5 +547,19 @@ impl MicrofloatKernel {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_layout_tests {
+    use super::validate_microfloat_host_layout;
+    use crate::backends::common::gpu_types::microfloat::MicrofloatFormat;
+
+    #[uzu_engine_macros::uzu_test]
+    fn microfloat_host_layout_rejects_invalid_size_and_offsets() {
+        assert!(validate_microfloat_host_layout(MicrofloatFormat::Nvfp4, 15, [0].into_iter()).is_err());
+        assert!(validate_microfloat_host_layout(MicrofloatFormat::Mxfp8, 31, [0].into_iter()).is_err());
+        assert!(validate_microfloat_host_layout(MicrofloatFormat::Nvfp4, 16, [1].into_iter()).is_err());
+        assert!(validate_microfloat_host_layout(MicrofloatFormat::Mxfp8, 32, [16].into_iter()).is_ok());
     }
 }

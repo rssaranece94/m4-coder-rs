@@ -99,7 +99,7 @@ kernel void moe_icb_chunk_ffn(
     device const float* w_down      [[buffer(3)]],
     device const LptChunkTask& task [[buffer(4)]],
     constant const ChunkDims& dims  [[buffer(5)]],
-    device float* output            [[buffer(6)]],
+    device atomic_float* output     [[buffer(6)]],
     uint tid                        [[thread_position_in_grid]]
 ) {
     uint m_idx = tid % dims.model_dim;
@@ -127,7 +127,11 @@ kernel void moe_icb_chunk_ffn(
         float silu = gate_sum / (1.0f + exp(-gate_sum));
         acc += (silu * up_sum) * w_down[expert_down_base + size_t(m_idx) * dims.hidden_dim + h];
     }
-    output[size_t(token) * dims.model_dim + m_idx] += acc;
+    atomic_fetch_add_explicit(
+        output + size_t(token) * dims.model_dim + m_idx,
+        acc,
+        memory_order_relaxed
+    );
 }
 "#;
 

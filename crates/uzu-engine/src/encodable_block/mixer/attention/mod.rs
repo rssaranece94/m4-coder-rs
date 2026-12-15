@@ -82,6 +82,8 @@ pub enum AttentionNewError<B: Backend> {
     ParameterLoader(#[from] ParameterLoaderError<B>),
     #[error("Linear error: {0}")]
     Linear(#[from] LinearBlockError<B>),
+    #[error("Unsupported attention configuration: {0}")]
+    UnsupportedConfiguration(&'static str),
 }
 
 #[derive(Debug, Error)]
@@ -92,6 +94,29 @@ pub enum AttentionEncodeError<B: Backend> {
     Linear(#[from] LinearEncodeError<B>),
     #[error("Attention kernel error: {0}")]
     Kernel(#[source] <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::Error),
+    #[error("Unsupported attention configuration: {0}")]
+    UnsupportedConfiguration(&'static str),
+}
+
+fn validate_supported_attention_config(
+    logit_soft_cap: Option<f32>,
+    has_log_scaling_config: bool,
+    has_stacked_projection_config: bool,
+) -> Result<(), &'static str> {
+    if logit_soft_cap.is_some() {
+        return Err("logit soft capping");
+    }
+    if has_log_scaling_config {
+        return Err("log scaling");
+    }
+    if has_stacked_projection_config {
+        return Err("stacked projections");
+    }
+    Ok(())
+}
+
+fn validate_separate_qkv_input() -> Result<(), &'static str> {
+    Err("separate QKV projections")
 }
 
 impl<B: Backend> Attention<B> {
@@ -178,15 +203,12 @@ impl<B: Backend> Attention<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, AttentionNewError<B>> {
-        if config.logit_soft_cap.is_some() {
-            todo!("attention logit soft capping");
-        }
-        if config.log_scaling_config.is_some() {
-            todo!("attention log scaling");
-        }
-        if config.stacked_projection_config.is_some() {
-            todo!("attention stacked projections");
-        }
+        validate_supported_attention_config(
+            config.logit_soft_cap,
+            config.log_scaling_config.is_some(),
+            config.stacked_projection_config.is_some(),
+        )
+        .map_err(AttentionNewError::UnsupportedConfiguration)?;
 
         let is_kv_sharing = config.is_kv_sharing;
 
@@ -323,12 +345,17 @@ impl<B: Backend> Attention<B> {
             let command_buffer = &mut *command_buffer.debug_group("attention proj");
             match hidden {
                 SublayerInput::Single(hidden) => self.projection.encode(hidden, batch_dim.size(), command_buffer)?,
-                #[expect(unused_variables)]
                 SublayerInput::Separate {
                     query,
                     key,
                     value,
-                } => todo!("separate QKV projections"),
+                } => {
+                    let _ = (query, key, value);
+                    if let Err(reason) = validate_separate_qkv_input() {
+                        return Err(AttentionEncodeError::UnsupportedConfiguration(reason));
+                    }
+                    unreachable!("separate QKV input validation always fails");
+                },
             }
         };
 
@@ -670,6 +697,19 @@ impl<B: Backend> Mixer<B> for Attention<B> {
             self.append_projected_kv(&kv_rows, kv_row_stride as u32, count, state, command_buffer)?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod unsupported_config_tests {
+    use super::{validate_separate_qkv_input, validate_supported_attention_config};
+
+    #[uzu_engine_macros::uzu_test]
+    fn unsupported_attention_config_branches_return_errors() {
+        assert_eq!(validate_supported_attention_config(Some(1.0), false, false), Err("logit soft capping"));
+        assert_eq!(validate_supported_attention_config(None, true, false), Err("log scaling"));
+        assert_eq!(validate_supported_attention_config(None, false, true), Err("stacked projections"));
+        assert_eq!(validate_separate_qkv_input(), Err("separate QKV projections"));
     }
 }
 
