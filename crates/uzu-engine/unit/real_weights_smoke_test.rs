@@ -710,6 +710,8 @@ fn real_weights_qwen4_64_token_ollama_parity() {
         skip_or_fail("qwen4_parity", "local /Users/Shared/ollama manifests not present");
         return;
     }
+    // Each Qwen4 load wires ~40 GiB: never let two run at once.
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // Recorded from `qwen4:35b-a3b-nvfp4` on local Ollama (`temperature=0, repeat_penalty=1.0, top_k=1, num_predict=64`).
     const CONTEXT: [u64; 113] = [
@@ -802,6 +804,8 @@ fn real_weights_qwen4_tg128_speed() {
         skip_or_fail("qwen4_tg128", "local /Users/Shared/ollama manifests not present");
         return;
     }
+    // Each Qwen4 load wires ~40 GiB: never let two run at once.
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     const PROMPT: [u64; 49] = [
         248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 32671,
@@ -1150,6 +1154,8 @@ fn real_weights_qwen4_profile_1tok() {
         skip_or_fail("qwen4_profile_1tok", "local /Users/Shared/ollama manifests not present");
         return;
     }
+    // Each Qwen4 load wires ~40 GiB: never let two run at once.
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     use crate::{backends::common::TimestampSource, utils::timestamps::TimestampSender};
     use std::collections::BTreeMap;
