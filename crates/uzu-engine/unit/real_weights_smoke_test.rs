@@ -1,10 +1,10 @@
-use std::{path::Path, sync::Mutex, time::Instant};
-
-static GPU_MEM_TEST_LOCK: Mutex<()> = Mutex::new(());
+use std::{path::Path, time::Instant};
 
 use half::bf16;
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use uzu_engine_macros::uzu_test;
+
+use crate::tests::util::GPU_MEM_TEST_LOCK;
 
 use crate::{
     backends::{
@@ -1291,6 +1291,73 @@ fn real_weights_qwen4_profile_1tok() {
     });
 }
 
+/// Minimum decode tok/s for gate6b, or `None` when the speed assertion is skipped. `env` is `UZU_GATE6B_MIN_TOKS`
+/// (wins when set, on any power source; panics if not a finite f64), `on_ac` is `Some(true)` on AC power,
+/// `Some(false)` on battery and `None` when undetected (treated as AC).
+/// Defaults: `Some(75.0)` on AC (DFlash2 measures ~80 tok/s); `None` on battery, where decode speed is throttled and
+/// a lowered bar (~base decode speed) would hide a DFlash2 regression, so only parity is asserted there.
+fn gate6b_min_toks(
+    env: Option<&str>,
+    on_ac: Option<bool>,
+) -> Option<f64> {
+    if let Some(raw) = env {
+        return match raw.trim().parse::<f64>() {
+            Ok(value) if value.is_finite() => Some(value),
+            _ => panic!("UZU_GATE6B_MIN_TOKS must be a finite number (tok/s), got {raw:?}"),
+        };
+    }
+    if on_ac.unwrap_or(true) { Some(75.0) } else { None }
+}
+
+/// Reads the power source from `pmset -g batt`; `None` if the command fails or the output is unrecognised.
+fn detect_on_ac_power() -> Option<bool> {
+    let output = std::process::Command::new("pmset").args(["-g", "batt"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    if text.contains("AC Power") {
+        Some(true)
+    } else if text.contains("Battery Power") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Returns the gate6b threshold and a description of where it came from.
+fn gate6b_min_toks_from_environment() -> (Option<f64>, &'static str) {
+    let env = std::env::var("UZU_GATE6B_MIN_TOKS").ok();
+    let on_ac = detect_on_ac_power();
+    let source = if env.is_some() {
+        "env UZU_GATE6B_MIN_TOKS"
+    } else {
+        match on_ac {
+            Some(true) => "AC power",
+            Some(false) => "battery power",
+            None => "power source undetected, assuming AC",
+        }
+    };
+    (gate6b_min_toks(env.as_deref(), on_ac), source)
+}
+
+#[uzu_test]
+fn gate6b_min_toks_selection() {
+    assert_eq!(gate6b_min_toks(None, Some(true)), Some(75.0));
+    assert_eq!(gate6b_min_toks(None, Some(false)), None, "speed assertion is skipped on battery");
+    assert_eq!(gate6b_min_toks(None, None), Some(75.0));
+    assert_eq!(gate6b_min_toks(Some("42.5"), Some(false)), Some(42.5), "the env override always asserts");
+    assert_eq!(gate6b_min_toks(Some(" 60 "), Some(true)), Some(60.0));
+}
+
+#[uzu_test]
+fn gate6b_min_toks_rejects_bad_env_value() {
+    for bad in ["fast", "", "NaN", "inf"] {
+        let result = std::panic::catch_unwind(|| gate6b_min_toks(Some(bad), Some(true)));
+        assert!(result.is_err(), "{bad:?} should be rejected");
+    }
+}
+
 #[uzu_test]
 fn gate6b_dflash2_greedy_parity_and_speed() {
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1514,7 +1581,14 @@ fn gate6b_dflash2_greedy_parity_and_speed() {
             spec_tokens, base_tokens,
             "Gate 6B bit-for-bit greedy parity failed at token {match_prefix}"
         );
-        assert!(tok_per_s >= 75.0, "expected >= 75.0 tok/s at optimal DFlash2 budget, got {tok_per_s:.2}");
+        let (min_toks, source) = gate6b_min_toks_from_environment();
+        match min_toks {
+            Some(min_toks) => {
+                eprintln!("[gate6b] min tok/s threshold = {min_toks:.1} ({source})");
+                assert!(tok_per_s >= min_toks, "expected >= {min_toks:.1} tok/s at optimal DFlash2 budget ({source}), got {tok_per_s:.2}");
+            },
+            None => eprintln!("[gate6b] measured {tok_per_s:.2} tok/s; speed assertion skipped on battery ({source})"),
+        }
     });
 }
 
@@ -1856,6 +1930,7 @@ fn gate6b_standalone_mtp_drafter_flag_test() {
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn gate6c_ane_linear_1x1_microtest() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !crate::backends::ane::is_available() {
         return;
     }

@@ -24,7 +24,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{batch_topology::BatchTopology, decoder::DecoderError},
     engine::{Engine, language_model::EngineLoadLanguageModelError},
-    tests::{helpers::for_each_non_cpu_backend, path::get_test_model_path},
+    tests::{helpers::for_each_non_cpu_backend, path::get_test_model_path, util::GPU_MEM_TEST_LOCK},
     utils::size_for_shape::size_for_shape,
 };
 
@@ -128,6 +128,7 @@ fn kl_divergence(
 #[uzu_test]
 #[ignore]
 fn next_token_distributions_match_cpu_golden() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let model_path = get_test_model_path();
     let model_name = model_path.file_name().expect("the model path has no directory name").to_string_lossy();
     let golden_path = PathBuf::from(std::env::var("TEST_GOLDEN").expect("TEST_GOLDEN is not set"));

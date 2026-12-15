@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-#[cfg(all(test, feature = "ane", target_os = "macos"))]
+#[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]
 use crate::backends::common::{BufferRef, GlobalBufferCpuGpu};
 
 pub const ATTENTION_SUFFIX_CAPACITY: u32 = 4096; // TODO: remove hardcoded suffix capacity
@@ -147,7 +147,7 @@ pub struct KVCache<B: Backend> {
     pub v_scales: Box<dyn GpuBuffer<Backend = B>>,
 }
 
-#[cfg(all(test, feature = "ane", target_os = "macos"))]
+#[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]
 pub struct KVCacheReadback<B: Backend> {
     pub k_codes: B::GlobalGpuBuffer,
     pub v_codes: B::GlobalGpuBuffer,
@@ -201,7 +201,7 @@ impl<B: Backend> AttentionState<B> {
         self.cache
     }
 
-    #[cfg(all(test, feature = "ane", target_os = "macos"))]
+    #[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]
     pub fn encode_kv_readback_for_test(
         &self,
         sequence_length: u32,

@@ -1,9 +1,19 @@
+# nextest runs one process per test, so the in-process `GPU_MEM_TEST_LOCK` in the real-weight tests does not
+# serialize them. This group does, across processes. Custom profiles (e.g. `ci`) inherit the default profile's
+# overrides, so it applies to them too.
+[test-groups]
+real-weights = { max-threads = 1 }
+
 [profile.default]
 slow-timeout = { period = "20s" } # TODO: there should be no slow tests `, terminate-after = 1`
 
 [[profile.default.overrides]]
 filter = 'test(/::heavy::/)'
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = 'test(/real_weights|gate5|gate6|gate7/)'
+test-group = 'real-weights'
 
 [profile.ci]
 fail-fast = false

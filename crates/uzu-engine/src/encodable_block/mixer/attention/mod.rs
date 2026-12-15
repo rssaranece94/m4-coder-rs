@@ -39,7 +39,7 @@ mod indexer;
 mod state;
 
 use indexer::Indexer;
-#[cfg(all(test, feature = "ane", target_os = "macos"))]
+#[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]
 pub use state::KVCacheReadback;
 pub use state::{ATTENTION_PREFILL_CHUNK_SIZE, ATTENTION_SUFFIX_CAPACITY, AttentionState, KVCache, KVCacheState};
 
