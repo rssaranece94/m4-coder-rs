@@ -46,6 +46,14 @@ pub struct LanguageModelStream<'a, B: Backend> {
     emitting: Option<(ResolvedJob<B>, usize)>,
 }
 
+/// Caps the number of tokens generated inside `<think>...</think>` by forcing a `</think>` once the cap is reached.
+///
+/// Limits:
+/// - The cap is soft by up to one speculative pass: tokens accepted in the same pass that crosses the cap
+///   are all counted, so a thinking block can exceed `max_thinking_tokens` by up to the pass's accepted length.
+/// - A cap of 0 forces `</think>` as soon as thinking is observed, and only once per `<think>` block: after the
+///   close is emitted the guard is idle until a new `<think>` is seen.
+/// - It is inactive (and warns once) when the tokenizer has no single `</think>` token inside the model vocab.
 #[derive(Debug, Clone)]
 struct ThinkingGuard {
     max_thinking_tokens: u32,
@@ -69,6 +77,24 @@ impl ThinkingGuard {
             in_thinking: false,
             thinking_tokens_used: 0,
         })
+    }
+
+    /// Builds the guard for a stream, warning once when `max_thinking_tokens` is set but cannot be honoured.
+    fn for_model(
+        max_thinking_tokens: u32,
+        tokenizer: &tokenizers::Tokenizer,
+        vocab_size: usize,
+    ) -> Option<Self> {
+        let guard = Self::new(max_thinking_tokens, tokenizer).filter(|guard| guard.think_end_token_id < vocab_size as u64);
+        if guard.is_none() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "[thinking] max_thinking_tokens is set but the tokenizer has no single `</think>` token within the model vocabulary; the thinking budget will be ignored"
+                );
+            });
+        }
+        guard
     }
 
     fn should_force_close(&self) -> bool {
@@ -104,23 +130,39 @@ impl ThinkingGuard {
         }
     }
 
+    /// Fills `bitmask` so the first (root) row can only sample `</think>`. Returns whether it forces the close.
+    ///
+    /// Only the root row is forced: it is the one row whose sample is always accepted. Rows after it (speculative
+    /// tree nodes or chain positions) are only consulted if the drafter proposed `</think>` at the root, in which
+    /// case that close already happened and the later rows must sample freely, otherwise a second `</think>` is
+    /// emitted.
+    ///
+    /// If `</think>` is outside `vocab_size` nothing can be forced: the mask is left fully permissive (never
+    /// uninitialised) and `false` is returned.
     fn fill_force_close_bitmask(
         &self,
         bitmask: &mut [u32],
         vocab_size: usize,
-    ) {
-        let words_per_row = vocab_size.div_ceil(DataType::U32.size_in_bits());
-        let rows = (bitmask.len() / words_per_row).max(1);
+    ) -> bool {
+        bitmask.fill(u32::MAX);
+        self.force_close_root_row(bitmask, vocab_size)
+    }
+
+    /// Overwrites only row 0 of `bitmask` with the force-close mask, leaving other rows (e.g. grammar masks)
+    /// untouched. Returns false, changing nothing, when `</think>` cannot be represented.
+    fn force_close_root_row(
+        &self,
+        bitmask: &mut [u32],
+        vocab_size: usize,
+    ) -> bool {
         let tok = self.think_end_token_id as usize;
-        if tok >= vocab_size {
-            return;
+        let words_per_row = vocab_size.div_ceil(DataType::U32.size_in_bits());
+        if tok >= vocab_size || bitmask.len() < words_per_row {
+            return false;
         }
-        let word = tok / 32;
-        let bit = 1u32 << (tok % 32);
-        bitmask.fill(0);
-        for row in 0..rows {
-            bitmask[row * words_per_row + word] = bit;
-        }
+        bitmask[..words_per_row].fill(0);
+        bitmask[tok / 32] = 1u32 << (tok % 32);
+        true
     }
 }
 
@@ -398,7 +440,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         let metrics = TokenStreamMetrics::default();
-        let thinking_guard = options.max_thinking_tokens.and_then(|limit| ThinkingGuard::new(limit, model.tokenizer()));
+        let thinking_guard = options
+            .max_thinking_tokens
+            .and_then(|limit| ThinkingGuard::for_model(limit, model.tokenizer(), model.vocab_size));
 
         Ok(StreamEnqueuer {
             model,
@@ -1259,7 +1303,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
                 .map_err(LanguageModelStreamError::Backend)?;
 
-            if force_think_close {
+            if force_think_close && self.options.grammar.is_none() {
                 self.thinking_guard
                     .as_ref()
                     .unwrap()
@@ -1295,7 +1339,19 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     grammar.next_bitmask(bitmask.as_slice_mut())
                 };
 
-                was_filled.then_some(bitmask)
+                if force_think_close {
+                    // Rows 1.. keep their grammar masks; only the root row is forced to `</think>`.
+                    if !was_filled {
+                        bitmask.as_slice_mut().fill(u32::MAX);
+                    }
+                    self.thinking_guard
+                        .as_ref()
+                        .unwrap()
+                        .force_close_root_row(bitmask.as_slice_mut(), self.model.vocab_size);
+                    Some(bitmask)
+                } else {
+                    was_filled.then_some(bitmask)
+                }
             } else {
                 None
             }
@@ -1855,6 +1911,61 @@ mod thinking_guard_tests {
         guard.fill_force_close_bitmask(&mut bitmask, 6);
         assert_eq!(bitmask, [1 << 3]);
 
+        guard.observe_tokens(&[3]);
+        assert!(!guard.should_force_close());
+    }
+
+    #[uzu_test]
+    fn force_close_forces_only_the_root_row() {
+        let guard = test_guard(0);
+        // 3 rows of 1 word each (vocab 6).
+        let mut bitmask = [0xDEAD_BEEFu32; 3];
+        guard.fill_force_close_bitmask(&mut bitmask, 6);
+        assert_eq!(bitmask, [1 << 3, u32::MAX, u32::MAX]);
+    }
+
+    #[uzu_test]
+    fn force_close_root_row_keeps_other_rows_untouched() {
+        let guard = test_guard(0);
+        let mut bitmask = [0b101u32, 0b110, 0b011];
+        assert!(guard.force_close_root_row(&mut bitmask, 6));
+        assert_eq!(bitmask, [1 << 3, 0b110, 0b011]);
+        let mut small = [0b101u32];
+        assert!(!guard.force_close_root_row(&mut small, 3));
+        assert_eq!(small, [0b101]);
+    }
+
+    #[uzu_test]
+    fn force_close_outside_vocab_leaves_a_defined_permissive_mask() {
+        let guard = test_guard(0);
+        // `</think>` is id 3; a model vocab of 3 cannot represent it.
+        let mut bitmask = [0xDEAD_BEEFu32; 2];
+        guard.fill_force_close_bitmask(&mut bitmask, 3);
+        assert_eq!(bitmask, [u32::MAX; 2]);
+    }
+
+    #[uzu_test]
+    fn for_model_is_none_without_single_close_token_or_when_outside_vocab() {
+        let vocab = ["a", "<unk>"].into_iter().enumerate().map(|(id, tok)| (tok.to_string(), id as u32)).collect();
+        let tokenizer = Tokenizer::new(WordLevel::builder().vocab(vocab).unk_token("<unk>".into()).build().unwrap());
+        assert!(ThinkingGuard::for_model(8, &tokenizer, 2).is_none());
+
+        let vocab = ["a", "b", "<think>", "</think>", "<eos>", "<unk>"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, tok)| (tok.to_string(), id as u32))
+            .collect();
+        let tokenizer = Tokenizer::new(WordLevel::builder().vocab(vocab).unk_token("<unk>".into()).build().unwrap());
+        assert!(ThinkingGuard::for_model(8, &tokenizer, 3).is_none());
+        assert!(ThinkingGuard::for_model(8, &tokenizer, 6).is_some());
+    }
+
+    #[uzu_test]
+    fn zero_cap_forces_once_per_think_block() {
+        let mut guard = test_guard(0);
+        assert!(!guard.should_force_close());
+        guard.observe_tokens(&[2]);
+        assert!(guard.should_force_close());
         guard.observe_tokens(&[3]);
         assert!(!guard.should_force_close());
     }
