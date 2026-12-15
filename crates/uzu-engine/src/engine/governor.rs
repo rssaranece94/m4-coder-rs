@@ -25,6 +25,8 @@ const MIB: usize = 1024 * 1024;
 const DEFAULT_WIRED_LIMIT_BYTES: usize = 42 * GIB;
 const DEFAULT_HIGH_WATERMARK_BYTES: usize = 41_339_060_224;
 const DEFAULT_CRITICAL_WATERMARK_BYTES: usize = 42_949_672_960;
+const CONSERVATIVE_WIRED_LIMIT_BYTES: usize = 35 * GIB + GIB / 2;
+const WIRED_LIMIT_ENV: &str = "UZU_WIRED_LIMIT_MB";
 
 /// Probe callback returning the backend's current allocated byte count.
 pub type BackendMemoryProbe = Arc<dyn Fn() -> Option<usize> + Send + Sync>;
@@ -65,15 +67,39 @@ impl MemoryGovernorConfig {
         }
     }
 
-    /// Reads `iogpu.wired_limit_mb` from the host when non-zero, falling back to [`Self::m4_pro_48gb`].
+    /// Reads `iogpu.wired_limit_mb` from the host, using `UZU_WIRED_LIMIT_MB`
+    /// as an explicit override and a conservative 35.5 GiB budget when the
+    /// host reports zero.
     pub fn from_host_or_default() -> Self {
-        match read_iogpu_wired_limit_mb() {
-            Some(limit_mb) if limit_mb > 0 => {
-                let wired_limit_bytes = limit_mb.saturating_mul(MIB);
-                Self::with_wired_limit_bytes(wired_limit_bytes)
-            },
-            _ => Self::m4_pro_48gb(),
+        if let Ok(value) = std::env::var(WIRED_LIMIT_ENV) {
+            match value.parse::<usize>() {
+                Ok(limit_mb) => {
+                    return Self::from_iogpu_wired_limit_mb(limit_mb);
+                },
+                Err(error) => {
+                    eprintln!(
+                        "[memory] Ignoring invalid {WIRED_LIMIT_ENV}={value:?}: {error}; probing \
+                         iogpu.wired_limit_mb"
+                    );
+                },
+            }
         }
+
+        Self::from_iogpu_wired_limit_mb(read_iogpu_wired_limit_mb().unwrap_or(0))
+    }
+
+    fn from_iogpu_wired_limit_mb(limit_mb: usize) -> Self {
+        if limit_mb == 0 {
+            eprintln!(
+                "[memory] WARNING: iogpu.wired_limit_mb is 0 (macOS reboot default). \
+                 Run `sudo sysctl iogpu.wired_limit_mb=43008` to enable the full 42 GiB budget. \
+                 Using the conservative 35.5 GiB limit for this process; set \
+                 {WIRED_LIMIT_ENV}=43008 to override explicitly for benchmarking."
+            );
+            return Self::with_wired_limit_bytes(CONSERVATIVE_WIRED_LIMIT_BYTES);
+        }
+
+        Self::with_wired_limit_bytes(limit_mb.saturating_mul(MIB))
     }
 }
 
@@ -131,6 +157,7 @@ pub enum MemoryPressureLevel {
 pub enum ModelRole {
     MainCoder,
     Sidecar,
+    AneWeights,
     SpeculativeDrafter,
     DeltaNetCheckpoints,
     PleCache,
@@ -181,6 +208,56 @@ pub struct MemorySnapshot {
     pub per_model_bytes: HashMap<String, usize>,
 }
 
+/// RAII ownership of a logical memory reservation.
+///
+/// Dropping the guard releases the reservation unless [`Self::commit`] has been
+/// called to transfer ownership to a longer-lived allocation.
+pub struct MemoryReservationGuard {
+    governor: Arc<MemoryGovernor>,
+    model_id: String,
+    role: ModelRole,
+    bytes: usize,
+    pressure: MemoryPressureLevel,
+    active: bool,
+}
+
+impl std::fmt::Debug for MemoryReservationGuard {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        formatter
+            .debug_struct("MemoryReservationGuard")
+            .field("model_id", &self.model_id)
+            .field("role", &self.role)
+            .field("bytes", &self.bytes)
+            .field("pressure", &self.pressure)
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
+impl MemoryReservationGuard {
+    /// Returns the pressure level observed when the reservation was admitted.
+    pub fn pressure(&self) -> MemoryPressureLevel {
+        self.pressure
+    }
+
+    /// Transfers ownership of the reservation to the caller and disables automatic release.
+    pub fn commit(mut self) -> MemoryPressureLevel {
+        self.active = false;
+        self.pressure
+    }
+}
+
+impl Drop for MemoryReservationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.governor.release(&self.model_id, self.role, self.bytes);
+        }
+    }
+}
+
 #[derive(Default)]
 struct GovernorState {
     logical_reserved_bytes: usize,
@@ -223,14 +300,15 @@ impl MemoryGovernor {
     ///
     /// Growth is rejected with [`MemoryGovernorError::WouldExceedWiredCap`] if the
     /// projected usage exceeds `wired_limit_bytes`, and with
-    /// [`MemoryGovernorError::CriticalPressureRefused`] for [`ModelRole::KvCache`]
-    /// or [`ModelRole::Sidecar`] when projected usage exceeds `critical_watermark_bytes`.
+    /// [`MemoryGovernorError::CriticalPressureRefused`] for [`ModelRole::KvCache`],
+    /// [`ModelRole::Sidecar`], or [`ModelRole::AneWeights`] when projected usage
+    /// exceeds `critical_watermark_bytes`.
     pub fn try_reserve(
-        &self,
+        self: &Arc<Self>,
         model_id: &str,
         role: ModelRole,
         bytes: usize,
-    ) -> Result<MemoryPressureLevel, MemoryGovernorError> {
+    ) -> Result<MemoryReservationGuard, MemoryGovernorError> {
         let backend_allocated_bytes = self.probe_backend_allocated_bytes();
         let mut state = self.state.lock();
 
@@ -245,7 +323,7 @@ impl MemoryGovernor {
                     wired_limit_bytes: self.config.wired_limit_bytes,
                 });
             }
-            if matches!(role, ModelRole::KvCache | ModelRole::Sidecar)
+            if matches!(role, ModelRole::KvCache | ModelRole::Sidecar | ModelRole::AneWeights)
                 && projected_bytes > self.config.critical_watermark_bytes
             {
                 return Err(MemoryGovernorError::CriticalPressureRefused {
@@ -261,7 +339,14 @@ impl MemoryGovernor {
             *entry = entry.saturating_add(bytes);
         }
 
-        Ok(self.pressure_for(projected_bytes))
+        Ok(MemoryReservationGuard {
+            governor: Arc::clone(self),
+            model_id: model_id.to_owned(),
+            role,
+            bytes,
+            pressure: self.pressure_for(projected_bytes),
+            active: true,
+        })
     }
 
     /// Releases up to `bytes` previously reserved for `model_id` and `role`.
@@ -378,6 +463,7 @@ impl MemoryGovernor {
 struct ArbiterInner {
     active_coder_count: AtomicUsize,
     waiting_sidecar_count: AtomicUsize,
+    active_sidecar_gpu_count: AtomicUsize,
     active_ane_sidecar_count: AtomicUsize,
     gate: Mutex<()>,
     condvar: Condvar,
@@ -399,6 +485,7 @@ impl GpuPriorityArbiter {
             inner: Arc::new(ArbiterInner {
                 active_coder_count: AtomicUsize::new(0),
                 waiting_sidecar_count: AtomicUsize::new(0),
+                active_sidecar_gpu_count: AtomicUsize::new(0),
                 active_ane_sidecar_count: AtomicUsize::new(0),
                 gate: Mutex::new(()),
                 condvar: Condvar::new(),
@@ -418,6 +505,7 @@ impl GpuPriorityArbiter {
     /// Attempts to acquire a sidecar GPU guard without waiting if no coder is active.
     pub fn try_acquire_sidecar(&self) -> Option<SidecarGpuGuard> {
         if self.inner.active_coder_count.load(Ordering::SeqCst) == 0 {
+            self.inner.active_sidecar_gpu_count.fetch_add(1, Ordering::SeqCst);
             Some(SidecarGpuGuard {
                 inner: Arc::clone(&self.inner),
             })
@@ -433,6 +521,7 @@ impl GpuPriorityArbiter {
         while self.inner.active_coder_count.load(Ordering::SeqCst) > 0 {
             self.inner.condvar.wait(&mut guard);
         }
+        self.inner.active_sidecar_gpu_count.fetch_add(1, Ordering::SeqCst);
         SidecarGpuGuard {
             inner: Arc::clone(&self.inner),
         }
@@ -449,6 +538,7 @@ impl GpuPriorityArbiter {
                 // so a concurrent final coder drop cannot race between the check and `.await`.
                 notified.as_mut().enable();
                 if inner.active_coder_count.load(Ordering::SeqCst) == 0 {
+                    inner.active_sidecar_gpu_count.fetch_add(1, Ordering::SeqCst);
                     return SidecarGpuGuard {
                         inner: Arc::clone(&inner),
                     };
@@ -464,6 +554,7 @@ impl GpuPriorityArbiter {
     /// serializes requests for one model, while Metal safely accepts command buffers
     /// from both model streams on the shared context queue.
     pub fn acquire_sidecar_concurrent(&self) -> SidecarGpuGuard {
+        self.inner.active_sidecar_gpu_count.fetch_add(1, Ordering::SeqCst);
         SidecarGpuGuard {
             inner: Arc::clone(&self.inner),
         }
@@ -477,6 +568,11 @@ impl GpuPriorityArbiter {
     /// Returns the number of sidecar callers currently waiting for active coders to finish.
     pub fn waiting_sidecar_count(&self) -> usize {
         self.inner.waiting_sidecar_count.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of currently held [`SidecarGpuGuard`] instances.
+    pub fn active_sidecar_gpu_count(&self) -> usize {
+        self.inner.active_sidecar_gpu_count.load(Ordering::SeqCst)
     }
 
     /// Acquires a non-blocking ANE coprocessor guard so LFM3 batched prefill executes
@@ -535,8 +631,13 @@ impl Drop for CoderGpuGuard {
 
 /// RAII guard representing an active background sidecar GPU workload.
 pub struct SidecarGpuGuard {
-    #[allow(dead_code)]
     inner: Arc<ArbiterInner>,
+}
+
+impl Drop for SidecarGpuGuard {
+    fn drop(&mut self) {
+        self.inner.active_sidecar_gpu_count.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// RAII guard representing an active LFM3 ANE coprocessor prefill running concurrently with GPU decode.

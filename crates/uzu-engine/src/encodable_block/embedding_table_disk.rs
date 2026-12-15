@@ -277,11 +277,15 @@ impl HotRowLruCache {
             let projected_resident = inner.resident_bytes.saturating_add(bytes.len()).min(inner.max_bytes);
             if projected_resident > inner.governor_reserved_bytes {
                 let delta = projected_resident - inner.governor_reserved_bytes;
-                if governor.try_reserve(PLE_CACHE_MODEL_ID, ModelRole::PleCache, delta).is_err() {
-                    // Pressure above wired cap: skip growing DRAM cache rather than risking swap.
-                    return;
-                }
+                let reservation = match governor.try_reserve(PLE_CACHE_MODEL_ID, ModelRole::PleCache, delta) {
+                    Ok(reservation) => reservation,
+                    Err(_) => {
+                        // Pressure above wired cap: skip growing DRAM cache rather than risking swap.
+                        return;
+                    },
+                };
                 inner.governor_reserved_bytes = projected_resident;
+                reservation.commit();
             }
         }
         inner.insert(key, bytes);

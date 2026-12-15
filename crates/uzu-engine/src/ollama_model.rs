@@ -1775,6 +1775,16 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
     enable_ane_lfm3: bool,
 ) -> Result<LanguageModel<B>, EngineLoadLanguageModelError<B>> {
     let manifest = Arc::new(OllamaManifest::open(manifest_path, None)?);
+    let mut memory_reservations = vec![
+        engine
+            .governor()
+            .try_reserve(
+                &format!("ollama-language-model:{}", manifest_path.display()),
+                ModelRole::MainCoder,
+                manifest.wired_weight_bytes() as usize,
+            )
+            .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?,
+    ];
     let cfg_bytes = manifest.read_json_bytes("config.json")?;
     let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes)?;
     let model_type = cfg_val["model_type"].as_str().unwrap_or_default();
@@ -1803,10 +1813,12 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         None if manifest.blob_path_for("draft/config.json").is_some() => {
             let (spec_cfg, shape, drafter_bytes) =
                 translate_ollama_dflash2(&mut provider, &manifest, false, num_target_layers)?;
-            engine
-                .governor()
-                .try_reserve("ollama:dflash2-bundled", ModelRole::SpeculativeDrafter, drafter_bytes)
-                .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+            memory_reservations.push(
+                engine
+                    .governor()
+                    .try_reserve("ollama:dflash2-bundled", ModelRole::SpeculativeDrafter, drafter_bytes)
+                    .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?,
+            );
             DrafterSource::VirtualDFlash2(spec_cfg, shape)
         },
         None => DrafterSource::None,
@@ -1814,10 +1826,12 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
             if dpath.join("shapes.json").exists() {
                 if let Some(resolved) = DFlashTfmSpeculator::<B>::resolve(dpath, engine.context().as_ref()).await? {
                     if let Ok(meta) = std::fs::metadata(dpath.join("model.safetensors")) {
-                        engine
-                            .governor()
-                            .try_reserve("dir:dflash", ModelRole::SpeculativeDrafter, meta.len() as usize)
-                            .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+                        memory_reservations.push(
+                            engine
+                                .governor()
+                                .try_reserve("dir:dflash", ModelRole::SpeculativeDrafter, meta.len() as usize)
+                                .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?,
+                        );
                     }
                     DrafterSource::DirectoryDFlash(resolved)
                 } else {
@@ -1835,14 +1849,16 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
                 if ext_manifest.blob_path_for("draft/config.json").is_some() {
                     let (spec_cfg, shape, drafter_bytes) =
                         translate_ollama_dflash2(&mut provider, &ext_manifest, true, num_target_layers)?;
-                    engine
-                        .governor()
-                        .try_reserve(
-                            &format!("ollama:dflash2:{}", dpath.display()),
-                            ModelRole::SpeculativeDrafter,
-                            drafter_bytes,
-                        )
-                        .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+                    memory_reservations.push(
+                        engine
+                            .governor()
+                            .try_reserve(
+                                &format!("ollama:dflash2:{}", dpath.display()),
+                                ModelRole::SpeculativeDrafter,
+                                drafter_bytes,
+                            )
+                            .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?,
+                    );
                     DrafterSource::VirtualDFlash2(spec_cfg, shape)
                 } else {
                     let mut mtp_count = 0usize;
@@ -1866,14 +1882,16 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
                             ),
                         )));
                     }
-                    engine
-                        .governor()
-                        .try_reserve(
-                            &format!("ollama:mtp:{}", dpath.display()),
-                            ModelRole::SpeculativeDrafter,
-                            mtp_bytes,
-                        )
-                        .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+                    memory_reservations.push(
+                        engine
+                            .governor()
+                            .try_reserve(
+                                &format!("ollama:mtp:{}", dpath.display()),
+                                ModelRole::SpeculativeDrafter,
+                                mtp_bytes,
+                            )
+                            .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?,
+                    );
                     DrafterSource::StandaloneMtpValidated {
                         tensor_count: mtp_count,
                         weight_bytes: mtp_bytes,
@@ -1883,14 +1901,16 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
                 let loader = ParameterLoader::new(dpath, engine.context().as_ref()).await?;
                 let file_bytes = std::fs::metadata(dpath).map(|m| m.len() as usize).unwrap_or(0);
                 let _ = loader;
-                engine
-                    .governor()
-                    .try_reserve(
-                        &format!("safetensors:mtp:{}", dpath.display()),
-                        ModelRole::SpeculativeDrafter,
-                        file_bytes,
-                    )
-                    .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?;
+                memory_reservations.push(
+                    engine
+                        .governor()
+                        .try_reserve(
+                            &format!("safetensors:mtp:{}", dpath.display()),
+                            ModelRole::SpeculativeDrafter,
+                            file_bytes,
+                        )
+                        .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?,
+                );
                 DrafterSource::StandaloneMtpValidated {
                     tensor_count: 1,
                     weight_bytes: file_bytes,
@@ -1980,6 +2000,7 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         vocab_size,
         #[cfg(all(feature = "ane", target_os = "macos"))]
         ane_lfm3,
+        memory_reservations,
     ))
 }
 
@@ -2104,12 +2125,47 @@ fn load_stacked_fp16_iosurface(
 }
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
+fn stacked_fp16_iosurface_bytes(
+    manifest: &OllamaManifest,
+    keys: &[&str],
+) -> std::io::Result<usize> {
+    let mut total_rows = 0usize;
+    let mut expected_cols = None;
+    for key in keys {
+        let (_, _, _, tensors) = manifest.read_tensor_header(key)?;
+        let tensor = tensors
+            .get(*key)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing tensor {key}")))?;
+        let rows = *tensor.shape.first().unwrap_or(&0);
+        let cols = *tensor.shape.get(1).unwrap_or(&0);
+        if let Some(expected_cols) = expected_cols
+            && expected_cols != cols
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("mismatched cols in stacked ANE weight {key}: {cols} != {expected_cols}"),
+            ));
+        }
+        expected_cols = Some(cols);
+        total_rows = total_rows
+            .checked_add(rows)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "ANE weight row count overflow"))?;
+    }
+    total_rows
+        .checked_mul(expected_cols.unwrap_or(0))
+        .and_then(|elements| elements.checked_mul(std::mem::size_of::<half::f16>()))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "ANE weight byte count overflow"))
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
 fn build_ollama_ane_lfm3(
     manifest: &OllamaManifest,
     cfg_bytes: &[u8],
-    governor: &crate::engine::governor::MemoryGovernor,
+    governor: &Arc<crate::engine::governor::MemoryGovernor>,
 ) -> Option<std::sync::Arc<crate::engine::language_model::AneLfm3RuntimeBinding>> {
-    use crate::backends::ane::lfm3_prefill::{AneLfm3Coprocessor, AneLfm3LayerWeights, AneLfm3MixerWeights};
+    use crate::backends::ane::lfm3_prefill::{
+        AneLfm3Coprocessor, AneLfm3LayerWeights, AneLfm3MixerWeights, AneLfm3WeightPool,
+    };
 
     if !crate::backends::ane::is_available() {
         eprintln!("[ane] AppleNeuralEngine dynamically unavailable; LFM3 batched prefill falling back to Metal");
@@ -2137,7 +2193,52 @@ fn build_ollama_ane_lfm3(
         return None;
     };
 
-    let mut ane_weight_bytes = 0usize;
+    let ane_weight_bytes = match hf.layer_types.iter().enumerate().try_fold(0usize, |total, (idx, layer_type)| {
+        let hp = format!("model.layers.{idx}");
+        let mut layer_bytes = stacked_fp16_iosurface_bytes(manifest, &[&format!("{hp}.feed_forward.w3.weight")])?
+            + stacked_fp16_iosurface_bytes(manifest, &[&format!("{hp}.feed_forward.w1.weight")])?
+            + stacked_fp16_iosurface_bytes(manifest, &[&format!("{hp}.feed_forward.w2.weight")])?;
+        layer_bytes += match layer_type.as_str() {
+            "conv" => {
+                stacked_fp16_iosurface_bytes(manifest, &[&format!("{hp}.conv.in_proj.weight")])?
+                    + stacked_fp16_iosurface_bytes(manifest, &[&format!("{hp}.conv.out_proj.weight")])?
+            },
+            "full_attention" | "sliding_attention" => {
+                stacked_fp16_iosurface_bytes(
+                    manifest,
+                    &[
+                        &format!("{hp}.self_attn.q_proj.weight"),
+                        &format!("{hp}.self_attn.k_proj.weight"),
+                        &format!("{hp}.self_attn.v_proj.weight"),
+                        &format!("{hp}.self_attn.gate_proj.weight"),
+                    ],
+                )? + stacked_fp16_iosurface_bytes(manifest, &[&format!("{hp}.self_attn.o_proj.weight")])?
+            },
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unsupported LFM3 layer type {layer_type:?}"),
+                ));
+            },
+        };
+        total
+            .checked_add(layer_bytes)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "ANE weight pool byte count overflow"))
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("[ane] LFM3 weight size preflight failed ({error}); falling back to Metal");
+            return None;
+        },
+    };
+    let weight_pool = match AneLfm3WeightPool::reserve(governor, ane_weight_bytes) {
+        Ok(pool) => pool,
+        Err(error) => {
+            eprintln!("[ane] MemoryGovernor rejected ANE LFM3 weights ({error}); falling back to Metal");
+            return None;
+        },
+    };
+
     let mut layers = Vec::with_capacity(hf.num_hidden_layers as usize);
     for (idx, layer_type) in hf.layer_types.iter().enumerate() {
         let hp = format!("model.layers.{idx}");
@@ -2156,8 +2257,6 @@ fn build_ollama_ane_lfm3(
         let w_up = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.feed_forward.w3.weight")]).ok()?;
         let w_gate = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.feed_forward.w1.weight")]).ok()?;
         let w_down = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.feed_forward.w2.weight")]).ok()?;
-        ane_weight_bytes += w_up.byte_len() + w_gate.byte_len() + w_down.byte_len();
-
         let mixer = match layer_type.as_str() {
             "conv" => {
                 let in_proj_w = load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.conv.in_proj.weight")]).ok()?;
@@ -2173,7 +2272,6 @@ fn build_ollama_ane_lfm3(
                         conv_weights[tap * hd_sz + ch] = conv_weights_raw[ch * ksz + tap];
                     }
                 }
-                ane_weight_bytes += in_proj_w.byte_len() + out_proj_w.byte_len();
                 AneLfm3MixerWeights::ShortConv {
                     in_proj_w,
                     out_proj_w,
@@ -2197,7 +2295,6 @@ fn build_ollama_ane_lfm3(
                     load_stacked_fp16_iosurface(manifest, &[&format!("{hp}.self_attn.o_proj.weight")]).ok()?;
                 let q_norm = read_ollama_f32_vector(manifest, &format!("{hp}.self_attn.q_norm.weight")).ok()?;
                 let k_norm = read_ollama_f32_vector(manifest, &format!("{hp}.self_attn.k_norm.weight")).ok()?;
-                ane_weight_bytes += qkvg_proj_w.byte_len() + out_proj_w.byte_len();
                 let rope_params = if is_sliding {
                     swa_rope
                 } else {
@@ -2232,14 +2329,14 @@ fn build_ollama_ane_lfm3(
         });
     }
 
-    if let Err(err) =
-        governor.try_reserve("ane:lfm3_fp16_coprocessor", crate::engine::governor::ModelRole::Sidecar, ane_weight_bytes)
-    {
-        eprintln!("[ane] MemoryGovernor rejected ANE LFM3 weights ({err}); falling back to Metal");
-        return None;
-    }
-
-    let coproc = match AneLfm3Coprocessor::new(hf.hidden_size, hf.intermediate_size, hf.norm_eps, layers, output_norm) {
+    let coproc = match AneLfm3Coprocessor::new(
+        hf.hidden_size,
+        hf.intermediate_size,
+        hf.norm_eps,
+        layers,
+        output_norm,
+        weight_pool,
+    ) {
         Ok(c) => std::sync::Arc::new(c),
         Err(e) => {
             eprintln!("[ane] LFM3 coprocessor init failed ({e}); falling back to Metal");

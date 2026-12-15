@@ -279,7 +279,8 @@ impl<B: Backend> TieredCheckpointManager<B> {
             .checked_mul(config.hot_gpu_slots)
             .ok_or(CheckpointError::InvalidConfig("total hot pool byte size overflow"))?;
 
-        governor.try_reserve(&config.governor_model_id, ModelRole::DeltaNetCheckpoints, reserved_bytes)?;
+        let reservation =
+            governor.try_reserve(&config.governor_model_id, ModelRole::DeltaNetCheckpoints, reserved_bytes)?;
 
         // Roll back the governor reservation cleanly if backend buffer allocation fails.
         let alloc_result = (|| -> Result<_, CheckpointError<B>> {
@@ -302,11 +303,9 @@ impl<B: Backend> TieredCheckpointManager<B> {
 
         let (free_tier1_slots, staging_slots, free_staging_slots) = match alloc_result {
             Ok(ok) => ok,
-            Err(err) => {
-                governor.release(&config.governor_model_id, ModelRole::DeltaNetCheckpoints, reserved_bytes);
-                return Err(err);
-            },
+            Err(err) => return Err(err),
         };
+        reservation.commit();
 
         let inner = Arc::new(ManagerInner {
             context,

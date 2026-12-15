@@ -31,6 +31,37 @@ const QWEN4_MANIFEST: &str = "/Users/Shared/ollama/manifests/registry.ollama.ai/
 const QWEN4_DFLASH2_MANIFEST: &str =
     "/Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4";
 
+#[uzu_test]
+fn governor_ollama_wired_weight_bytes_exclude_ple_and_bundled_drafter() {
+    let layer = |name: &str, size| crate::safetensors_ollama::ManifestLayer {
+        media_type: "application/vnd.ollama.image.model".to_owned(),
+        digest: format!("sha256:{name}"),
+        size,
+        name: Some(name.to_owned()),
+    };
+    let layers = [
+        layer("model.language_model.embed_tokens.weight", 100),
+        layer("model.language_model.layers.0.self_attn.q_proj.weight", 50),
+        layer("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", 1_000),
+        layer("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight.scale", 500),
+        layer("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight.global_scale", 4),
+        layer("draft/config.json", 10),
+        layer("draft.layers.0.self_attn.q_proj.weight", 200),
+        layer("tokenizer.json", 50),
+    ];
+    let manifest = OllamaManifest {
+        manifest_path: std::path::PathBuf::from("/tmp/manifest"),
+        blobs_dir: std::path::PathBuf::from("/tmp/blobs"),
+        runner: None,
+        format: None,
+        total_bytes: layers.iter().map(|entry| entry.size).sum(),
+        layers_by_name: layers.iter().cloned().map(|entry| (entry.name.clone().unwrap(), entry)).collect(),
+        ordered_names: layers.iter().map(|entry| entry.name.clone().unwrap()).collect(),
+    };
+
+    assert_eq!(manifest.wired_weight_bytes(), 150);
+}
+
 fn have_local_ollama_models() -> bool {
     Path::new(LFM3_MANIFEST).exists() && Path::new(QWEN4_MANIFEST).exists()
 }
@@ -1131,7 +1162,7 @@ fn real_weights_qwen4_profile_1tok() {
                 timestamps: None,
                 grammar: None,
                 max_thinking_tokens: None,
-            anchor_c0_tokens: None,
+                anchor_c0_tokens: None,
             };
             let mut stream = model
                 .stream(
@@ -1156,7 +1187,7 @@ fn real_weights_qwen4_profile_1tok() {
                 timestamps: Some(sender),
                 grammar: None,
                 max_thinking_tokens: None,
-            anchor_c0_tokens: None,
+                anchor_c0_tokens: None,
             };
             let mut stream = model
                 .stream(

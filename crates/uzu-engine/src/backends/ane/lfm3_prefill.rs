@@ -13,7 +13,9 @@ use super::{
     iosurface_bridge::AneIoSurface,
     orion_compiler::{OrionTemplateCache, choose_seq_bucket},
 };
-use crate::engine::governor::GpuPriorityArbiter;
+use crate::engine::governor::{
+    GpuPriorityArbiter, MemoryGovernor, MemoryGovernorError, MemoryReservationGuard, ModelRole,
+};
 use crate::safetensors_ollama::{cpu_e4m3_to_f32, cpu_e8m0_to_f32};
 
 #[derive(Clone)]
@@ -49,6 +51,22 @@ pub struct AneLfm3LayerWeights {
     pub w_up: Arc<AneIoSurface>,
     pub w_gate: Arc<AneIoSurface>,
     pub w_down: Arc<AneIoSurface>,
+}
+
+/// Lifetime-owned reservation for the ANE FP16 IOSurface weight pool.
+pub struct AneLfm3WeightPool {
+    _reservation: MemoryReservationGuard,
+}
+
+impl AneLfm3WeightPool {
+    pub fn reserve(
+        governor: &Arc<MemoryGovernor>,
+        bytes: usize,
+    ) -> Result<Self, MemoryGovernorError> {
+        Ok(Self {
+            _reservation: governor.try_reserve("ane:lfm3_fp16_coprocessor", ModelRole::AneWeights, bytes)?,
+        })
+    }
 }
 
 pub struct AneLfm3PrefillOutput {
@@ -254,6 +272,7 @@ pub struct AneLfm3Coprocessor {
     pub layers: Vec<AneLfm3LayerWeights>,
     pub output_norm: Box<[f32]>,
     pub templates: Arc<OrionTemplateCache>,
+    _weight_pool: AneLfm3WeightPool,
 }
 
 impl AneLfm3Coprocessor {
@@ -263,6 +282,7 @@ impl AneLfm3Coprocessor {
         norm_eps: f32,
         layers: Vec<AneLfm3LayerWeights>,
         output_norm: Box<[f32]>,
+        weight_pool: AneLfm3WeightPool,
     ) -> Result<Self, AneError> {
         if !super::is_available() {
             return Err(AneError::Unavailable("ANE hardware/framework unavailable"));
@@ -274,6 +294,7 @@ impl AneLfm3Coprocessor {
             layers,
             output_norm,
             templates: Arc::new(OrionTemplateCache::new()),
+            _weight_pool: weight_pool,
         })
     }
 

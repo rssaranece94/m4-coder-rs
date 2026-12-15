@@ -41,13 +41,35 @@ fn config_defaults_and_host_fallback_are_ordered() {
 }
 
 #[uzu_test]
+fn host_config_uses_conservative_limit_when_sysctl_is_zero() {
+    let cfg = MemoryGovernorConfig::from_iogpu_wired_limit_mb(0);
+    assert_eq!(cfg.wired_limit_bytes, 35 * 1024 * 1024 * 1024 + 1024 * 1024 * 1024 / 2);
+    assert_eq!(cfg.high_watermark_bytes, (cfg.wired_limit_bytes as u128 * 11 / 12) as usize);
+    assert_eq!(cfg.critical_watermark_bytes, (cfg.wired_limit_bytes as u128 * 20 / 21) as usize);
+}
+
+#[uzu_test]
+fn host_config_uses_explicit_sysctl_limit() {
+    let cfg = MemoryGovernorConfig::from_iogpu_wired_limit_mb(43_008);
+    assert_eq!(cfg.wired_limit_bytes, 42 * 1024 * 1024 * 1024);
+    assert_eq!(cfg.high_watermark_bytes, 41_339_060_224);
+    assert_eq!(cfg.critical_watermark_bytes, 42_949_672_960);
+}
+
+#[uzu_test]
 fn governor_tracks_pressure_and_enforces_caps_by_role() {
     let gov = MemoryGovernor::new(test_config());
 
-    assert_eq!(gov.try_reserve("qwen4-coder", ModelRole::MainCoder, 500), Ok(MemoryPressureLevel::Normal));
+    assert_eq!(
+        gov.try_reserve("qwen4-coder", ModelRole::MainCoder, 500).unwrap().commit(),
+        MemoryPressureLevel::Normal
+    );
     assert!(!gov.needs_compaction());
 
-    assert_eq!(gov.try_reserve("lfm3-sidecar", ModelRole::Sidecar, 200), Ok(MemoryPressureLevel::HighWatermark));
+    assert_eq!(
+        gov.try_reserve("lfm3-sidecar", ModelRole::Sidecar, 200).unwrap().commit(),
+        MemoryPressureLevel::HighWatermark
+    );
     assert!(gov.needs_compaction());
 
     // KvCache and Sidecar are refused above critical_watermark_bytes (900).
@@ -64,7 +86,10 @@ fn governor_tracks_pressure_and_enforces_caps_by_role() {
     assert!(matches!(sidecar_err, MemoryGovernorError::CriticalPressureRefused { .. }));
 
     // ScratchArena is allowed above critical watermark as long as <= wired_limit_bytes (1000).
-    assert_eq!(gov.try_reserve("qwen4-coder", ModelRole::ScratchArena, 250), Ok(MemoryPressureLevel::Critical));
+    assert_eq!(
+        gov.try_reserve("qwen4-coder", ModelRole::ScratchArena, 250).unwrap().commit(),
+        MemoryPressureLevel::Critical
+    );
 
     // Anything exceeding wired_limit_bytes (1000) is refused with WouldExceedWiredCap.
     let cap_err = gov.try_reserve("qwen4-coder", ModelRole::ScratchArena, 51).unwrap_err();
@@ -89,9 +114,9 @@ fn governor_tracks_pressure_and_enforces_caps_by_role() {
 fn governor_release_and_release_model_reclaim_budget() {
     let gov = MemoryGovernor::new(test_config());
 
-    gov.try_reserve("coder", ModelRole::MainCoder, 400).unwrap();
-    gov.try_reserve("coder", ModelRole::KvCache, 300).unwrap();
-    gov.try_reserve("sidecar", ModelRole::Sidecar, 150).unwrap();
+    gov.try_reserve("coder", ModelRole::MainCoder, 400).unwrap().commit();
+    gov.try_reserve("coder", ModelRole::KvCache, 300).unwrap().commit();
+    gov.try_reserve("sidecar", ModelRole::Sidecar, 150).unwrap().commit();
 
     // Over-releasing one role clamps to that role's reservation and does not leak into other roles.
     gov.release("coder", ModelRole::KvCache, 999);
@@ -129,7 +154,32 @@ fn governor_backend_probe_drives_effective_usage_and_rejection() {
 
     // Lower backend usage and verify reservations succeed again.
     backend_bytes.store(200, Ordering::Relaxed);
-    assert_eq!(gov.try_reserve("coder", ModelRole::KvCache, 150), Ok(MemoryPressureLevel::Normal));
+    assert_eq!(gov.try_reserve("coder", ModelRole::KvCache, 150).unwrap().commit(), MemoryPressureLevel::Normal);
+}
+
+#[uzu_test]
+fn reservation_guard_drops_restore_logical_usage() {
+    let gov = MemoryGovernor::new(test_config());
+    let reservation = gov.try_reserve("temporary", ModelRole::MainCoder, 250).unwrap();
+    assert_eq!(gov.snapshot().logical_reserved_bytes, 250);
+
+    drop(reservation);
+
+    assert_eq!(gov.snapshot().logical_reserved_bytes, 0);
+}
+
+#[uzu_test]
+fn ane_weight_reservation_is_reflected_and_released() {
+    let gov = MemoryGovernor::new(test_config());
+    let reservation = gov.try_reserve("ane:lfm3", ModelRole::AneWeights, 300).unwrap();
+
+    assert_eq!(gov.role_reserved_bytes(ModelRole::AneWeights), 300);
+    assert_eq!(gov.snapshot().logical_reserved_bytes, 300);
+
+    drop(reservation);
+
+    assert_eq!(gov.role_reserved_bytes(ModelRole::AneWeights), 0);
+    assert_eq!(gov.snapshot().logical_reserved_bytes, 0);
 }
 
 #[uzu_test]
@@ -159,6 +209,7 @@ fn arbiter_prioritizes_coder_over_try_and_blocking_sidecar() {
         if arbiter.waiting_sidecar_count() == 1 {
             break;
         }
+
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(!acquired.load(Ordering::SeqCst));
@@ -175,6 +226,22 @@ fn arbiter_prioritizes_coder_over_try_and_blocking_sidecar() {
     assert!(acquired.load(Ordering::SeqCst));
     assert_eq!(arbiter.active_coder_count(), 0);
     assert_eq!(arbiter.waiting_sidecar_count(), 0);
+}
+
+#[uzu_test]
+fn arbiter_tracks_concurrent_sidecar_gpu_guards() {
+    let arbiter = GpuPriorityArbiter::new();
+    assert_eq!(arbiter.active_sidecar_gpu_count(), 0);
+
+    let first = arbiter.acquire_sidecar_concurrent();
+    let second = arbiter.acquire_sidecar_concurrent();
+    assert_eq!(arbiter.active_sidecar_gpu_count(), 2);
+
+    drop(first);
+    assert_eq!(arbiter.active_sidecar_gpu_count(), 1);
+
+    drop(second);
+    assert_eq!(arbiter.active_sidecar_gpu_count(), 0);
 }
 
 #[uzu_test]

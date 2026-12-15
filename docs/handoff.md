@@ -16,4 +16,6 @@
 - [x] WP-4B complete: OpenAI presence/frequency penalties now validate and propagate end-to-end; tool metadata is preserved, strict tools attach JSON-schema grammar, required tool choice attaches distinct tool-call grammar, and tool-role image URLs return a clear HTTP 400. The tool filter cache uses 512-entry true LRU promotion. Remote drafter downloads and ANE ownership logging are fixed. Qwen4 developer ToolNamespace rendering is regression-tested.
   - Deterministic tool-role image behavior: `"tool"` role `image_url` content parts are rejected with HTTP 400 and a clear message to attach the image in a `"user"` message; this applies until WP-7 vision routing/remapping support is implemented.
 - [x] WP-4 complete: WP-4A and WP-4B checks pass.
-- [ ] WP-5 through WP-8: not started.
+- [ ] WP-5 through WP-8: WP-5 implemented; MemoryGovernor fallback, RAII reservations, sidecar concurrency tracking,
+  ANE weight accounting, and wired-only Ollama weight reservations are covered by focused tests. Verification pass counts:
+  governor 15/15, radix_cache 4/4, embedding_table_disk 8/8.

@@ -152,8 +152,45 @@ impl OllamaManifest {
         self.layers_by_name.len()
     }
 
+    /// Returns model bytes that are loaded into GPU-wired memory.
+    ///
+    /// Qwen4 PLE shards are mmap-only and bundled DFlash2 blobs are reserved
+    /// separately under `ModelRole::SpeculativeDrafter`.
+    pub fn wired_weight_bytes(&self) -> u64 {
+        self.layers_by_name
+            .values()
+            .filter(|layer| {
+                layer.name.as_deref().is_some_and(|name| {
+                    !Self::is_non_weight_metadata(name)
+                        && !Self::is_zero_wired_ple_shard(name)
+                        && !Self::is_bundled_dflash2_layer(name)
+                })
+            })
+            .map(|layer| layer.size)
+            .sum()
+    }
+
+    fn is_non_weight_metadata(name: &str) -> bool {
+        name.ends_with(".json")
+            || name.ends_with(".jinja")
+            || name.ends_with(".txt")
+            || name.ends_with(".md")
+            || name.ends_with(".tiktoken")
+            || name.ends_with(".model")
+            || name.eq_ignore_ascii_case("license")
+    }
+
     pub fn layer_names(&self) -> &[String] {
         &self.ordered_names
+    }
+
+    fn is_zero_wired_ple_shard(name: &str) -> bool {
+        name.contains(".ple.ple_embedding.ngram_embedding.shard_")
+            && (name.ends_with(".weight") || name.ends_with(".weight.scale") || name.ends_with(".weight.global_scale"))
+    }
+
+    fn is_bundled_dflash2_layer(name: &str) -> bool {
+        name == "draft/config.json" || name.starts_with("draft.")
     }
 
     pub fn blob_path_for(

@@ -13,7 +13,7 @@ use crate::{
         sampling::{Sampling, SamplingMethod},
         vision::model::{VisionLoadError, VisionModel},
     },
-    engine::Engine,
+    engine::{Engine, governor::MemoryReservationGuard},
     safetensors::{ParameterLoader, ParameterLoaderError},
     speculators::dflash_tfm::{DFlashSpeculatorLoadError, DFlashTfmSpeculator},
     utils::file,
@@ -36,6 +36,7 @@ pub struct LanguageModel<B: Backend> {
     vocab_size: usize,
     #[cfg(all(feature = "ane", target_os = "macos"))]
     ane_lfm3: Option<Arc<AneLfm3RuntimeBinding>>,
+    _memory_reservations: Vec<MemoryReservationGuard>,
 }
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
@@ -138,6 +139,18 @@ impl<B: Backend> Engine<B> {
         }
 
         let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*self.context).await?;
+        let main_weight_bytes = std::fs::metadata(model_path.join("model.safetensors"))
+            .map(|metadata| metadata.len() as usize)
+            .map_err(EngineLoadLanguageModelError::IO)?;
+        let main_weight_reservation = self
+            .governor
+            .try_reserve(
+                &format!("language-model:{}", model_path.display()),
+                crate::engine::governor::ModelRole::MainCoder,
+                main_weight_bytes,
+            )
+            .map_err(|e| EngineLoadLanguageModelError::IO(io::Error::other(e.to_string())))?;
+        let mut memory_reservations = vec![main_weight_reservation];
 
         let resolved_speculator = match drafter_path {
             Some(path) if path.join("shapes.json").exists() => {
@@ -166,13 +179,15 @@ impl<B: Backend> Engine<B> {
             && let Some(meta_dir) = drafter_path
             && let Ok(meta) = std::fs::metadata(meta_dir.join("model.safetensors"))
         {
-            self.governor
-                .try_reserve(
-                    &format!("drafter:{}", resolved.hidden_feature_indices().len()),
-                    crate::engine::governor::ModelRole::SpeculativeDrafter,
-                    meta.len() as usize,
-                )
-                .map_err(|e| EngineLoadLanguageModelError::IO(io::Error::other(e.to_string())))?;
+            memory_reservations.push(
+                self.governor
+                    .try_reserve(
+                        &format!("drafter:{}", resolved.hidden_feature_indices().len()),
+                        crate::engine::governor::ModelRole::SpeculativeDrafter,
+                        meta.len() as usize,
+                    )
+                    .map_err(|e| EngineLoadLanguageModelError::IO(io::Error::other(e.to_string())))?,
+            );
         }
 
         let tokenizer = Arc::new(Tokenizer::from_bytes(file::read(model_path.join("tokenizer.json")).await?)?);
@@ -238,6 +253,7 @@ impl<B: Backend> Engine<B> {
             vocab_size,
             #[cfg(all(feature = "ane", target_os = "macos"))]
             ane_lfm3: None,
+            _memory_reservations: memory_reservations,
         })
     }
 }
@@ -255,6 +271,7 @@ impl<B: Backend> LanguageModel<B> {
         vision_model: Option<VisionModel<B>>,
         vocab_size: usize,
         #[cfg(all(feature = "ane", target_os = "macos"))] ane_lfm3: Option<Arc<AneLfm3RuntimeBinding>>,
+        _memory_reservations: Vec<MemoryReservationGuard>,
     ) -> Self {
         Self {
             engine,
@@ -268,6 +285,7 @@ impl<B: Backend> LanguageModel<B> {
             vocab_size,
             #[cfg(all(feature = "ane", target_os = "macos"))]
             ane_lfm3,
+            _memory_reservations,
         }
     }
 
