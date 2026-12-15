@@ -10,8 +10,9 @@ pub mod tree;
 
 pub use checkpoints::{
     CheckpointError, CheckpointGpuBuffers, CheckpointLayerSpec, CheckpointManagerStats, CheckpointTier,
-    DEFAULT_GOVERNOR_MODEL_ID, DEFAULT_HOT_GPU_SLOTS, DEFAULT_STAGING_RING_SLOTS, HotCheckpointLease,
-    TieredCheckpointConfig, TieredCheckpointManager, buffers_as_refs,
+    DEFAULT_GOVERNOR_MODEL_ID, DEFAULT_HOT_GPU_SLOTS, DEFAULT_MAX_RADIX_NODES, DEFAULT_STAGING_RING_SLOTS,
+    DEFAULT_TIER2_CHECKPOINT_MAX_BYTES, HotCheckpointLease, TIER2_CHECKPOINT_MAX_MB_ENV, TieredCheckpointConfig,
+    TieredCheckpointManager, buffers_as_refs, parse_tier2_max_mb,
 };
 pub use session::{
     CompactionReport, HybridCheckpointRecord, HybridPrefixCoordinator, PrefixResumePlan,

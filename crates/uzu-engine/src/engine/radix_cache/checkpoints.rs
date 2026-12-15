@@ -13,8 +13,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Deref,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
@@ -40,6 +42,15 @@ pub const DEFAULT_HOT_GPU_SLOTS: usize = 16;
 
 /// Default number of staging buffers in the GPU -> Host async offload ring.
 pub const DEFAULT_STAGING_RING_SLOTS: usize = 2;
+
+/// Default byte budget for Tier 2 (pageable host RAM) checkpoint snapshots (`1 GiB`).
+pub const DEFAULT_TIER2_CHECKPOINT_MAX_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Environment variable (megabytes) overriding [`DEFAULT_TIER2_CHECKPOINT_MAX_BYTES`].
+pub const TIER2_CHECKPOINT_MAX_MB_ENV: &str = "UZU_TIER2_CHECKPOINT_MAX_MB";
+
+/// Default cap on live radix tree nodes retained by the coordinator.
+pub const DEFAULT_MAX_RADIX_NODES: usize = 4096;
 
 /// Default model identifier used when reserving wired GPU checkpoint memory in [`MemoryGovernor`].
 pub const DEFAULT_GOVERNOR_MODEL_ID: &str = "deltanet_checkpoints";
@@ -83,6 +94,11 @@ pub struct TieredCheckpointConfig {
     pub staging_ring_slots: usize,
     /// Identifier passed to [`MemoryGovernor::try_reserve`] (default `"deltanet_checkpoints"`).
     pub governor_model_id: String,
+    /// Byte budget for Tier 2 host snapshots enforced by the coordinator after each capture
+    /// (default [`DEFAULT_TIER2_CHECKPOINT_MAX_BYTES`], env `UZU_TIER2_CHECKPOINT_MAX_MB`).
+    pub tier2_max_bytes: usize,
+    /// Cap on live radix tree nodes enforced by the coordinator after each capture.
+    pub max_radix_nodes: usize,
 }
 
 impl Default for TieredCheckpointConfig {
@@ -91,8 +107,32 @@ impl Default for TieredCheckpointConfig {
             hot_gpu_slots: DEFAULT_HOT_GPU_SLOTS,
             staging_ring_slots: DEFAULT_STAGING_RING_SLOTS,
             governor_model_id: DEFAULT_GOVERNOR_MODEL_ID.to_string(),
+            tier2_max_bytes: tier2_max_bytes_from_env(),
+            max_radix_nodes: DEFAULT_MAX_RADIX_NODES,
         }
     }
+}
+
+/// Parses a `UZU_TIER2_CHECKPOINT_MAX_MB` value (megabytes) into bytes; `None` or an
+/// unparsable value yields [`DEFAULT_TIER2_CHECKPOINT_MAX_BYTES`].
+pub fn parse_tier2_max_mb(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") => DEFAULT_TIER2_CHECKPOINT_MAX_BYTES,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(mb) => mb.saturating_mul(1024 * 1024),
+            Err(_) => {
+                eprintln!(
+                    "uzu: ignoring invalid {TIER2_CHECKPOINT_MAX_MB_ENV}={raw:?}; using default {} MiB",
+                    DEFAULT_TIER2_CHECKPOINT_MAX_BYTES / (1024 * 1024)
+                );
+                DEFAULT_TIER2_CHECKPOINT_MAX_BYTES
+            },
+        },
+    }
+}
+
+fn tier2_max_bytes_from_env() -> usize {
+    parse_tier2_max_mb(std::env::var(TIER2_CHECKPOINT_MAX_MB_ENV).ok().as_deref())
 }
 
 /// Point-in-time telemetry for [`TieredCheckpointManager`].
@@ -109,6 +149,10 @@ pub struct CheckpointManagerStats {
     pub governor_reserved_bytes: usize,
     pub offloads_completed: u64,
     pub promotions_completed: u64,
+    /// Async offloads that failed (copy-out error or worker panic); the checkpoint was dropped.
+    pub offload_failures: u64,
+    /// Promotions whose snapshot has left Tier 2 and is still being uploaded to Tier 1.
+    pub promotions_in_flight: usize,
 }
 
 /// Errors returned by [`TieredCheckpointManager`] operations.
@@ -132,6 +176,13 @@ pub enum CheckpointError<B: Backend> {
     LayerSpecMismatch,
     #[error("background offload worker exited unexpectedly")]
     WorkerDisconnected,
+    #[error("a pinned Anchor C0 checkpoint ({0:?}) already exists; re-anchor explicitly to replace it")]
+    AnchorExists(CheckpointId),
+    #[error("token slice length ({tokens}) must match TransformerState context_length ({context_length})")]
+    TokenLengthMismatch {
+        tokens: usize,
+        context_length: u32,
+    },
 }
 
 #[derive(Clone)]
@@ -157,6 +208,8 @@ struct Tier1Entry<B: Backend> {
     pinned: bool,
     last_accessed_tick: u64,
     lease_count: usize,
+    /// Removal was requested while leased; the slot is freed when the last lease drops.
+    doomed: bool,
 }
 
 struct PoolState<B: Backend> {
@@ -167,12 +220,48 @@ struct PoolState<B: Backend> {
     free_staging_slots: VecDeque<usize>,
     pending_offloads: HashSet<CheckpointId>,
     cancelled_offloads: HashSet<CheckpointId>,
+    /// Checkpoints whose Tier 2 snapshot is currently being uploaded into a Tier 1 slot.
+    promoting: HashSet<CheckpointId>,
+    cancelled_promotions: HashSet<CheckpointId>,
     tier2_host: HashMap<CheckpointId, Tier2Snapshot>,
     offloads_completed: u64,
     promotions_completed: u64,
+    offload_failures: u64,
+}
+
+/// Deterministic fault/pause injection points for tests.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum TestHookPoint {
+    /// Offload worker, before copy-out of a job.
+    Offload,
+    /// `get_or_promote`, after the snapshot left Tier 2 and before the GPU upload.
+    Promote,
+    /// `capture_host_snapshot`, after Tier 1 access was taken and before copy-out.
+    Capture,
+    /// `offload_victim`, after the staging copy and before the job is sent to the worker.
+    Dispatch,
+    /// Offload worker, after finishing a job (outside the panic containment).
+    WorkerLoop,
+}
+
+#[cfg(test)]
+type TestHookFn = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    offload: Mutex<Option<TestHookFn>>,
+    promote: Mutex<Option<TestHookFn>>,
+    capture: Mutex<Option<TestHookFn>>,
+    dispatch: Mutex<Option<TestHookFn>>,
+    worker_loop: Mutex<Option<TestHookFn>>,
+    fail_offload_copyout: std::sync::atomic::AtomicBool,
 }
 
 struct ManagerInner<B: Backend> {
+    #[cfg(test)]
+    hooks: TestHooks,
     context: Arc<B::Context>,
     layer_specs: Vec<CheckpointLayerSpec>,
     hot_gpu_slots: usize,
@@ -182,13 +271,29 @@ struct ManagerInner<B: Backend> {
     offload_cv: Condvar,
 }
 
-struct OffloadJob<B: Backend> {
-    id: CheckpointId,
-    anchor: Option<CheckpointAnchorKind>,
-    pinned: bool,
-    staging_idx: usize,
-    buffers: CheckpointGpuBuffers<B>,
+#[cfg(test)]
+impl<B: Backend> ManagerInner<B> {
+    fn fire(
+        &self,
+        point: TestHookPoint,
+    ) {
+        let slot = match point {
+            TestHookPoint::Offload => &self.hooks.offload,
+            TestHookPoint::Promote => &self.hooks.promote,
+            TestHookPoint::Capture => &self.hooks.capture,
+            TestHookPoint::Dispatch => &self.hooks.dispatch,
+            TestHookPoint::WorkerLoop => &self.hooks.worker_loop,
+        };
+        let hook = slot.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
+
+/// An LRU victim whose Tier 1 slot is being repurposed:
+/// `(id, anchor, pinned, last_accessed_tick, staging_idx, staging_buffers)`.
+type VictimPrep<B> = (CheckpointId, Option<CheckpointAnchorKind>, bool, u64, usize, CheckpointGpuBuffers<B>);
 
 /// RAII lease granting zero-copy read access to a hot Tier 1 GPU checkpoint slot.
 ///
@@ -232,12 +337,152 @@ impl<B: Backend> Drop for HotCheckpointLease<B> {
         // Drop our Arc clone while holding the state lock BEFORE decrementing `lease_count`
         // so any thread observing `lease_count == 0` is guaranteed `Arc::strong_count == 1`.
         drop(self.buffers.take());
+        let mut free_now = false;
         if let Some(entry) = state.tier1_entries.get_mut(&self.id) {
             entry.lease_count = entry.lease_count.saturating_sub(1);
+            free_now = entry.doomed && entry.lease_count == 0;
+        }
+        if free_now && let Some(entry) = state.tier1_entries.remove(&self.id) {
+            // Removal was requested while this checkpoint was leased: release the slot now.
+            if let Some(bufs) = entry.buffers {
+                state.free_tier1_slots.push((entry.slot_idx, bufs));
+            }
         }
         self.inner.offload_cv.notify_all();
     }
 }
+
+/// RAII checkout of a Tier 1 slot's buffers while they are written outside the state lock.
+///
+/// If dropped without [`Self::release`] (error return or panic in the encode closure), the
+/// slot returns to the free list (an in-place entry is dropped, as its contents are no longer
+/// trustworthy) and waiters wake.
+struct SlotCheckout<'a, B: Backend> {
+    inner: &'a ManagerInner<B>,
+    id: CheckpointId,
+    slot_idx: usize,
+    arc: Option<Arc<CheckpointGpuBuffers<B>>>,
+}
+
+impl<B: Backend> SlotCheckout<'_, B> {
+    fn buffers_mut(&mut self) -> Option<&mut CheckpointGpuBuffers<B>> {
+        self.arc.as_mut().and_then(Arc::get_mut)
+    }
+
+    fn release(mut self) -> Option<Arc<CheckpointGpuBuffers<B>>> {
+        self.arc.take()
+    }
+}
+
+impl<B: Backend> Drop for SlotCheckout<'_, B> {
+    fn drop(&mut self) {
+        let Some(arc) = self.arc.take() else {
+            return;
+        };
+        let mut state = self.inner.state.lock();
+        // The write did not complete, so an in-place overwrite may have left the buffers
+        // half-written: drop the entry rather than restoring them as a valid checkpoint.
+        if state
+            .tier1_entries
+            .get(&self.id)
+            .is_some_and(|entry| entry.buffers.is_none() && entry.slot_idx == self.slot_idx)
+        {
+            state.tier1_entries.remove(&self.id);
+        }
+        state.free_tier1_slots.push((self.slot_idx, arc));
+        self.inner.staging_cv.notify_all();
+        self.inner.offload_cv.notify_all();
+    }
+}
+
+/// RAII state for an in-flight Tier 2 -> Tier 1 promotion.
+///
+/// Dropped without completion (error return or panic), it returns the slot to the free list,
+/// restores the Tier 2 snapshot (unless the checkpoint was removed meanwhile), clears the
+/// in-flight marker and wakes waiters.
+struct PromoteGuard<'a, B: Backend> {
+    inner: &'a ManagerInner<B>,
+    id: CheckpointId,
+    snapshot: Option<Tier2Snapshot>,
+    slot: Option<(usize, Arc<CheckpointGpuBuffers<B>>)>,
+}
+
+impl<B: Backend> Drop for PromoteGuard<'_, B> {
+    fn drop(&mut self) {
+        if self.slot.is_none() && self.snapshot.is_none() {
+            return; // completed (committed or cancelled) by `get_or_promote`
+        }
+        let mut state = self.inner.state.lock();
+        if let Some(slot) = self.slot.take() {
+            state.free_tier1_slots.push(slot);
+        }
+        state.promoting.remove(&self.id);
+        let cancelled = state.cancelled_promotions.remove(&self.id);
+        if let Some(snapshot) = self.snapshot.take()
+            && !cancelled
+        {
+            state.tier2_host.insert(self.id, snapshot);
+        }
+        self.inner.staging_cv.notify_all();
+        self.inner.offload_cv.notify_all();
+    }
+}
+
+/// One offload job, doubling as its own unwind/exit guard: it always clears the pending entry,
+/// returns the staging slot and notifies waiters, whether the job succeeded, failed, was
+/// dropped unprocessed in the channel (worker died), or the worker panicked.
+struct OffloadJob<B: Backend> {
+    inner: Arc<ManagerInner<B>>,
+    id: CheckpointId,
+    anchor: Option<CheckpointAnchorKind>,
+    pinned: bool,
+    staging_idx: usize,
+    buffers: Option<CheckpointGpuBuffers<B>>,
+}
+
+impl<B: Backend> OffloadJob<B> {
+    fn finish(
+        &mut self,
+        layers: Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
+    ) {
+        let Some(buffers) = self.buffers.take() else {
+            return;
+        };
+        let mut state = self.inner.state.lock();
+        let cancelled = state.cancelled_offloads.remove(&self.id);
+        state.pending_offloads.remove(&self.id);
+        match layers {
+            Some(layers) if !cancelled => {
+                state.tier2_host.insert(
+                    self.id,
+                    Tier2Snapshot {
+                        anchor: self.anchor,
+                        pinned: self.pinned,
+                        layers,
+                    },
+                );
+                state.offloads_completed += 1;
+            },
+            Some(_) => {},
+            None if !cancelled => state.offload_failures += 1,
+            None => {},
+        }
+        state.staging_slots[self.staging_idx] = Some(buffers);
+        state.free_staging_slots.push_back(self.staging_idx);
+        self.inner.staging_cv.notify_all();
+        self.inner.offload_cv.notify_all();
+    }
+}
+
+impl<B: Backend> Drop for OffloadJob<B> {
+    fn drop(&mut self) {
+        // Reached with buffers still held only if the worker unwound or bailed out early.
+        self.finish(None);
+    }
+}
+
+/// Monotonic counter making each manager's governor model id unique.
+static NEXT_MANAGER_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 /// Manages a fixed pool of wired Tier 1 GPU checkpoint slots backed by async-offloaded
 /// Tier 2 pageable host RAM snapshots.
@@ -252,7 +497,8 @@ pub struct TieredCheckpointManager<B: Backend> {
 
 impl<B: Backend> TieredCheckpointManager<B> {
     /// Allocates Tier 1 GPU slots + 2-slot CPU-GPU staging ring, reserves wired GPU capacity
-    /// with [`MemoryGovernor`], and starts the background offload worker thread.
+    /// (hot slots plus staging ring) with [`MemoryGovernor`] under a model id unique to this
+    /// manager instance, and starts the background offload worker thread.
     pub fn new(
         context: Arc<B::Context>,
         governor: Arc<MemoryGovernor>,
@@ -275,39 +521,37 @@ impl<B: Backend> TieredCheckpointManager<B> {
             .iter()
             .try_fold(0usize, |acc, spec| acc.checked_add(spec.total_bytes()))
             .ok_or(CheckpointError::InvalidConfig("checkpoint byte size overflow"))?;
+        let total_slots = config
+            .hot_gpu_slots
+            .checked_add(config.staging_ring_slots)
+            .ok_or(CheckpointError::InvalidConfig("total slot count overflow"))?;
+        // Hot Tier 1 slots plus the (wired CPU-GPU) staging ring.
         let reserved_bytes = slot_bytes
-            .checked_mul(config.hot_gpu_slots)
+            .checked_mul(total_slots)
             .ok_or(CheckpointError::InvalidConfig("total hot pool byte size overflow"))?;
 
-        let reservation =
-            governor.try_reserve(&config.governor_model_id, ModelRole::DeltaNetCheckpoints, reserved_bytes)?;
+        let governor_model_id =
+            format!("{}-{}", config.governor_model_id, NEXT_MANAGER_INSTANCE.fetch_add(1, Ordering::Relaxed));
+        let reservation = governor.try_reserve(&governor_model_id, ModelRole::DeltaNetCheckpoints, reserved_bytes)?;
 
-        // Roll back the governor reservation cleanly if backend buffer allocation fails.
-        let alloc_result = (|| -> Result<_, CheckpointError<B>> {
-            let mut free_tier1_slots = Vec::with_capacity(config.hot_gpu_slots);
-            for slot_idx in 0..config.hot_gpu_slots {
-                let bufs = allocate_gpu_slot::<B>(&context, &layer_specs)?;
-                free_tier1_slots.push((slot_idx, Arc::new(bufs)));
-            }
+        // The reservation guard rolls back on every early return below (allocation or spawn failure).
+        let mut free_tier1_slots = Vec::with_capacity(config.hot_gpu_slots);
+        for slot_idx in 0..config.hot_gpu_slots {
+            let bufs = allocate_gpu_slot::<B>(&context, &layer_specs)?;
+            free_tier1_slots.push((slot_idx, Arc::new(bufs)));
+        }
 
-            let mut staging_slots = Vec::with_capacity(config.staging_ring_slots);
-            let mut free_staging_slots = VecDeque::with_capacity(config.staging_ring_slots);
-            for stg_idx in 0..config.staging_ring_slots {
-                let bufs = allocate_staging_slot::<B>(&context, &layer_specs)?;
-                staging_slots.push(Some(bufs));
-                free_staging_slots.push_back(stg_idx);
-            }
-
-            Ok((free_tier1_slots, staging_slots, free_staging_slots))
-        })();
-
-        let (free_tier1_slots, staging_slots, free_staging_slots) = match alloc_result {
-            Ok(ok) => ok,
-            Err(err) => return Err(err),
-        };
-        reservation.commit();
+        let mut staging_slots = Vec::with_capacity(config.staging_ring_slots);
+        let mut free_staging_slots = VecDeque::with_capacity(config.staging_ring_slots);
+        for stg_idx in 0..config.staging_ring_slots {
+            let bufs = allocate_staging_slot::<B>(&context, &layer_specs)?;
+            staging_slots.push(Some(bufs));
+            free_staging_slots.push_back(stg_idx);
+        }
 
         let inner = Arc::new(ManagerInner {
+            #[cfg(test)]
+            hooks: TestHooks::default(),
             context,
             layer_specs,
             hot_gpu_slots: config.hot_gpu_slots,
@@ -320,9 +564,12 @@ impl<B: Backend> TieredCheckpointManager<B> {
                 free_staging_slots,
                 pending_offloads: HashSet::new(),
                 cancelled_offloads: HashSet::new(),
+                promoting: HashSet::new(),
+                cancelled_promotions: HashSet::new(),
                 tier2_host: HashMap::new(),
                 offloads_completed: 0,
                 promotions_completed: 0,
+                offload_failures: 0,
             }),
             staging_cv: Condvar::new(),
             offload_cv: Condvar::new(),
@@ -335,10 +582,13 @@ impl<B: Backend> TieredCheckpointManager<B> {
             .spawn(move || offload_worker_loop(worker_inner, worker_rx))
             .map_err(|_| CheckpointError::InvalidConfig("failed to spawn offload worker thread"))?;
 
+        // Ownership of the reservation transfers to the manager only once it is fully built.
+        reservation.commit();
+
         Ok(Self {
             inner,
             governor,
-            governor_model_id: config.governor_model_id,
+            governor_model_id,
             reserved_bytes,
             worker_tx: Some(worker_tx),
             worker_handle: Some(worker_handle),
@@ -350,9 +600,14 @@ impl<B: Backend> TieredCheckpointManager<B> {
         &self.inner.layer_specs
     }
 
-    /// Returns the total wired GPU bytes reserved with [`MemoryGovernor`].
+    /// Returns the total wired GPU bytes reserved with [`MemoryGovernor`] (hot slots + staging ring).
     pub fn reserved_bytes(&self) -> usize {
         self.reserved_bytes
+    }
+
+    /// Returns the (unique per manager instance) model id used with [`MemoryGovernor`].
+    pub fn governor_model_id(&self) -> &str {
+        &self.governor_model_id
     }
 
     /// Captures GPU state from `source_buffers` into a hot Tier 1 slot under `id`.
@@ -371,8 +626,91 @@ impl<B: Backend> TieredCheckpointManager<B> {
         })
     }
 
+    /// Puts a victim's entry back into Tier 1 and returns its staging slot after a failed offload dispatch.
+    fn abort_victim_offload(
+        &self,
+        victim: (CheckpointId, Option<CheckpointAnchorKind>, bool, u64),
+        slot_idx: usize,
+        victim_arc: Arc<CheckpointGpuBuffers<B>>,
+        staging: (usize, CheckpointGpuBuffers<B>),
+    ) {
+        let (victim_id, anchor, pinned, tick) = victim;
+        let (stg_idx, stg_bufs) = staging;
+        let mut state = self.inner.state.lock();
+        state.pending_offloads.remove(&victim_id);
+        state.staging_slots[stg_idx] = Some(stg_bufs);
+        state.free_staging_slots.push_back(stg_idx);
+        if state.cancelled_offloads.remove(&victim_id) {
+            // `remove(victim)` ran while the offload was pending: honour it instead of re-inserting.
+            state.free_tier1_slots.push((slot_idx, victim_arc));
+        } else {
+            state.tier1_entries.insert(
+                victim_id,
+                Tier1Entry {
+                    slot_idx,
+                    buffers: Some(victim_arc),
+                    anchor,
+                    pinned,
+                    last_accessed_tick: tick,
+                    lease_count: 0,
+                    doomed: false,
+                },
+            );
+        }
+        self.inner.staging_cv.notify_all();
+        self.inner.offload_cv.notify_all();
+    }
+
+    /// GPU-copies the victim into its staging slot and queues the async Tier 2 offload.
+    ///
+    /// On success the victim's Tier 1 buffers (`victim_arc`) are returned for reuse; on error the
+    /// victim entry and staging slot are fully restored.
+    fn offload_victim(
+        &self,
+        prep: VictimPrep<B>,
+        slot_idx: usize,
+        victim_arc: Arc<CheckpointGpuBuffers<B>>,
+        label: &str,
+    ) -> Result<Arc<CheckpointGpuBuffers<B>>, CheckpointError<B>> {
+        let (victim_id, anchor, pinned, tick, stg_idx, mut stg_bufs) = prep;
+        let copy_res = {
+            let src_refs = buffers_as_refs::<B>(&victim_arc);
+            gpu_copy_checkpoint::<B>(&self.inner.context, &src_refs, &mut stg_bufs, label)
+        };
+        if let Err(err) = copy_res {
+            self.abort_victim_offload((victim_id, anchor, pinned, tick), slot_idx, victim_arc, (stg_idx, stg_bufs));
+            return Err(err);
+        }
+
+        #[cfg(test)]
+        self.inner.fire(TestHookPoint::Dispatch);
+        let job = OffloadJob {
+            inner: Arc::clone(&self.inner),
+            id: victim_id,
+            anchor,
+            pinned,
+            staging_idx: stg_idx,
+            buffers: Some(stg_bufs),
+        };
+        let unsent = match self.worker_tx.as_ref() {
+            Some(tx) => tx.send(job).err().map(|err| err.0),
+            None => Some(job),
+        };
+        if let Some(mut job) = unsent {
+            // Take the staging buffers back so dropping `job` does not count a failed offload.
+            if let Some(stg_bufs) = job.buffers.take() {
+                self.abort_victim_offload((victim_id, anchor, pinned, tick), slot_idx, victim_arc, (stg_idx, stg_bufs));
+            }
+            return Err(CheckpointError::WorkerDisconnected);
+        }
+        Ok(victim_arc)
+    }
+
     /// Acquires a hot Tier 1 slot under `id` (staging/offloading an LRU unpinned victim if
     /// full) and invokes `encode_into_slot` to populate the slot buffers.
+    ///
+    /// The slot is checked out under an RAII guard: if `encode_into_slot` returns an error or
+    /// panics, the slot is restored (in-place overwrite) or freed and waiters are woken.
     pub fn save_checkpoint_with_encoder<F>(
         &self,
         id: CheckpointId,
@@ -389,7 +727,7 @@ impl<B: Backend> TieredCheckpointManager<B> {
         let (slot_idx, mut dest_arc, eviction_prep) = {
             let mut state = self.inner.state.lock();
             loop {
-                if state.pending_offloads.contains(&id) {
+                if state.pending_offloads.contains(&id) || state.promoting.contains(&id) {
                     self.inner.offload_cv.wait(&mut state);
                     continue;
                 }
@@ -441,73 +779,24 @@ impl<B: Backend> TieredCheckpointManager<B> {
         };
 
         // Phase 2: Perform GPU copies outside the state mutex.
-        if let Some((victim_id, victim_anchor, victim_pinned, victim_tick, stg_idx, mut stg_bufs)) = eviction_prep {
-            let copy_res = {
-                let src_refs = buffers_as_refs::<B>(&dest_arc);
-                gpu_copy_checkpoint::<B>(&self.inner.context, &src_refs, &mut stg_bufs, "ckpt_stage_offload")
-            };
-            if let Err(err) = copy_res {
-                let mut state = self.inner.state.lock();
-                state.pending_offloads.remove(&victim_id);
-                state.staging_slots[stg_idx] = Some(stg_bufs);
-                state.free_staging_slots.push_back(stg_idx);
-                state.tier1_entries.insert(
-                    victim_id,
-                    Tier1Entry {
-                        slot_idx,
-                        buffers: Some(dest_arc),
-                        anchor: victim_anchor,
-                        pinned: victim_pinned,
-                        last_accessed_tick: victim_tick,
-                        lease_count: 0,
-                    },
-                );
-                self.inner.staging_cv.notify_all();
-                self.inner.offload_cv.notify_all();
-                return Err(err);
-            }
-
-            let job = OffloadJob {
-                id: victim_id,
-                anchor: victim_anchor,
-                pinned: victim_pinned,
-                staging_idx: stg_idx,
-                buffers: stg_bufs,
-            };
-            let send_ok = self.worker_tx.as_ref().is_some_and(|tx| tx.send(job).is_ok());
-            if !send_ok {
-                let mut state = self.inner.state.lock();
-                state.pending_offloads.remove(&victim_id);
-                state.tier1_entries.insert(
-                    victim_id,
-                    Tier1Entry {
-                        slot_idx,
-                        buffers: Some(dest_arc),
-                        anchor: victim_anchor,
-                        pinned: victim_pinned,
-                        last_accessed_tick: victim_tick,
-                        lease_count: 0,
-                    },
-                );
-                self.inner.offload_cv.notify_all();
-                return Err(CheckpointError::WorkerDisconnected);
-            }
+        if let Some(prep) = eviction_prep {
+            dest_arc = self.offload_victim(prep, slot_idx, dest_arc, "ckpt_stage_offload")?;
         }
 
-        let write_res = {
-            let dest_mut = Arc::get_mut(&mut dest_arc).expect("exclusive Tier 1 slot buffers");
-            encode_into_slot(dest_mut)
+        let mut checkout = SlotCheckout {
+            inner: &self.inner,
+            id,
+            slot_idx,
+            arc: Some(dest_arc),
         };
-        if let Err(err) = write_res {
-            let mut state = self.inner.state.lock();
-            if let Some(existing) = state.tier1_entries.get_mut(&id) {
-                existing.buffers = Some(dest_arc);
-            } else {
-                state.free_tier1_slots.push((slot_idx, dest_arc));
-            }
-            self.inner.offload_cv.notify_all();
-            return Err(err);
-        }
+        let write_res = match checkout.buffers_mut() {
+            Some(dest_mut) => encode_into_slot(dest_mut),
+            None => Err(CheckpointError::SlotBusy(id)),
+        };
+        write_res?;
+        let Some(dest_arc) = checkout.release() else {
+            return Err(CheckpointError::SlotBusy(id));
+        };
 
         // Phase 3: Commit entry in Tier 1.
         {
@@ -516,7 +805,8 @@ impl<B: Backend> TieredCheckpointManager<B> {
             let now = state.tick;
             if let Some(existing) = state.tier1_entries.get_mut(&id) {
                 existing.buffers = Some(dest_arc);
-                if anchor.is_some() {
+                // Never downgrade a pinned C0 anchor via in-place overwrite.
+                if anchor.is_some() && !matches!(existing.anchor, Some(CheckpointAnchorKind::PinnedAnchorC0)) {
                     existing.anchor = anchor;
                 }
                 existing.pinned |= pinned;
@@ -531,6 +821,7 @@ impl<B: Backend> TieredCheckpointManager<B> {
                         pinned,
                         last_accessed_tick: now,
                         lease_count: 0,
+                        doomed: false,
                     },
                 );
             }
@@ -542,6 +833,9 @@ impl<B: Backend> TieredCheckpointManager<B> {
 
     /// Returns a zero-copy Tier 1 lease for `id`, promoting it from Tier 2 pageable host RAM
     /// (via `create_buffer_cpu_gpu` + `handoff`) if currently cold.
+    ///
+    /// While a promotion is in flight `id` is tracked in an in-flight set (like pending
+    /// offloads), so concurrent readers wait instead of observing `NotFound`.
     pub fn get_or_promote(
         &self,
         id: CheckpointId,
@@ -552,22 +846,18 @@ impl<B: Backend> TieredCheckpointManager<B> {
                 snapshot: Tier2Snapshot,
                 slot_idx: usize,
                 dest_arc: Arc<CheckpointGpuBuffers<B>>,
-                eviction_prep: Option<(
-                    CheckpointId,
-                    Option<CheckpointAnchorKind>,
-                    bool,
-                    u64,
-                    usize,
-                    CheckpointGpuBuffers<B>,
-                )>,
+                eviction_prep: Option<VictimPrep<B>>,
             },
         }
 
         let outcome: AcquireOutcome<B> = {
             let mut state = self.inner.state.lock();
             loop {
-                if state.tier1_entries.contains_key(&id) {
-                    if state.tier1_entries.get(&id).and_then(|e| e.buffers.as_ref()).is_none() {
+                if let Some(entry) = state.tier1_entries.get(&id) {
+                    if entry.doomed {
+                        return Err(CheckpointError::NotFound(id));
+                    }
+                    if entry.buffers.is_none() {
                         self.inner.offload_cv.wait(&mut state);
                         continue;
                     }
@@ -580,7 +870,7 @@ impl<B: Backend> TieredCheckpointManager<B> {
                     break AcquireOutcome::Hit(arc);
                 }
 
-                if state.pending_offloads.contains(&id) {
+                if state.pending_offloads.contains(&id) || state.promoting.contains(&id) {
                     self.inner.offload_cv.wait(&mut state);
                     continue;
                 }
@@ -593,6 +883,8 @@ impl<B: Backend> TieredCheckpointManager<B> {
                 // on `staging_cv` never leaves `id` missing from both maps.
                 if let Some((slot_idx, dest_arc)) = state.free_tier1_slots.pop() {
                     let snapshot = state.tier2_host.remove(&id).expect("snapshot checked above");
+                    state.promoting.insert(id);
+                    state.cancelled_promotions.remove(&id);
                     break AcquireOutcome::Promote {
                         snapshot,
                         slot_idx,
@@ -618,6 +910,8 @@ impl<B: Backend> TieredCheckpointManager<B> {
                 state.cancelled_offloads.remove(&victim_id);
 
                 let snapshot = state.tier2_host.remove(&id).expect("snapshot checked above");
+                state.promoting.insert(id);
+                state.cancelled_promotions.remove(&id);
                 break AcquireOutcome::Promote {
                     snapshot,
                     slot_idx: victim.slot_idx,
@@ -651,92 +945,66 @@ impl<B: Backend> TieredCheckpointManager<B> {
             } => (snapshot, slot_idx, dest_arc, eviction_prep),
         };
 
-        if let Some((victim_id, victim_anchor, victim_pinned, victim_tick, stg_idx, mut stg_bufs)) = eviction_prep {
-            let copy_res = {
-                let src_refs = buffers_as_refs::<B>(&dest_arc);
-                gpu_copy_checkpoint::<B>(&self.inner.context, &src_refs, &mut stg_bufs, "ckpt_promote_stage")
-            };
-            if let Err(err) = copy_res {
-                let mut state = self.inner.state.lock();
-                state.pending_offloads.remove(&victim_id);
-                state.staging_slots[stg_idx] = Some(stg_bufs);
-                state.free_staging_slots.push_back(stg_idx);
-                state.tier1_entries.insert(
-                    victim_id,
-                    Tier1Entry {
-                        slot_idx,
-                        buffers: Some(dest_arc),
-                        anchor: victim_anchor,
-                        pinned: victim_pinned,
-                        last_accessed_tick: victim_tick,
-                        lease_count: 0,
-                    },
-                );
-                state.tier2_host.insert(id, snapshot);
-                self.inner.staging_cv.notify_all();
-                self.inner.offload_cv.notify_all();
-                return Err(err);
-            }
-
-            let job = OffloadJob {
-                id: victim_id,
-                anchor: victim_anchor,
-                pinned: victim_pinned,
-                staging_idx: stg_idx,
-                buffers: stg_bufs,
-            };
-            let send_ok = self.worker_tx.as_ref().is_some_and(|tx| tx.send(job).is_ok());
-            if !send_ok {
-                let mut state = self.inner.state.lock();
-                state.pending_offloads.remove(&victim_id);
-                state.tier1_entries.insert(
-                    victim_id,
-                    Tier1Entry {
-                        slot_idx,
-                        buffers: Some(dest_arc),
-                        anchor: victim_anchor,
-                        pinned: victim_pinned,
-                        last_accessed_tick: victim_tick,
-                        lease_count: 0,
-                    },
-                );
-                state.tier2_host.insert(id, snapshot);
-                self.inner.offload_cv.notify_all();
-                return Err(CheckpointError::WorkerDisconnected);
-            }
-        }
-
-        let upload_res = {
-            let dest_mut = Arc::get_mut(&mut dest_arc).expect("exclusive Tier 1 slot buffers");
-            upload_host_layers::<B>(&self.inner.context, &snapshot.layers, dest_mut)
+        // From here on the promotion guard owns the snapshot and (once attached) the slot;
+        // every early return or panic restores the snapshot and frees the slot.
+        let mut guard = PromoteGuard {
+            inner: &self.inner,
+            id,
+            snapshot: Some(snapshot),
+            slot: None,
         };
-        if let Err(err) = upload_res {
-            let mut state = self.inner.state.lock();
-            state.free_tier1_slots.push((slot_idx, dest_arc));
-            state.tier2_host.insert(id, snapshot);
-            self.inner.offload_cv.notify_all();
-            return Err(err);
+        if let Some(prep) = eviction_prep {
+            dest_arc = self.offload_victim(prep, slot_idx, dest_arc, "ckpt_promote_stage")?;
         }
+        guard.slot = Some((slot_idx, dest_arc));
 
-        let lease_arc = Arc::clone(&dest_arc);
-        {
+        #[cfg(test)]
+        self.inner.fire(TestHookPoint::Promote);
+        let upload_res = match (guard.slot.as_mut(), guard.snapshot.as_ref()) {
+            (Some((_, dest_arc)), Some(snapshot)) => match Arc::get_mut(dest_arc) {
+                Some(dest_mut) => upload_host_layers::<B>(&self.inner.context, &snapshot.layers, dest_mut),
+                None => Err(CheckpointError::SlotBusy(id)),
+            },
+            _ => Err(CheckpointError::NotFound(id)),
+        };
+        upload_res?;
+
+        let lease_arc = {
             let mut state = self.inner.state.lock();
-            state.tick = state.tick.wrapping_add(1);
-            let now = state.tick;
-            state.promotions_completed += 1;
-            state.tier1_entries.insert(
-                id,
-                Tier1Entry {
-                    slot_idx,
-                    buffers: Some(dest_arc),
-                    anchor: snapshot.anchor,
-                    pinned: snapshot.pinned,
-                    last_accessed_tick: now,
-                    lease_count: 1,
-                },
-            );
+            let (Some((slot_idx, dest_arc)), Some(snapshot)) = (guard.slot.take(), guard.snapshot.take()) else {
+                return Err(CheckpointError::NotFound(id));
+            };
+            state.promoting.remove(&id);
+            let lease_arc = if state.cancelled_promotions.remove(&id) {
+                // `remove(id)` ran during the upload: discard the snapshot and free the slot.
+                state.free_tier1_slots.push((slot_idx, dest_arc));
+                None
+            } else {
+                let lease_arc = Arc::clone(&dest_arc);
+                state.tick = state.tick.wrapping_add(1);
+                let now = state.tick;
+                state.promotions_completed += 1;
+                state.tier1_entries.insert(
+                    id,
+                    Tier1Entry {
+                        slot_idx,
+                        buffers: Some(dest_arc),
+                        anchor: snapshot.anchor,
+                        pinned: snapshot.pinned,
+                        last_accessed_tick: now,
+                        lease_count: 1,
+                        doomed: false,
+                    },
+                );
+                Some(lease_arc)
+            };
+            self.inner.staging_cv.notify_all();
             self.inner.offload_cv.notify_all();
-        }
+            lease_arc
+        };
+        let Some(lease_arc) = lease_arc else {
+            return Err(CheckpointError::NotFound(id));
+        };
 
         Ok(HotCheckpointLease {
             id,
@@ -779,21 +1047,33 @@ impl<B: Backend> TieredCheckpointManager<B> {
     }
 
     /// Synchronously reads `id`'s state bytes from Tier 1 or Tier 2 for deterministic verification.
+    ///
+    /// A Tier 1 read holds a lease for its duration, so the slot cannot be evicted or
+    /// overwritten mid-read.
     pub fn capture_host_snapshot(
         &self,
         id: CheckpointId,
     ) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>, CheckpointError<B>> {
-        let maybe_hot: Option<Arc<CheckpointGpuBuffers<B>>> = {
+        let lease: HotCheckpointLease<B> = {
             let mut state = self.inner.state.lock();
             loop {
-                if let Some(entry) = state.tier1_entries.get(&id) {
+                if let Some(entry) = state.tier1_entries.get_mut(&id) {
+                    if entry.doomed {
+                        return Err(CheckpointError::NotFound(id));
+                    }
                     let Some(arc) = entry.buffers.as_ref().map(Arc::clone) else {
                         self.inner.offload_cv.wait(&mut state);
                         continue;
                     };
-                    break Some(arc);
+                    entry.lease_count += 1;
+                    break HotCheckpointLease {
+                        id,
+                        tier_before_access: CheckpointTier::HotGpu,
+                        buffers: Some(arc),
+                        inner: Arc::clone(&self.inner),
+                    };
                 }
-                if state.pending_offloads.contains(&id) {
+                if state.pending_offloads.contains(&id) || state.promoting.contains(&id) {
                     self.inner.offload_cv.wait(&mut state);
                     continue;
                 }
@@ -804,8 +1084,9 @@ impl<B: Backend> TieredCheckpointManager<B> {
             }
         };
 
-        let hot_arc = maybe_hot.expect("hot arc");
-        copyout_checkpoint_buffers::<B>(&self.inner.context, &hot_arc)
+        #[cfg(test)]
+        self.inner.fire(TestHookPoint::Capture);
+        copyout_checkpoint_buffers::<B>(&self.inner.context, lease.buffers())
     }
 
     /// Synchronously uploads a host byte snapshot directly into a Tier 1 GPU slot via
@@ -871,11 +1152,11 @@ impl<B: Backend> TieredCheckpointManager<B> {
         id: CheckpointId,
     ) -> Option<CheckpointTier> {
         let state = self.inner.state.lock();
-        if state.tier1_entries.contains_key(&id) {
-            Some(CheckpointTier::HotGpu)
+        if let Some(entry) = state.tier1_entries.get(&id) {
+            (!entry.doomed).then_some(CheckpointTier::HotGpu)
         } else if state.pending_offloads.contains(&id) {
             Some(CheckpointTier::StagingOffload)
-        } else if state.tier2_host.contains_key(&id) {
+        } else if state.promoting.contains(&id) || state.tier2_host.contains_key(&id) {
             Some(CheckpointTier::ColdHost)
         } else {
             None
@@ -888,7 +1169,7 @@ impl<B: Backend> TieredCheckpointManager<B> {
         id: CheckpointId,
     ) -> Result<(), CheckpointError<B>> {
         let mut state = self.inner.state.lock();
-        while state.pending_offloads.contains(&id) {
+        while state.pending_offloads.contains(&id) || state.promoting.contains(&id) {
             self.inner.offload_cv.wait(&mut state);
         }
         if let Some(entry) = state.tier1_entries.get_mut(&id) {
@@ -908,7 +1189,7 @@ impl<B: Backend> TieredCheckpointManager<B> {
         id: CheckpointId,
     ) -> Result<(), CheckpointError<B>> {
         let mut state = self.inner.state.lock();
-        while state.pending_offloads.contains(&id) {
+        while state.pending_offloads.contains(&id) || state.promoting.contains(&id) {
             self.inner.offload_cv.wait(&mut state);
         }
         if let Some(entry) = state.tier1_entries.get_mut(&id) {
@@ -926,25 +1207,68 @@ impl<B: Backend> TieredCheckpointManager<B> {
         Err(CheckpointError::NotFound(id))
     }
 
-    /// Removes `id` from Tier 1 or Tier 2, cancelling any in-flight offload.
+    /// Removes `id` from Tier 1 or Tier 2, cancelling any in-flight offload or promotion.
+    ///
+    /// Returns `false` if `id` is currently leased in Tier 1 (nothing is removed) or unknown.
+    /// Use [`Self::remove_deferred`] to schedule removal of a leased checkpoint instead.
     pub fn remove(
         &self,
         id: CheckpointId,
     ) -> bool {
+        self.remove_impl(id, false)
+    }
+
+    /// Like [`Self::remove`], but a checkpoint that is currently leased is marked for removal
+    /// and its slot is freed when the last lease drops instead of being left in place.
+    ///
+    /// Returns `true` if `id` was removed or scheduled for removal.
+    pub fn remove_deferred(
+        &self,
+        id: CheckpointId,
+    ) -> bool {
+        self.remove_impl(id, true)
+    }
+
+    fn remove_impl(
+        &self,
+        id: CheckpointId,
+        defer_if_leased: bool,
+    ) -> bool {
         let mut state = self.inner.state.lock();
-        if let Some(entry) = state.tier1_entries.get(&id) {
-            if entry.lease_count > 0 {
-                return false;
+        loop {
+            if let Some(entry) = state.tier1_entries.get_mut(&id) {
+                if entry.lease_count > 0 {
+                    if defer_if_leased {
+                        entry.doomed = true;
+                        return true;
+                    }
+                    return false;
+                }
+                if entry.buffers.is_none() {
+                    // A writer has the slot checked out; wait for it to finish before removing.
+                    self.inner.offload_cv.wait(&mut state);
+                    continue;
+                }
+                let Some(entry) = state.tier1_entries.remove(&id) else {
+                    return false;
+                };
+                if let Some(bufs) = entry.buffers {
+                    state.free_tier1_slots.push((entry.slot_idx, bufs));
+                }
+                return true;
             }
-            let entry = state.tier1_entries.remove(&id).expect("checked");
-            if let Some(bufs) = entry.buffers {
-                state.free_tier1_slots.push((entry.slot_idx, bufs));
-            }
-            return true;
+            break;
         }
         if state.pending_offloads.contains(&id) {
             state.cancelled_offloads.insert(id);
             while state.pending_offloads.contains(&id) {
+                self.inner.offload_cv.wait(&mut state);
+            }
+            return true;
+        }
+        if state.promoting.contains(&id) {
+            state.cancelled_promotions.insert(id);
+            while state.promoting.contains(&id) {
                 self.inner.offload_cv.wait(&mut state);
             }
             return true;
@@ -970,6 +1294,52 @@ impl<B: Backend> TieredCheckpointManager<B> {
             governor_reserved_bytes: self.reserved_bytes,
             offloads_completed: state.offloads_completed,
             promotions_completed: state.promotions_completed,
+            offload_failures: state.offload_failures,
+            promotions_in_flight: state.promoting.len(),
+        }
+    }
+
+    /// Test seam: installs (or clears) a pause/fault hook at `point`.
+    #[cfg(test)]
+    pub(crate) fn set_test_hook(
+        &self,
+        point: TestHookPoint,
+        hook: Option<TestHookFn>,
+    ) {
+        let slot = match point {
+            TestHookPoint::Offload => &self.inner.hooks.offload,
+            TestHookPoint::Promote => &self.inner.hooks.promote,
+            TestHookPoint::Capture => &self.inner.hooks.capture,
+            TestHookPoint::Dispatch => &self.inner.hooks.dispatch,
+            TestHookPoint::WorkerLoop => &self.inner.hooks.worker_loop,
+        };
+        *slot.lock() = hook;
+    }
+
+    /// Test seam: number of outstanding offload-cancel markers.
+    #[cfg(test)]
+    pub(crate) fn test_cancel_marker_count(&self) -> usize {
+        let state = self.inner.state.lock();
+        state.cancelled_offloads.len() + state.cancelled_promotions.len()
+    }
+
+    /// Test seam: makes every offload copy-out fail as if the backend returned an error.
+    #[cfg(test)]
+    pub(crate) fn set_fail_offload_copyout(
+        &self,
+        fail: bool,
+    ) {
+        self.inner.hooks.fail_offload_copyout.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test seam: stops the offload worker so later offload sends fail.
+    #[cfg(test)]
+    pub(crate) fn test_disconnect_worker(&mut self) {
+        drop(self.worker_tx.take());
+        if let Some(handle) = self.worker_handle.take()
+            && handle.join().is_err()
+        {
+            eprintln!("uzu: checkpoint offload worker thread panicked before shutdown");
         }
     }
 }
@@ -999,28 +1369,36 @@ fn offload_worker_loop<B: Backend>(
     inner: Arc<ManagerInner<B>>,
     rx: mpsc::Receiver<OffloadJob<B>>,
 ) {
-    for job in rx {
-        let copy_res = copyout_checkpoint_buffers::<B>(&inner.context, &job.buffers);
-        let mut state = inner.state.lock();
-        let cancelled = state.cancelled_offloads.remove(&job.id);
-        state.pending_offloads.remove(&job.id);
-
-        if !cancelled && let Ok(layers) = copy_res {
-            state.tier2_host.insert(
-                job.id,
-                Tier2Snapshot {
-                    anchor: job.anchor,
-                    pinned: job.pinned,
-                    layers,
-                },
-            );
-            state.offloads_completed += 1;
+    // Jobs are their own guards: any job left in the channel when this loop exits for any
+    // reason (including unwinding) is dropped with the receiver and cleans up after itself.
+    for mut guard in rx {
+        let Some(buffers) = guard.buffers.as_ref() else {
+            continue;
+        };
+        // A panic while copying out must not kill the worker or strand waiters: contain it,
+        // count it as an offload failure, and keep serving later jobs.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            inner.fire(TestHookPoint::Offload);
+            #[cfg(test)]
+            if inner.hooks.fail_offload_copyout.load(Ordering::SeqCst) {
+                return Err(CheckpointError::<B>::WorkerDisconnected);
+            }
+            copyout_checkpoint_buffers::<B>(&inner.context, buffers)
+        }));
+        match outcome {
+            Ok(Ok(layers)) => guard.finish(Some(layers)),
+            Ok(Err(err)) => {
+                eprintln!("uzu: checkpoint {:?} offload to Tier 2 failed: {err}; checkpoint dropped", guard.id);
+                guard.finish(None);
+            },
+            Err(_) => {
+                eprintln!("uzu: checkpoint {:?} offload worker panicked; checkpoint dropped", guard.id);
+                guard.finish(None);
+            },
         }
-
-        state.staging_slots[job.staging_idx] = Some(job.buffers);
-        state.free_staging_slots.push_back(job.staging_idx);
-        inner.staging_cv.notify_all();
-        inner.offload_cv.notify_all();
+        #[cfg(test)]
+        inner.fire(TestHookPoint::WorkerLoop);
     }
 }
 

@@ -15,7 +15,7 @@ use crate::{
         governor::MemoryGovernor,
         radix_cache::{
             CheckpointAnchorKind, CheckpointError, CheckpointId, CheckpointLayerSpec, CheckpointPolicy,
-            TieredCheckpointConfig, TieredCheckpointManager, UnifiedRadixCache,
+            CheckpointTier, TieredCheckpointConfig, TieredCheckpointManager, UnifiedRadixCache,
         },
     },
 };
@@ -81,6 +81,8 @@ pub struct HybridPrefixCoordinator<B: Backend> {
     anchor_c0_id: Option<CheckpointId>,
     branch_pending: bool,
     next_checkpoint_id: u64,
+    tier2_max_bytes: usize,
+    max_radix_nodes: usize,
 }
 
 impl<B: Backend> HybridPrefixCoordinator<B> {
@@ -106,6 +108,8 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             })
             .collect();
 
+        let tier2_max_bytes = config.tier2_max_bytes;
+        let max_radix_nodes = config.max_radix_nodes;
         let checkpoints = if layer_specs.is_empty() {
             None
         } else {
@@ -120,6 +124,8 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             anchor_c0_id: None,
             branch_pending: false,
             next_checkpoint_id: 1,
+            tier2_max_bytes,
+            max_radix_nodes,
         })
     }
 
@@ -184,12 +190,84 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
     ) -> Vec<CheckpointId> {
         let evicted = self.radix_cache.evict_lru_except_pinned(max_nodes);
         for &ckpt_id in &evicted {
-            self.records.remove(&ckpt_id);
-            if let Some(manager) = &self.checkpoints {
-                manager.remove(ckpt_id);
-            }
+            self.release_checkpoint_resources(ckpt_id);
         }
         evicted
+    }
+
+    /// Drops the record and recurrent checkpoint for `ckpt_id`. A checkpoint that is currently
+    /// leased is removed as soon as its lease is released, so nothing leaks.
+    fn release_checkpoint_resources(
+        &mut self,
+        ckpt_id: CheckpointId,
+    ) {
+        self.records.remove(&ckpt_id);
+        if self.anchor_c0_id == Some(ckpt_id) {
+            self.anchor_c0_id = None;
+        }
+        if let Some(manager) = &self.checkpoints {
+            manager.remove_deferred(ckpt_id);
+        }
+    }
+
+    /// Enforces the radix node cap and the Tier 2 host byte budget by evicting the least
+    /// recently used unpinned checkpoints, never `protect` (the checkpoint just captured or
+    /// restored) and never a pinned `Anchor C0`. Leased checkpoints are freed on lease release.
+    fn enforce_cache_limits(
+        &mut self,
+        protect: Option<CheckpointId>,
+    ) {
+        // Node cap: free checkpoint-less structure first, then drop the oldest checkpoints.
+        let cap = self.max_radix_nodes.max(1);
+        while self.radix_cache.stats().total_nodes > cap {
+            self.radix_cache.compact_checkpointless_nodes();
+            if self.radix_cache.stats().total_nodes <= cap {
+                break;
+            }
+            let victim = self.radix_cache.lru_unpinned_checkpoints().into_iter().find(|id| Some(*id) != protect);
+            let Some(victim) = victim else {
+                break;
+            };
+            self.radix_cache.remove_checkpoint(victim);
+            self.release_checkpoint_resources(victim);
+        }
+
+        let Some(manager) = &self.checkpoints else {
+            return;
+        };
+        let slot_bytes: usize = manager.layer_specs().iter().map(CheckpointLayerSpec::total_bytes).sum();
+        let budget = self.tier2_max_bytes;
+        // Bytes Tier 2 will hold once in-flight offloads land (promotions in flight still hold theirs).
+        let projected = |manager: &TieredCheckpointManager<B>| {
+            let stats = manager.stats();
+            stats.cold_host_bytes.saturating_add(
+                (stats.pending_offloads.saturating_add(stats.promotions_in_flight)).saturating_mul(slot_bytes),
+            )
+        };
+        if projected(manager) <= budget {
+            return;
+        }
+        let candidates = self.radix_cache.lru_unpinned_checkpoints();
+        let mut victims = Vec::new();
+        for ckpt_id in candidates {
+            if projected(manager) <= budget {
+                break;
+            }
+            if Some(ckpt_id) == protect {
+                continue;
+            }
+            // Only checkpoints already in (or on their way to) Tier 2 reduce Tier 2 usage.
+            if !matches!(manager.tier_of(ckpt_id), Some(CheckpointTier::ColdHost | CheckpointTier::StagingOffload)) {
+                continue;
+            }
+            if manager.remove_deferred(ckpt_id) {
+                victims.push(ckpt_id);
+            }
+        }
+        for ckpt_id in victims {
+            self.radix_cache.remove_checkpoint(ckpt_id);
+            self.records.remove(&ckpt_id);
+        }
     }
 
     /// Captures the current `state` at `tokens` under `anchor`.
@@ -202,6 +280,12 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
     ///
     /// Note: if `command_buffer` is `Some` on a model using SWA ring buffers, the caller must
     /// ensure any pending KV writes are already visible before calling this method.
+    ///
+    /// A second `PinnedAnchorC0` capture returns [`CheckpointError::AnchorExists`] (use
+    /// [`Self::reanchor_c0`] to replace it explicitly); a non-C0 capture at exactly the C0 prefix
+    /// is a no-op returning the existing C0 id. Also returns
+    /// [`CheckpointError::TokenLengthMismatch`] if `tokens` does not match the state's context length.
+    /// After a successful capture the radix node cap and Tier 2 byte budget are enforced.
     pub fn capture_checkpoint(
         &mut self,
         tokens: &[u64],
@@ -209,13 +293,40 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         anchor: CheckpointAnchorKind,
         command_buffer: Option<&mut <B::CommandBuffer as CommandBuffer>::Encoding>,
     ) -> Result<CheckpointId, CheckpointError<B>> {
+        self.capture_checkpoint_impl(tokens, state, anchor, command_buffer, false)
+    }
+
+    fn capture_checkpoint_impl(
+        &mut self,
+        tokens: &[u64],
+        state: &TransformerState<B>,
+        anchor: CheckpointAnchorKind,
+        command_buffer: Option<&mut <B::CommandBuffer as CommandBuffer>::Encoding>,
+        replace_c0: bool,
+    ) -> Result<CheckpointId, CheckpointError<B>> {
         let token_len = state.context_length();
-        assert_eq!(
-            tokens.len(),
-            token_len as usize,
-            "capture_checkpoint token slice length ({}) must match TransformerState context_length ({token_len})",
-            tokens.len()
-        );
+        if tokens.len() != token_len as usize {
+            return Err(CheckpointError::TokenLengthMismatch {
+                tokens: tokens.len(),
+                context_length: token_len,
+            });
+        }
+        if !replace_c0 {
+            if matches!(anchor, CheckpointAnchorKind::PinnedAnchorC0)
+                && let Some(existing) = self.anchor_c0_id
+            {
+                return Err(CheckpointError::AnchorExists(existing));
+            }
+            if let Some((existing, Some(CheckpointAnchorKind::PinnedAnchorC0))) = self.radix_cache.checkpoint_at(tokens)
+            {
+                // A non-C0 capture exactly at the C0 prefix is redundant: keep C0 untouched,
+                // capture nothing, and report the existing C0 (a pending branch is satisfied by it).
+                if matches!(anchor, CheckpointAnchorKind::BranchJunction) {
+                    self.branch_pending = false;
+                }
+                return Ok(existing);
+            }
+        }
 
         let ckpt_id = CheckpointId(self.next_checkpoint_id);
         let (layer_snapshots, stream_op_snapshots) = match command_buffer {
@@ -243,15 +354,50 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         };
 
         self.records.insert(ckpt_id, record);
-        self.radix_cache.insert_prefix(tokens, Some(anchor), Some(ckpt_id));
+        let (_, displaced) = self.radix_cache.insert_prefix_displacing(tokens, Some(anchor), Some(ckpt_id));
+        if let Some(old_id) = displaced {
+            self.release_checkpoint_resources(old_id);
+        }
         if matches!(anchor, CheckpointAnchorKind::PinnedAnchorC0) {
-            self.anchor_c0_id = Some(ckpt_id);
+            if let Some(old_c0) = self.anchor_c0_id.replace(ckpt_id)
+                && old_c0 != ckpt_id
+            {
+                // Explicit re-anchor: the superseded C0 must be fully released and unpinned.
+                self.radix_cache.remove_checkpoint(old_c0);
+                self.release_checkpoint_resources(old_c0);
+                self.anchor_c0_id = Some(ckpt_id);
+            }
         }
         if matches!(anchor, CheckpointAnchorKind::BranchJunction) {
             self.branch_pending = false;
         }
         self.next_checkpoint_id = self.next_checkpoint_id.wrapping_add(1);
+        self.enforce_cache_limits(Some(ckpt_id));
         Ok(ckpt_id)
+    }
+
+    /// Explicitly replaces the pinned `Anchor C0` with a new capture at `tokens`, releasing the
+    /// old anchor's record, Tier 1/Tier 2 slot and tree pin.
+    pub fn reanchor_c0(
+        &mut self,
+        tokens: &[u64],
+        state: &TransformerState<B>,
+        command_buffer: Option<&mut <B::CommandBuffer as CommandBuffer>::Encoding>,
+    ) -> Result<CheckpointId, CheckpointError<B>> {
+        self.capture_checkpoint_impl(tokens, state, CheckpointAnchorKind::PinnedAnchorC0, command_buffer, true)
+    }
+
+    /// Changes the Tier 2 host byte budget; it is enforced from the next capture or restore.
+    pub fn set_tier2_max_bytes(
+        &mut self,
+        bytes: usize,
+    ) {
+        self.tier2_max_bytes = bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn records_mut_for_test(&mut self) -> &mut HashMap<CheckpointId, HybridCheckpointRecord> {
+        &mut self.records
     }
 
     /// Matches `target_tokens` in [`UnifiedRadixCache`], restores the nearest ancestor checkpoint
@@ -265,27 +411,50 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         context: &B::Context,
     ) -> Result<PrefixResumePlan, CheckpointError<B>> {
         let start = Instant::now();
-        let radix_match = self.radix_cache.match_prefix(target_tokens);
+        loop {
+            let radix_match = self.radix_cache.match_prefix(target_tokens);
 
-        let Some(ckpt_id) = radix_match.nearest_checkpoint_id else {
-            // A cache match without a checkpoint is still useful: preserve the live
-            // recurrent state and let the caller replay from the matched prefix.
-            // Clearing to token zero here discarded reusable prefix work.
-            let reclaimed_sparse_bytes = if radix_match.matched_tokens == 0 && state.context_length() > 0 {
-                reset_state_to_empty(state, unmap_freed_sparse)?
-            } else {
-                0
+            let Some(ckpt_id) = radix_match.nearest_checkpoint_id else {
+                // A cache match without a checkpoint is still useful: preserve the live
+                // recurrent state and let the caller replay from the matched prefix.
+                // Clearing to token zero here discarded reusable prefix work.
+                let reclaimed_sparse_bytes = if radix_match.matched_tokens == 0 && state.context_length() > 0 {
+                    reset_state_to_empty(state, unmap_freed_sparse)?
+                } else {
+                    0
+                };
+                return Ok(PrefixResumePlan {
+                    matched_tokens: radix_match.matched_tokens,
+                    restored_checkpoint_len: 0,
+                    replay_start: radix_match.matched_tokens,
+                    reclaimed_sparse_bytes,
+                    restore_elapsed_us: start.elapsed().as_micros() as u64,
+                });
             };
-            return Ok(PrefixResumePlan {
-                matched_tokens: radix_match.matched_tokens,
-                restored_checkpoint_len: 0,
-                replay_start: radix_match.matched_tokens,
-                reclaimed_sparse_bytes,
-                restore_elapsed_us: start.elapsed().as_micros() as u64,
-            });
-        };
 
-        self.restore_checkpoint_internal(ckpt_id, radix_match.matched_tokens, state, unmap_freed_sparse, context, start)
+            match self.restore_checkpoint_internal(
+                ckpt_id,
+                radix_match.matched_tokens,
+                state,
+                unmap_freed_sparse,
+                context,
+                start,
+            ) {
+                Ok(plan) => {
+                    // A promotion may have pushed a victim into Tier 2.
+                    self.enforce_cache_limits(Some(ckpt_id));
+                    return Ok(plan);
+                },
+                Err(CheckpointError::NotFound(missing)) if missing == ckpt_id => {
+                    // The checkpoint was lost (e.g. failed offload): forget it and retry with the
+                    // nearest surviving ancestor (or the no-checkpoint path). State is untouched.
+                    eprintln!("uzu: checkpoint {ckpt_id:?} is gone; dropping it and falling back to an ancestor");
+                    self.radix_cache.remove_checkpoint(ckpt_id);
+                    self.release_checkpoint_resources(ckpt_id);
+                },
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Restores the pinned `Anchor C0` checkpoint directly from Tier 1 GPU memory and optionally
@@ -299,7 +468,9 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         let start = Instant::now();
         let c0_id = self.anchor_c0_id.ok_or(CheckpointError::NotFound(CheckpointId(0)))?;
         let c0_len = self.records.get(&c0_id).ok_or(CheckpointError::NotFound(c0_id))?.token_len as usize;
-        self.restore_checkpoint_internal(c0_id, c0_len, state, unmap_freed_sparse, context, start)
+        let plan = self.restore_checkpoint_internal(c0_id, c0_len, state, unmap_freed_sparse, context, start)?;
+        self.enforce_cache_limits(Some(c0_id));
+        Ok(plan)
     }
 
     fn capture_via_gpu(
@@ -468,60 +639,78 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             None
         };
 
-        let mut reclaimed_sparse_bytes = 0usize;
-        let mut recurrent_idx = 0usize;
+        // Everything below mutates `state`; any failure past this point may leave it half
+        // restored, so it is reset to empty (forcing a full replay) before the error is returned.
+        let apply_result = (|| -> Result<usize, CheckpointError<B>> {
+            let mut reclaimed_sparse_bytes = 0usize;
+            let mut recurrent_idx = 0usize;
 
-        for (layer_state, layer_snap) in state.states_mut().iter_mut().zip(record.layer_snapshots.iter()) {
-            match layer_snap {
-                LayerStateSnapshot::Attention {
-                    context_length,
-                    rope_position,
-                    ..
-                } => {
-                    layer_state.restore_cpu(layer_snap).map_err(CheckpointError::Backend)?;
-                    reclaimed_sparse_bytes += layer_state
-                        .rewind_kv(*context_length, *rope_position, unmap_freed_sparse)
-                        .map_err(CheckpointError::Backend)?;
-                },
-                LayerStateSnapshot::DeltaNet {
-                    is_empty,
-                    ..
-                }
-                | LayerStateSnapshot::ShortConv {
-                    is_empty,
-                    ..
-                } => {
-                    if let (Some(lease), Some(cb)) = (lease.as_ref(), gpu_cb.as_mut()) {
-                        let (src_pri, src_sec) = lease.get(recurrent_idx).ok_or(CheckpointError::LayerSpecMismatch)?;
-                        let handled = layer_state
-                            .restore_from_gpu(src_pri, src_sec.as_ref(), *is_empty, cb)
-                            .map_err(CheckpointError::Backend)?;
-                        if !handled {
-                            return Err(CheckpointError::LayerSpecMismatch);
-                        }
-                    } else {
+            for (layer_state, layer_snap) in state.states_mut().iter_mut().zip(record.layer_snapshots.iter()) {
+                match layer_snap {
+                    LayerStateSnapshot::Attention {
+                        context_length,
+                        rope_position,
+                        ..
+                    } => {
                         layer_state.restore_cpu(layer_snap).map_err(CheckpointError::Backend)?;
+                        reclaimed_sparse_bytes += layer_state
+                            .rewind_kv(*context_length, *rope_position, unmap_freed_sparse)
+                            .map_err(CheckpointError::Backend)?;
+                    },
+                    LayerStateSnapshot::DeltaNet {
+                        is_empty,
+                        ..
                     }
-                    recurrent_idx += 1;
-                },
+                    | LayerStateSnapshot::ShortConv {
+                        is_empty,
+                        ..
+                    } => {
+                        if let (Some(lease), Some(cb)) = (lease.as_ref(), gpu_cb.as_mut()) {
+                            let (src_pri, src_sec) =
+                                lease.get(recurrent_idx).ok_or(CheckpointError::LayerSpecMismatch)?;
+                            let handled = layer_state
+                                .restore_from_gpu(src_pri, src_sec.as_ref(), *is_empty, cb)
+                                .map_err(CheckpointError::Backend)?;
+                            if !handled {
+                                return Err(CheckpointError::LayerSpecMismatch);
+                            }
+                        } else {
+                            layer_state.restore_cpu(layer_snap).map_err(CheckpointError::Backend)?;
+                        }
+                        recurrent_idx += 1;
+                    },
+                }
             }
-        }
 
-        if let Some(cb) = gpu_cb {
-            let pending = cb.end_encoding().submit();
-            // This method is synchronous and waits for GPU/offload completion. Async
-            // callers must invoke it from `tokio::task::spawn_blocking`.
-            futures::executor::block_on(pending.wait_until_completed()).map_err(CheckpointError::Backend)?;
-        }
+            if let Some(cb) = gpu_cb.take() {
+                let pending = cb.end_encoding().submit();
+                // This method is synchronous and waits for GPU/offload completion. Async
+                // callers must invoke it from `tokio::task::spawn_blocking`.
+                futures::executor::block_on(pending.wait_until_completed()).map_err(CheckpointError::Backend)?;
+            }
+
+            for (stream_op_states, op_snapshot) in
+                state.stream_ops_mut().iter_mut().zip(record.stream_op_snapshots.iter())
+            {
+                stream_op_states.restore_cpu(op_snapshot.as_ref()).map_err(CheckpointError::Backend)?;
+            }
+
+            state.set_context_length(record.token_len);
+            Ok(reclaimed_sparse_bytes)
+        })();
         drop(lease);
 
-        for (stream_op_states, op_snapshot) in state.stream_ops_mut().iter_mut().zip(record.stream_op_snapshots.iter())
-        {
-            stream_op_states.restore_cpu(op_snapshot.as_ref()).map_err(CheckpointError::Backend)?;
-        }
+        let reclaimed_sparse_bytes = match apply_result {
+            Ok(reclaimed) => reclaimed,
+            Err(err) => {
+                if let Err(reset_err) = reset_state_to_empty(state, unmap_freed_sparse) {
+                    eprintln!("uzu: failed to reset state after partial checkpoint restore: {reset_err}");
+                }
+                return Err(err);
+            },
+        };
 
         let ckpt_len = record.token_len as usize;
-        state.set_context_length(record.token_len);
 
         Ok(PrefixResumePlan {
             matched_tokens,

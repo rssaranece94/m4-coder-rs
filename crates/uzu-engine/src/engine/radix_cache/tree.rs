@@ -235,6 +235,32 @@ impl UnifiedRadixCache {
         anchor: Option<CheckpointAnchorKind>,
         checkpoint_id: Option<CheckpointId>,
     ) -> RadixMatch {
+        self.insert_prefix_displacing(tokens, anchor, checkpoint_id).0
+    }
+
+    /// Like [`Self::insert_prefix`], but also returns the [`CheckpointId`] that was displaced
+    /// from the terminal node (if the node already carried a different checkpoint).
+    ///
+    /// The caller owns the displaced checkpoint's resources (records, Tier 1/Tier 2 slots) and
+    /// must release them, otherwise they are orphaned.
+    pub fn insert_prefix_displacing(
+        &mut self,
+        tokens: &[u64],
+        anchor: Option<CheckpointAnchorKind>,
+        checkpoint_id: Option<CheckpointId>,
+    ) -> (RadixMatch, Option<CheckpointId>) {
+        let mut displaced = None;
+        let matched = self.insert_prefix_inner(tokens, anchor, checkpoint_id, &mut displaced);
+        (matched, displaced)
+    }
+
+    fn insert_prefix_inner(
+        &mut self,
+        tokens: &[u64],
+        anchor: Option<CheckpointAnchorKind>,
+        checkpoint_id: Option<CheckpointId>,
+        displaced: &mut Option<CheckpointId>,
+    ) -> RadixMatch {
         let now = self.next_tick();
         if tokens.is_empty() {
             if let Some(root) = self.node_mut(self.root) {
@@ -243,6 +269,9 @@ impl UnifiedRadixCache {
                     root.anchor = anchor;
                 }
                 if checkpoint_id.is_some() {
+                    if root.checkpoint_id != checkpoint_id {
+                        *displaced = root.checkpoint_id;
+                    }
                     root.checkpoint_id = checkpoint_id;
                 }
             }
@@ -308,6 +337,9 @@ impl UnifiedRadixCache {
                         }
                     }
                     if checkpoint_id.is_some() {
+                        if node.checkpoint_id != checkpoint_id {
+                            *displaced = node.checkpoint_id;
+                        }
                         node.checkpoint_id = checkpoint_id;
                     }
                 }
@@ -449,6 +481,147 @@ impl UnifiedRadixCache {
         }
 
         evicted_checkpoints
+    }
+
+    /// Returns the checkpoint (and node anchor) attached exactly at the node ending at `tokens`,
+    /// without touching LRU ticks. `None` if `tokens` does not end on a node boundary.
+    pub fn checkpoint_at(
+        &self,
+        tokens: &[u64],
+    ) -> Option<(CheckpointId, Option<CheckpointAnchorKind>)> {
+        let mut curr = self.root;
+        let mut pos = 0usize;
+        while pos < tokens.len() {
+            let child_id = self.find_child_starting_with(curr, tokens[pos])?;
+            let child = self.node(child_id)?;
+            if tokens.len() - pos < child.tokens.len() || child.tokens[..] != tokens[pos..pos + child.tokens.len()] {
+                return None;
+            }
+            pos += child.tokens.len();
+            curr = child_id;
+        }
+        let node = self.node(curr)?;
+        node.checkpoint_id.map(|id| (id, node.anchor))
+    }
+
+    /// Returns all checkpoints on unpinned nodes ordered least-recently-used first.
+    pub fn lru_unpinned_checkpoints(&self) -> Vec<CheckpointId> {
+        let mut found: Vec<(u64, usize, CheckpointId)> = self
+            .nodes
+            .iter()
+            .flatten()
+            .filter(|node| !node.is_pinned())
+            .filter_map(|node| node.checkpoint_id.map(|id| (node.last_accessed_tick, node.id.0, id)))
+            .collect();
+        found.sort_unstable();
+        found.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// Detaches checkpoint `id` from its node (clearing a `PinnedAnchorC0` anchor, since the
+    /// anchored checkpoint no longer exists) and prunes any now-empty unpinned leaf chain.
+    ///
+    /// Returns `true` if `id` was attached to a node.
+    pub fn remove_checkpoint(
+        &mut self,
+        id: CheckpointId,
+    ) -> bool {
+        let Some(node_id) = self.nodes.iter().flatten().find(|n| n.checkpoint_id == Some(id)).map(|n| n.id) else {
+            return false;
+        };
+        if let Some(node) = self.node_mut(node_id) {
+            node.checkpoint_id = None;
+            if matches!(node.anchor, Some(CheckpointAnchorKind::PinnedAnchorC0)) {
+                node.anchor = None;
+            }
+        }
+        let mut cursor = Some(node_id);
+        while let Some(cur) = cursor {
+            let Some(node) = self.node(cur) else {
+                break;
+            };
+            if node.checkpoint_id.is_some() {
+                break;
+            }
+            let parent = node.parent;
+            // No-op (and node stays live) unless `cur` is an unpinned leaf.
+            let _ = self.remove_leaf(cur);
+            if self.node(cur).is_some() {
+                break;
+            }
+            cursor = parent;
+        }
+        true
+    }
+
+    /// Frees structural nodes that no longer carry a checkpoint: prunes unpinned checkpoint-less
+    /// leaves and merges unpinned checkpoint-less single-child nodes into their child (edge
+    /// tokens and KV page refs are concatenated, so prefix matching is unaffected).
+    ///
+    /// Returns the number of nodes freed.
+    pub fn compact_checkpointless_nodes(&mut self) -> usize {
+        let mut freed = 0usize;
+        loop {
+            let mut changed = false;
+            let ids: Vec<RadixNodeId> = self.nodes.iter().flatten().map(|n| n.id).collect();
+            for id in ids {
+                let Some(node) = self.node(id) else {
+                    continue;
+                };
+                if node.parent.is_none() || node.checkpoint_id.is_some() || node.is_pinned() {
+                    continue;
+                }
+                if node.is_leaf() {
+                    let _ = self.remove_leaf(id);
+                    if self.node(id).is_none() {
+                        freed += 1;
+                        changed = true;
+                    }
+                    continue;
+                }
+                let only_child = {
+                    let mut kids = node.child_ids();
+                    match (kids.next(), kids.next()) {
+                        (Some(child_id), None) => Some(child_id),
+                        _ => None,
+                    }
+                };
+                let Some(child_id) = only_child else {
+                    continue;
+                };
+                self.merge_into_child(id, child_id);
+                freed += 1;
+                changed = true;
+            }
+            if !changed {
+                return freed;
+            }
+        }
+    }
+
+    /// Merges `parent_id` (non-root, single child `child_id`) into the child and frees the parent slot.
+    fn merge_into_child(
+        &mut self,
+        parent_id: RadixNodeId,
+        child_id: RadixNodeId,
+    ) {
+        let Some((grand_id, mut tokens, mut pages)) = self
+            .node(parent_id)
+            .and_then(|p| p.parent.map(|g| (g, p.tokens.clone(), p.kv_page_refs.clone())))
+        else {
+            return;
+        };
+        let first_tok = tokens[0];
+        self.detach_child(grand_id, first_tok, parent_id);
+        if let Some(child) = self.node_mut(child_id) {
+            child.parent = Some(grand_id);
+            tokens.extend_from_slice(&child.tokens);
+            child.tokens = tokens;
+            pages.extend_from_slice(&child.kv_page_refs);
+            child.kv_page_refs = pages;
+        }
+        self.attach_child(grand_id, first_tok, child_id);
+        self.nodes[parent_id.0] = None;
+        self.free_slots.push(parent_id.0);
     }
 
     /// Returns aggregate cache occupancy and hit/eviction counters.

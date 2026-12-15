@@ -1,10 +1,14 @@
 use std::{
     fs,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
+    thread,
+    time::Duration,
 };
 
 use futures::executor::block_on;
@@ -13,6 +17,7 @@ use serde_json::json;
 use uzu_engine_macros::uzu_test;
 
 use super::{
+    checkpoints::TestHookPoint, parse_tier2_max_mb, CheckpointError, DEFAULT_TIER2_CHECKPOINT_MAX_BYTES,
     CheckpointAnchorKind, CheckpointId, CheckpointLayerSpec, CheckpointPolicy, CheckpointTier, HybridPrefixCoordinator,
     MAX_PERIODIC_CHECKPOINT_INTERVAL, MIN_PERIODIC_CHECKPOINT_INTERVAL, RadixMatch, TieredCheckpointConfig,
     TieredCheckpointManager, UnifiedRadixCache,
@@ -253,11 +258,13 @@ fn run_tiered_checkpoint_test<B: Backend>() {
         )
         .expect("create tiered checkpoint manager");
 
-        // Verify MemoryGovernor accounting matches 16 * slot_bytes under "deltanet_checkpoints".
-        let expected_reserved = 16 * slot_bytes;
+        // Verify MemoryGovernor accounting covers (16 hot + 2 staging) * slot_bytes under this
+        // manager's unique model id (prefixed with "deltanet_checkpoints").
+        let expected_reserved = (16 + 2) * slot_bytes;
         assert_eq!(manager.reserved_bytes(), expected_reserved);
+        assert!(manager.governor_model_id().starts_with("deltanet_checkpoints"));
         let gov_snap = governor.snapshot();
-        assert_eq!(gov_snap.per_model_bytes.get("deltanet_checkpoints"), Some(&expected_reserved));
+        assert_eq!(gov_snap.per_model_bytes.get(manager.governor_model_id()), Some(&expected_reserved));
         assert_eq!(gov_snap.logical_reserved_bytes, expected_reserved);
 
         // Save 20 checkpoints: C0 (PinnedAnchorC0) + C1..C19 (unpinned).
@@ -297,7 +304,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
         assert_eq!(stats.cold_host_bytes, 4 * slot_bytes);
         assert_eq!(stats.offloads_completed, 4);
 
-        // Governor reservation never exceeded the wired Tier 1 pool size (16 * slot_bytes).
+        // Governor reservation never exceeded the wired pool size ((16 + 2) * slot_bytes).
         assert_eq!(governor.snapshot().logical_reserved_bytes, expected_reserved);
 
         // Anchor C0 stayed pinned in Tier 1; C1..=C4 are in Tier 2; C5..=C19 are in Tier 1.
@@ -377,7 +384,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
     // Dropping TieredCheckpointManager releases its MemoryGovernor reservation cleanly.
     let after_drop = governor.snapshot();
     assert_eq!(after_drop.logical_reserved_bytes, 0);
-    assert!(!after_drop.per_model_bytes.contains_key("deltanet_checkpoints"));
+    assert!(after_drop.per_model_bytes.is_empty());
 }
 
 static GATE3_FILE_ID: AtomicU64 = AtomicU64::new(0);
@@ -792,6 +799,7 @@ fn run_gate3_coding_session<B: Backend>(
             hot_gpu_slots: 6,
             staging_ring_slots: 2,
             governor_model_id: "gate3_deltanet_checkpoints".to_string(),
+            ..TieredCheckpointConfig::default()
         },
         Arc::clone(&governor),
         &context,
@@ -1086,4 +1094,882 @@ fn run_gate3_coding_session<B: Backend>(
     assert_eq!(hit_plan.restored_checkpoint_len, 8);
     assert_eq!(hit_plan.replay_start, 8);
     assert_eq!(state.context_length(), 8);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lifecycle / panic-safety regression tests (manager level).
+// ---------------------------------------------------------------------------------------------
+
+type HookFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Runs `f` on a helper thread and fails the test (instead of hanging CI) if it does not finish.
+fn run_with_timeout<T: Send + 'static>(
+    label: &str,
+    secs: u64,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(value) => value,
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("{label}: timed out after {secs}s (hang)"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("{label}: helper thread panicked"),
+    }
+}
+
+/// Returns `(hook, reached_rx, release_tx)`; the hook announces it was reached, then blocks until released.
+fn pause_hook() -> (HookFn, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let reached_tx = std::sync::Mutex::new(reached_tx);
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let hook: HookFn = Arc::new(move || {
+        let _ = reached_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(20));
+    });
+    (hook, reached_rx, release_tx)
+}
+
+fn small_specs() -> Vec<CheckpointLayerSpec> {
+    vec![
+        CheckpointLayerSpec {
+            primary_bytes: 2048,
+            secondary_bytes: Some(512),
+        },
+        CheckpointLayerSpec {
+            primary_bytes: 1024,
+            secondary_bytes: None,
+        },
+    ]
+}
+
+fn small_slot_bytes() -> usize {
+    small_specs().iter().map(CheckpointLayerSpec::total_bytes).sum()
+}
+
+fn make_manager<B: Backend>(
+    context: &Arc<B::Context>,
+    governor: &Arc<MemoryGovernor>,
+    hot: usize,
+    staging: usize,
+) -> TieredCheckpointManager<B> {
+    TieredCheckpointManager::<B>::new(
+        Arc::clone(context),
+        Arc::clone(governor),
+        small_specs(),
+        TieredCheckpointConfig {
+            hot_gpu_slots: hot,
+            staging_ring_slots: staging,
+            ..TieredCheckpointConfig::default()
+        },
+    )
+    .expect("create manager")
+}
+
+fn save_small<B: Backend>(
+    manager: &TieredCheckpointManager<B>,
+    context: &Arc<B::Context>,
+    idx: u64,
+    anchor: Option<CheckpointAnchorKind>,
+) -> Result<CheckpointTier, CheckpointError<B>> {
+    let l0_pri = create_buffer_with_data::<B, u8>(context, &make_layer_bytes(idx, 0, 2048, 0x11));
+    let l0_sec = create_buffer_with_data::<B, u8>(context, &make_layer_bytes(idx, 0, 512, 0x22));
+    let l1_pri = create_buffer_with_data::<B, u8>(context, &make_layer_bytes(idx, 1, 1024, 0x33));
+    manager.save_checkpoint(CheckpointId(idx), anchor, &[(&l0_pri, Some(&l0_sec)), (&l1_pri, None)])
+}
+
+fn expected_small(idx: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    vec![
+        (make_layer_bytes(idx, 0, 2048, 0x11), Some(make_layer_bytes(idx, 0, 512, 0x22))),
+        (make_layer_bytes(idx, 1, 1024, 0x33), None),
+    ]
+}
+
+fn new_governor() -> Arc<MemoryGovernor> {
+    MemoryGovernor::new(MemoryGovernorConfig::m4_pro_48gb())
+}
+
+#[uzu_test]
+fn radix_cache_tier2_budget_env_parsing() {
+    assert_eq!(parse_tier2_max_mb(None), DEFAULT_TIER2_CHECKPOINT_MAX_BYTES);
+    assert_eq!(DEFAULT_TIER2_CHECKPOINT_MAX_BYTES, 1024 * 1024 * 1024);
+    assert_eq!(parse_tier2_max_mb(Some("")), DEFAULT_TIER2_CHECKPOINT_MAX_BYTES);
+    assert_eq!(parse_tier2_max_mb(Some("64")), 64 * 1024 * 1024);
+    assert_eq!(parse_tier2_max_mb(Some(" 2048 ")), 2048 * 1024 * 1024);
+    assert_eq!(parse_tier2_max_mb(Some("not-a-number")), DEFAULT_TIER2_CHECKPOINT_MAX_BYTES);
+}
+
+// R2: overwriting a pinned C0 in place must not downgrade its anchor.
+#[uzu_test]
+fn radix_cache_manager_overwrite_never_downgrades_c0() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let manager = make_manager::<B>(&context, &new_governor(), 2, 2);
+        save_small(&manager, &context, 0, Some(CheckpointAnchorKind::PinnedAnchorC0)).expect("save C0");
+        save_small(&manager, &context, 0, Some(CheckpointAnchorKind::PeriodicBoundary)).expect("overwrite C0");
+        manager.unpin(CheckpointId(0)).expect("unpin");
+        assert_eq!(manager.stats().hot_gpu_slots_pinned, 1, "C0 anchor was downgraded by in-place overwrite");
+    });
+}
+
+// R4: a checkpoint being promoted must stay visible and removal must cancel the promotion.
+#[uzu_test]
+fn radix_cache_promotion_window_is_visible_and_cancellable() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let manager = Arc::new(make_manager::<B>(&context, &new_governor(), 2, 2));
+        for idx in 0..3u64 {
+            save_small(&manager, &context, idx, None).expect("save");
+        }
+        manager.flush_async_offloads();
+        assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::ColdHost));
+
+        // Scenario A: concurrent tier_of / capture_host_snapshot during promotion.
+        let (hook, reached, release) = pause_hook();
+        manager.set_test_hook(TestHookPoint::Promote, Some(hook));
+        let promoter = {
+            let m = Arc::clone(&manager);
+            thread::spawn(move || m.get_or_promote(CheckpointId(0)).map(|l| l.tier_before_access()).map_err(|e| e.to_string()))
+        };
+        reached.recv_timeout(Duration::from_secs(10)).expect("promotion reached hook");
+        assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::ColdHost), "NotFound window during promotion");
+        assert_eq!(manager.stats().promotions_in_flight, 1);
+        let capturer = {
+            let m = Arc::clone(&manager);
+            thread::spawn(move || m.capture_host_snapshot(CheckpointId(0)).map_err(|e| e.to_string()))
+        };
+        thread::sleep(Duration::from_millis(150));
+        release.send(()).expect("release promotion");
+        assert_eq!(promoter.join().expect("promoter"), Ok(CheckpointTier::ColdHost));
+        assert_eq!(capturer.join().expect("capturer"), Ok(expected_small(0)));
+        manager.set_test_hook(TestHookPoint::Promote, None);
+        manager.flush_async_offloads();
+
+        // Scenario B: remove() during promotion cancels it.
+        let target = (0..3u64)
+            .map(CheckpointId)
+            .find(|id| manager.tier_of(*id) == Some(CheckpointTier::ColdHost))
+            .expect("a cold checkpoint");
+        let (hook, reached, release) = pause_hook();
+        manager.set_test_hook(TestHookPoint::Promote, Some(hook));
+        let promoter = {
+            let m = Arc::clone(&manager);
+            thread::spawn(move || m.get_or_promote(target).map(|_| ()).map_err(|e| e.to_string()))
+        };
+        reached.recv_timeout(Duration::from_secs(10)).expect("promotion reached hook");
+        let remover = {
+            let m = Arc::clone(&manager);
+            thread::spawn(move || m.remove(target))
+        };
+        thread::sleep(Duration::from_millis(150));
+        release.send(()).expect("release promotion");
+        assert!(promoter.join().expect("promoter").is_err(), "cancelled promotion must not succeed");
+        assert!(remover.join().expect("remover"), "remove during promotion must report removal");
+        manager.set_test_hook(TestHookPoint::Promote, None);
+        manager.flush_async_offloads();
+        assert_eq!(manager.tier_of(target), None);
+        let stats = manager.stats();
+        assert!(stats.hot_gpu_slots_used <= 2);
+        // No slot leaked: two fresh checkpoints still fit.
+        save_small(&manager, &context, 10, None).expect("save after cancel");
+        save_small(&manager, &context, 11, None).expect("save after cancel");
+    });
+}
+
+// R5: panic in the encode closure of an in-place overwrite must not wedge the slot.
+#[uzu_test]
+fn radix_cache_encoder_panic_does_not_wedge_slot() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let manager = Arc::new(make_manager::<B>(&context, &new_governor(), 2, 2));
+        save_small(&manager, &context, 1, None).expect("save");
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = manager.save_checkpoint_with_encoder(CheckpointId(1), None, |_dest| panic!("injected encoder panic"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(manager.tier_of(CheckpointId(1)), None, "half-overwritten slot restored as valid");
+        assert_eq!(manager.stats().hot_gpu_slots_used, 0);
+
+        let m = Arc::clone(&manager);
+        let c = Arc::clone(&context);
+        let again = run_with_timeout("save after encoder panic", 5, move || {
+            save_small(&m, &c, 1, None).map(|_| ()).map_err(|e| e.to_string())
+        });
+        assert_eq!(again, Ok(()));
+        let m = Arc::clone(&manager);
+        let snap = run_with_timeout("capture after encoder panic", 5, move || m.capture_host_snapshot(CheckpointId(1)).map_err(|e| e.to_string()));
+        assert_eq!(snap, Ok(expected_small(1)));
+    });
+}
+
+// R5: panic during promotion must restore the Tier 2 snapshot and free the slot.
+#[uzu_test]
+fn radix_cache_promotion_panic_restores_snapshot() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let manager = Arc::new(make_manager::<B>(&context, &new_governor(), 2, 2));
+        for idx in 0..3u64 {
+            save_small(&manager, &context, idx, None).expect("save");
+        }
+        manager.flush_async_offloads();
+        assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::ColdHost));
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_hook = Arc::clone(&armed);
+        manager.set_test_hook(
+            TestHookPoint::Promote,
+            Some(Arc::new(move || {
+                if armed_hook.swap(false, Ordering::SeqCst) {
+                    panic!("injected promotion panic");
+                }
+            })),
+        );
+        let panicked = catch_unwind(AssertUnwindSafe(|| manager.get_or_promote(CheckpointId(0)).map(|_| ())));
+        assert!(panicked.is_err());
+        manager.flush_async_offloads();
+        assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::ColdHost), "snapshot lost on panic");
+
+        let m = Arc::clone(&manager);
+        let tier = run_with_timeout("promote after panic", 5, move || {
+            m.get_or_promote(CheckpointId(0)).map(|l| l.tier_before_access()).map_err(|e| e.to_string())
+        });
+        assert_eq!(tier, Ok(CheckpointTier::ColdHost));
+    });
+}
+
+// R5/R6: capture_host_snapshot holds a lease; eviction and in-place overwrite must respect it.
+#[uzu_test]
+fn radix_cache_capture_host_snapshot_holds_lease() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let manager = Arc::new(make_manager::<B>(&context, &new_governor(), 2, 2));
+        save_small(&manager, &context, 0, None).expect("save 0");
+        save_small(&manager, &context, 1, None).expect("save 1");
+
+        let (hook, reached, release) = pause_hook();
+        manager.set_test_hook(TestHookPoint::Capture, Some(hook));
+        let capturer = {
+            let m = Arc::clone(&manager);
+            thread::spawn(move || m.capture_host_snapshot(CheckpointId(0)).map_err(|e| e.to_string()))
+        };
+        reached.recv_timeout(Duration::from_secs(10)).expect("capture reached hook");
+
+        // Id 0 is the LRU entry but is being read: it must not be chosen as eviction victim.
+        save_small(&manager, &context, 2, None).expect("save 2 evicts something else");
+        assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::HotGpu), "read-in-progress entry was evicted");
+        // In-place overwrite of a checkpoint being read must be refused, not panic.
+        let overwrite = catch_unwind(AssertUnwindSafe(|| save_small(&manager, &context, 0, None).map(|_| ())));
+        assert!(matches!(overwrite, Ok(Err(CheckpointError::SlotBusy(_)))), "overwrite during read must be SlotBusy");
+
+        release.send(()).expect("release capture");
+        assert_eq!(capturer.join().expect("capturer"), Ok(expected_small(0)));
+    });
+}
+
+// R7: a panicking offload worker must not wedge waiters or leak the staging slot.
+#[uzu_test]
+fn radix_cache_offload_worker_panic_is_contained() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let manager = Arc::new(make_manager::<B>(&context, &new_governor(), 2, 2));
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_hook = Arc::clone(&armed);
+        manager.set_test_hook(
+            TestHookPoint::Offload,
+            Some(Arc::new(move || {
+                if armed_hook.swap(false, Ordering::SeqCst) {
+                    panic!("injected offload worker panic");
+                }
+            })),
+        );
+        for idx in 0..3u64 {
+            save_small(&manager, &context, idx, None).expect("save");
+        }
+        let m = Arc::clone(&manager);
+        run_with_timeout("flush after worker panic", 5, move || m.flush_async_offloads());
+        let stats = manager.stats();
+        assert_eq!(stats.pending_offloads, 0);
+        assert_eq!(stats.staging_ring_slots_busy, 0, "staging slot leaked by panicked worker");
+        assert_eq!(stats.offload_failures, 1);
+        assert_eq!(manager.tier_of(CheckpointId(0)), None, "failed offload drops the checkpoint");
+
+        // The worker keeps serving later offloads.
+        let m = Arc::clone(&manager);
+        let c = Arc::clone(&context);
+        run_with_timeout("later offload", 5, move || {
+            save_small(&m, &c, 3, None).expect("save 3");
+            m.flush_async_offloads();
+        });
+        assert_eq!(manager.stats().cold_host_snapshots, 1);
+    });
+}
+
+// R7: copy-out errors are counted instead of silently dropped.
+#[uzu_test]
+fn radix_cache_offload_copyout_failure_is_counted() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let manager = make_manager::<B>(&context, &new_governor(), 2, 2);
+        manager.set_fail_offload_copyout(true);
+        for idx in 0..3u64 {
+            save_small(&manager, &context, idx, None).expect("save");
+        }
+        manager.flush_async_offloads();
+        let stats = manager.stats();
+        assert_eq!(stats.offload_failures, 1);
+        assert_eq!(stats.offloads_completed, 0);
+        assert_eq!(stats.cold_host_snapshots, 0);
+        assert_eq!(stats.staging_ring_slots_busy, 0);
+    });
+}
+
+// R7: when the worker is gone, the staging slot is returned on the send-failure path.
+#[uzu_test]
+fn radix_cache_send_failure_returns_staging_slot() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let mut manager = make_manager::<B>(&context, &new_governor(), 2, 1);
+        manager.test_disconnect_worker();
+        let manager = Arc::new(manager);
+        save_small(&manager, &context, 0, None).expect("save 0");
+        save_small(&manager, &context, 1, None).expect("save 1");
+        let m = Arc::clone(&manager);
+        let c = Arc::clone(&context);
+        let first = run_with_timeout("first save with dead worker", 5, move || {
+            save_small(&m, &c, 2, None).map(|_| ()).map_err(|e| e.to_string())
+        });
+        assert!(first.is_err());
+        assert_eq!(manager.stats().staging_ring_slots_busy, 0, "staging slot leaked on send failure");
+        let m = Arc::clone(&manager);
+        let c = Arc::clone(&context);
+        let second = run_with_timeout("second save with dead worker", 5, move || {
+            save_small(&m, &c, 3, None).map(|_| ()).map_err(|e| e.to_string())
+        });
+        assert!(second.is_err());
+    });
+}
+
+// R8: reservation covers hot + staging bytes and uses a unique id per manager instance.
+#[uzu_test]
+fn radix_cache_governor_accounting_includes_staging_and_unique_ids() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let governor = new_governor();
+        let slot = small_slot_bytes();
+        let expected = (4 + 2) * slot;
+        let m1 = make_manager::<B>(&context, &governor, 4, 2);
+        let m2 = make_manager::<B>(&context, &governor, 4, 2);
+        assert_eq!(m1.reserved_bytes(), expected);
+        assert_ne!(m1.governor_model_id(), m2.governor_model_id());
+        let snap = governor.snapshot();
+        assert_eq!(snap.logical_reserved_bytes, 2 * expected);
+        assert_eq!(snap.per_model_bytes.get(m1.governor_model_id()), Some(&expected));
+        assert_eq!(snap.per_model_bytes.get(m2.governor_model_id()), Some(&expected));
+        let m2_id = m2.governor_model_id().to_string();
+        drop(m1);
+        let snap = governor.snapshot();
+        assert_eq!(snap.logical_reserved_bytes, expected);
+        assert_eq!(snap.per_model_bytes.get(&m2_id), Some(&expected));
+        drop(m2);
+        assert_eq!(governor.snapshot().logical_reserved_bytes, 0);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lifecycle regression tests (coordinator level, synthetic hybrid DeltaNet + Attention model).
+// ---------------------------------------------------------------------------------------------
+
+struct CoordFixture<B: Backend> {
+    context: Arc<B::Context>,
+    pool: Arc<B::AllocationPool>,
+    transformer: Transformer<B>,
+    state: TransformerState<B>,
+    coordinator: HybridPrefixCoordinator<B>,
+    model_dim: u32,
+    tokens: Vec<u64>,
+    slot_bytes: usize,
+}
+
+impl<B: Backend> CoordFixture<B> {
+    fn new(
+        config: &TransformerConfig,
+        weights_path: &PathBuf,
+        make_cfg: impl FnOnce(usize) -> TieredCheckpointConfig,
+    ) -> Self {
+        let context = create_context::<B>();
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let transformer = runtime.block_on(async {
+            let loader = ParameterLoader::<B>::new(weights_path, &context).await.expect("load safetensors");
+            Transformer::new(DataType::BF16, DataType::BF16, None, config, None, &loader.tree(), &context)
+                .await
+                .unwrap_or_else(|e| panic!("construct Transformer failed: {e}"))
+        });
+        let pool = context.create_allocation_pool();
+        let governor = new_governor();
+        let state = transformer.create_empty_state(Some(512), &context).expect("create state");
+        let probe = HybridPrefixCoordinator::from_transformer_state(
+            &state,
+            CheckpointPolicy::default(),
+            TieredCheckpointConfig::default(),
+            Arc::clone(&governor),
+            &context,
+        )
+        .expect("probe coordinator");
+        let slot_bytes: usize =
+            probe.checkpoints().expect("recurrent layers").layer_specs().iter().map(CheckpointLayerSpec::total_bytes).sum();
+        drop(probe);
+        let coordinator = HybridPrefixCoordinator::from_transformer_state(
+            &state,
+            CheckpointPolicy::default(),
+            make_cfg(slot_bytes),
+            governor,
+            &context,
+        )
+        .expect("coordinator");
+        Self {
+            context,
+            pool,
+            transformer,
+            state,
+            coordinator,
+            model_dim: config.model_dim,
+            tokens: Vec::new(),
+            slot_bytes,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        new_tokens: &[u64],
+    ) {
+        self.tokens.extend_from_slice(new_tokens);
+        let _ = run_transformer_tokens::<B>(
+            &self.context,
+            &self.pool,
+            &self.transformer,
+            &mut self.state,
+            self.model_dim,
+            new_tokens,
+            &self.tokens,
+            None,
+        );
+    }
+
+    fn capture(
+        &mut self,
+        anchor: CheckpointAnchorKind,
+    ) -> Result<CheckpointId, CheckpointError<B>> {
+        self.coordinator.capture_checkpoint(&self.tokens, &self.state, anchor, None)
+    }
+
+    fn manager_stats(&self) -> super::CheckpointManagerStats {
+        self.coordinator.checkpoints().expect("manager").stats()
+    }
+}
+
+fn coordinator_test(
+    tag: &str,
+    run: impl Fn(&TransformerConfig, &PathBuf),
+) {
+    let (config, weights_path) = build_synthetic_qwen4_transformer(tag);
+    run(&config, &weights_path);
+    let _ = fs::remove_file(&weights_path);
+}
+
+fn big_cfg(
+    hot: usize,
+    tier2_max_bytes: usize,
+) -> TieredCheckpointConfig {
+    TieredCheckpointConfig {
+        hot_gpu_slots: hot,
+        staging_ring_slots: 2,
+        tier2_max_bytes,
+        ..TieredCheckpointConfig::default()
+    }
+}
+
+// R1: Tier 2 byte budget is enforced after every capture; C0 survives.
+#[uzu_test]
+fn radix_cache_coordinator_enforces_tier2_budget() {
+    coordinator_test("r1-budget", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(3, 2 * slot));
+            let budget = 2 * fx.slot_bytes;
+            fx.advance(&make_token_stream(100, 8));
+            let c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("capture C0");
+            let c0_tokens = fx.tokens.clone();
+            for turn in 0..10u64 {
+                fx.advance(&make_token_stream(200 + turn, 4));
+                fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("capture periodic");
+                fx.coordinator.flush_async_offloads();
+                let stats = fx.manager_stats();
+                assert!(
+                    stats.cold_host_bytes <= budget,
+                    "turn {turn}: Tier 2 bytes {} exceed budget {budget}",
+                    stats.cold_host_bytes
+                );
+            }
+            let stats = fx.manager_stats();
+            assert_eq!(stats.hot_gpu_slots_pinned, 1);
+            assert_eq!(fx.coordinator.checkpoints().unwrap().tier_of(c0), Some(CheckpointTier::HotGpu));
+            assert_eq!(fx.coordinator.anchor_c0_id(), Some(c0));
+            assert!(fx.coordinator.record(c0).is_some());
+            assert_eq!(fx.coordinator.radix_cache_mut().match_prefix(&c0_tokens).nearest_checkpoint_id, Some(c0));
+            // Only checkpoints that fit Tier 1 + Tier 2 are retained (3 hot + 2 cold).
+            assert!(fx.coordinator.radix_cache().stats().checkpointed_nodes <= 5);
+        });
+    });
+}
+
+// R2: re-capturing at the same prefix must release the displaced checkpoint's resources.
+#[uzu_test]
+fn radix_cache_coordinator_overwrite_releases_displaced_checkpoint() {
+    coordinator_test("r2-overwrite", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(6, 100 * slot));
+            fx.advance(&make_token_stream(100, 8));
+            let c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("capture C0");
+            fx.advance(&make_token_stream(200, 4));
+            let first = fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("first");
+            let second = fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("second");
+            assert_ne!(first, second);
+            assert!(fx.coordinator.record(first).is_none(), "displaced record leaked");
+            assert_eq!(fx.coordinator.checkpoints().unwrap().tier_of(first), None, "displaced slot leaked");
+            assert_eq!(fx.manager_stats().hot_gpu_slots_used, 2);
+            assert_eq!(fx.coordinator.anchor_c0_id(), Some(c0));
+        });
+    });
+}
+
+// R2: a second Anchor C0 is refused; a non-C0 capture at the C0 prefix is a no-op returning C0.
+#[uzu_test]
+fn radix_cache_coordinator_c0_prefix_capture_semantics() {
+    coordinator_test("r2-c0-refuse", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(6, 100 * slot));
+            fx.advance(&make_token_stream(100, 8));
+            let c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("capture C0");
+
+            let again_same_prefix = fx.capture(CheckpointAnchorKind::PinnedAnchorC0);
+            assert!(matches!(again_same_prefix, Err(CheckpointError::AnchorExists(id)) if id == c0));
+            // Non-C0 captures at the C0 prefix are a no-op returning the existing C0 id.
+            for anchor in [
+                CheckpointAnchorKind::PeriodicBoundary,
+                CheckpointAnchorKind::BranchJunction,
+                CheckpointAnchorKind::Frontier,
+            ] {
+                let at_c0 = fx.capture(anchor).expect("non-C0 capture at C0 prefix must be Ok");
+                assert_eq!(at_c0, c0);
+            }
+            assert!(fx.coordinator.record(c0).is_some());
+            let stats = fx.manager_stats();
+            assert_eq!((stats.hot_gpu_slots_used, stats.hot_gpu_slots_pinned), (1, 1));
+
+            fx.advance(&make_token_stream(200, 4));
+            let second_c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0);
+            assert!(matches!(second_c0, Err(CheckpointError::AnchorExists(id)) if id == c0));
+
+            assert_eq!(fx.coordinator.anchor_c0_id(), Some(c0));
+            let stats = fx.manager_stats();
+            assert_eq!((stats.hot_gpu_slots_used, stats.hot_gpu_slots_pinned), (1, 1));
+        });
+    });
+}
+
+// R2: explicit re-anchoring replaces C0 and releases the old anchor completely.
+#[uzu_test]
+fn radix_cache_coordinator_explicit_reanchor_releases_old_c0() {
+    coordinator_test("r2-reanchor", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(6, 100 * slot));
+            fx.advance(&make_token_stream(100, 8));
+            let old_c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("capture C0");
+            fx.advance(&make_token_stream(200, 4));
+            let new_c0 = fx
+                .coordinator
+                .reanchor_c0(&fx.tokens, &fx.state, None)
+                .expect("explicit re-anchor");
+            assert_ne!(old_c0, new_c0);
+            assert_eq!(fx.coordinator.anchor_c0_id(), Some(new_c0));
+            assert!(fx.coordinator.record(old_c0).is_none());
+            assert_eq!(fx.coordinator.checkpoints().unwrap().tier_of(old_c0), None);
+            let stats = fx.manager_stats();
+            assert_eq!((stats.hot_gpu_slots_used, stats.hot_gpu_slots_pinned), (1, 1), "old C0 stayed pinned");
+            assert_eq!(fx.coordinator.radix_cache().stats().pinned_nodes, 1, "old C0 tree node stayed pinned");
+        });
+    });
+}
+
+// R3: evicting a leased checkpoint must not leak its slot once the lease is released.
+#[uzu_test]
+fn radix_cache_coordinator_evicting_leased_checkpoint_does_not_leak() {
+    coordinator_test("r3-leased", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(6, 100 * slot));
+            fx.advance(&make_token_stream(100, 8));
+            fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("capture C0");
+            let mut last = None;
+            for turn in 0..4u64 {
+                fx.advance(&make_token_stream(300 + turn, 4));
+                last = Some(fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("periodic"));
+            }
+            let leased_id = last.expect("captured");
+            let lease = fx.coordinator.checkpoints().unwrap().get_or_promote(leased_id).expect("lease");
+            let evicted = fx.coordinator.evict_lru_except_pinned(1);
+            assert!(evicted.contains(&leased_id));
+            drop(lease);
+            assert_eq!(fx.coordinator.checkpoints().unwrap().tier_of(leased_id), None, "leased checkpoint leaked");
+            assert_eq!(fx.manager_stats().hot_gpu_slots_used, 1, "slots leaked after lease release");
+        });
+    });
+}
+
+// R9: token slice / context length mismatch is an error, not a panic.
+#[uzu_test]
+fn radix_cache_coordinator_token_length_mismatch_is_error() {
+    coordinator_test("r9-assert", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(6, 100 * slot));
+            fx.advance(&make_token_stream(100, 8));
+            let short = fx.tokens[..4].to_vec();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                fx.coordinator.capture_checkpoint(&short, &fx.state, CheckpointAnchorKind::PeriodicBoundary, None)
+            }));
+            match result {
+                Ok(Err(CheckpointError::TokenLengthMismatch { tokens: 4, context_length: 8 })) => {},
+                Ok(_) => panic!("expected TokenLengthMismatch error"),
+                Err(_) => panic!("capture_checkpoint panicked on token length mismatch"),
+            }
+        });
+    });
+}
+
+// R9: a restore that fails mid-way leaves the state empty so the next request replays fully.
+#[uzu_test]
+fn radix_cache_coordinator_failed_restore_resets_state() {
+    coordinator_test("r9-restore", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(6, 100 * slot));
+            fx.advance(&make_token_stream(100, 8));
+            let c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("capture C0");
+            fx.advance(&make_token_stream(200, 4));
+            assert_eq!(fx.state.context_length(), 12);
+
+            // Corrupt the Attention snapshot (layer 1) so the restore loop fails after layer 0.
+            fx.coordinator.records_mut_for_test().get_mut(&c0).expect("record").layer_snapshots[1] =
+                crate::encodable_block::mixer::LayerStateSnapshot::ShortConv {
+                    is_empty: false,
+                    conv_bytes: Vec::new(),
+                };
+            let result = fx.coordinator.rewind_to_anchor_c0(&mut fx.state, true, &fx.context);
+            assert!(result.is_err(), "corrupted restore must fail");
+            assert_eq!(fx.state.context_length(), 0, "half-restored state must be reset to empty");
+        });
+    });
+}
+
+// R2: the tree reports the checkpoint it displaced, and removing a C0 checkpoint unpins its node.
+#[uzu_test]
+fn radix_cache_tree_reports_displaced_checkpoint_and_unpins_removed_c0() {
+    let mut tree = UnifiedRadixCache::new(16);
+    let base = make_token_stream(5, 64);
+    let (_, none) = tree.insert_prefix_displacing(&base, Some(CheckpointAnchorKind::Frontier), Some(CheckpointId(1)));
+    assert_eq!(none, None);
+    let (_, displaced) =
+        tree.insert_prefix_displacing(&base, Some(CheckpointAnchorKind::Frontier), Some(CheckpointId(2)));
+    assert_eq!(displaced, Some(CheckpointId(1)));
+    let (_, same) = tree.insert_prefix_displacing(&base, Some(CheckpointAnchorKind::Frontier), Some(CheckpointId(2)));
+    assert_eq!(same, None);
+    assert_eq!(tree.checkpoint_at(&base), Some((CheckpointId(2), Some(CheckpointAnchorKind::Frontier))));
+    assert_eq!(tree.checkpoint_at(&base[..10]), None);
+
+    let mut c0_tokens = make_token_stream(6, 32);
+    tree.insert_prefix(&c0_tokens, Some(CheckpointAnchorKind::PinnedAnchorC0), Some(CheckpointId(3)));
+    c0_tokens.extend_from_slice(&make_token_stream(7, 8));
+    tree.insert_prefix(&c0_tokens, Some(CheckpointAnchorKind::Frontier), Some(CheckpointId(4)));
+    assert_eq!(tree.stats().pinned_nodes, 1);
+    assert!(tree.remove_checkpoint(CheckpointId(3)));
+    assert_eq!(tree.stats().pinned_nodes, 0);
+    assert!(!tree.remove_checkpoint(CheckpointId(3)));
+    // Leaf checkpoint removal prunes the now-empty leaf.
+    let nodes_before = tree.stats().total_nodes;
+    assert!(tree.remove_checkpoint(CheckpointId(4)));
+    assert!(tree.stats().total_nodes < nodes_before);
+    assert_eq!(tree.lru_unpinned_checkpoints(), vec![CheckpointId(2)]);
+}
+
+// Review 3: a victim whose offload dispatch aborts must honour a concurrent remove().
+#[uzu_test]
+fn radix_cache_aborted_victim_offload_honours_cancel() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let mut manager = make_manager::<B>(&context, &new_governor(), 2, 1);
+        manager.test_disconnect_worker();
+        let manager = Arc::new(manager);
+        save_small(&manager, &context, 0, None).expect("save 0");
+        save_small(&manager, &context, 1, None).expect("save 1");
+
+        let (hook, reached, release) = pause_hook();
+        manager.set_test_hook(TestHookPoint::Dispatch, Some(hook));
+        let saver = {
+            let m = Arc::clone(&manager);
+            let c = Arc::clone(&context);
+            thread::spawn(move || save_small(&m, &c, 2, None).map(|_| ()).map_err(|e| e.to_string()))
+        };
+        reached.recv_timeout(Duration::from_secs(10)).expect("dispatch reached hook");
+        let remover = {
+            let m = Arc::clone(&manager);
+            thread::spawn(move || m.remove(CheckpointId(0)))
+        };
+        thread::sleep(Duration::from_millis(150));
+        release.send(()).expect("release dispatch");
+        assert!(saver.join().expect("saver").is_err(), "dead worker: save must fail");
+        assert!(remover.join().expect("remover"));
+        assert_eq!(manager.tier_of(CheckpointId(0)), None, "removed victim re-inserted into Tier 1");
+        assert_eq!(manager.stats().hot_gpu_slots_used, 1);
+        assert_eq!(manager.test_cancel_marker_count(), 0, "stale cancel marker");
+        assert_eq!(manager.stats().staging_ring_slots_busy, 0);
+    });
+}
+
+// Review 6: if the worker dies outside panic containment, queued jobs must not strand waiters.
+#[uzu_test]
+fn radix_cache_worker_death_drains_queued_jobs() {
+    for_each_backend!(|B| {
+        let context = create_context::<B>();
+        let manager = Arc::new(make_manager::<B>(&context, &new_governor(), 2, 2));
+        let (hook, reached, release) = pause_hook();
+        manager.set_test_hook(TestHookPoint::Offload, Some(hook));
+        save_small(&manager, &context, 0, None).expect("save 0");
+        save_small(&manager, &context, 1, None).expect("save 1");
+        save_small(&manager, &context, 2, None).expect("save 2 -> job A");
+        reached.recv_timeout(Duration::from_secs(10)).expect("worker paused on job A");
+        save_small(&manager, &context, 3, None).expect("save 3 -> job B queued");
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_hook = Arc::clone(&armed);
+        manager.set_test_hook(
+            TestHookPoint::WorkerLoop,
+            Some(Arc::new(move || {
+                if armed_hook.swap(false, Ordering::SeqCst) {
+                    panic!("injected worker death");
+                }
+            })),
+        );
+        release.send(()).expect("release job A");
+        let m = Arc::clone(&manager);
+        run_with_timeout("flush after worker death", 5, move || m.flush_async_offloads());
+        let stats = manager.stats();
+        assert_eq!(stats.pending_offloads, 0);
+        assert_eq!(stats.staging_ring_slots_busy, 0, "staging slot leaked for queued job");
+        assert_eq!(stats.offloads_completed, 1);
+        assert_eq!(stats.offload_failures, 1);
+    });
+}
+
+// Review 1: at the node cap the newest checkpoint must survive; oldest non-C0 ones are evicted.
+#[uzu_test]
+fn radix_cache_coordinator_node_cap_keeps_newest_checkpoint() {
+    coordinator_test("rv1-nodecap", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| TieredCheckpointConfig {
+                max_radix_nodes: 6,
+                ..big_cfg(8, 100 * slot)
+            });
+            fx.advance(&make_token_stream(100, 8));
+            let c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("C0");
+            for turn in 0..12u64 {
+                fx.advance(&make_token_stream(400 + turn, 4));
+                let id = fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("periodic");
+                assert!(fx.coordinator.record(id).is_some(), "turn {turn}: newest checkpoint was evicted");
+                assert_eq!(fx.coordinator.latest_checkpoint_len(), Some(fx.tokens.len()), "turn {turn}");
+                assert!(fx.coordinator.checkpoints().unwrap().tier_of(id).is_some());
+                assert!(fx.coordinator.radix_cache().stats().total_nodes <= 6, "turn {turn}: node cap exceeded");
+            }
+            assert_eq!(fx.coordinator.anchor_c0_id(), Some(c0));
+            assert!(fx.coordinator.record(c0).is_some());
+        });
+    });
+}
+
+// Review 2: a checkpoint lost to a failed offload must not make rewind_or_match error.
+#[uzu_test]
+fn radix_cache_coordinator_dangling_checkpoint_falls_back() {
+    coordinator_test("rv2-dangling", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(2, 100 * slot));
+            fx.advance(&make_token_stream(100, 8));
+            let c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("C0");
+            fx.advance(&make_token_stream(200, 4));
+            let p1 = fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("P1");
+            let p1_tokens = fx.tokens.clone();
+            fx.coordinator.checkpoints().unwrap().set_fail_offload_copyout(true);
+            fx.advance(&make_token_stream(201, 4));
+            fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("P2 evicts P1 to a failing offload");
+            fx.coordinator.flush_async_offloads();
+            assert_eq!(fx.coordinator.checkpoints().unwrap().tier_of(p1), None);
+            fx.coordinator.checkpoints().unwrap().set_fail_offload_copyout(false);
+
+            let plan = fx
+                .coordinator
+                .rewind_or_match(&p1_tokens, &mut fx.state, true, &fx.context)
+                .expect("dangling checkpoint must fall back, not error");
+            assert_eq!(plan.restored_checkpoint_len, 8, "falls back to ancestor C0");
+            assert!(fx.coordinator.record(p1).is_none());
+            assert_eq!(fx.coordinator.anchor_c0_id(), Some(c0));
+        });
+    });
+}
+
+// Review 7: the Tier 2 budget is also enforced after a promotion (restore).
+#[uzu_test]
+fn radix_cache_coordinator_enforces_budget_after_promotion() {
+    coordinator_test("rv7-promo-budget", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(2, 3 * slot));
+            fx.advance(&make_token_stream(100, 8));
+            fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("C0");
+            let mut prefixes = Vec::new();
+            for turn in 0..4u64 {
+                fx.advance(&make_token_stream(500 + turn, 4));
+                fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("periodic");
+                prefixes.push(fx.tokens.clone());
+            }
+            fx.coordinator.flush_async_offloads();
+            assert_eq!(fx.manager_stats().cold_host_snapshots, 3);
+
+            let budget = fx.slot_bytes;
+            fx.coordinator.set_tier2_max_bytes(budget);
+            let plan = fx
+                .coordinator
+                .rewind_or_match(&prefixes[1], &mut fx.state, true, &fx.context)
+                .expect("promote P2");
+            assert_eq!(plan.restored_checkpoint_len, prefixes[1].len());
+            fx.coordinator.flush_async_offloads();
+            let stats = fx.manager_stats();
+            assert!(stats.cold_host_bytes <= budget, "Tier 2 {} > budget {budget} after promotion", stats.cold_host_bytes);
+        });
+    });
+}
+
+// Review 1: compaction frees checkpoint-less structure without changing prefix matching.
+#[uzu_test]
+fn radix_cache_tree_compaction_preserves_matching() {
+    let mut tree = UnifiedRadixCache::new(16);
+    let trunk = make_token_stream(9, 96);
+    for (i, end) in [32usize, 64, 96].into_iter().enumerate() {
+        tree.insert_prefix(&trunk[..end], Some(CheckpointAnchorKind::PeriodicBoundary), Some(CheckpointId(i as u64 + 1)));
+    }
+    assert_eq!(tree.stats().total_nodes, 4);
+    assert!(tree.remove_checkpoint(CheckpointId(1)));
+    assert!(tree.remove_checkpoint(CheckpointId(2)));
+    assert_eq!(tree.compact_checkpointless_nodes(), 2);
+    assert_eq!(tree.stats().total_nodes, 2);
+    let m = tree.match_prefix(&trunk);
+    assert_eq!(m.matched_tokens, 96);
+    assert_eq!(m.nearest_checkpoint_id, Some(CheckpointId(3)));
+    assert_eq!(tree.collect_kv_pages(m.matched_node).len(), 96 / 16);
 }
