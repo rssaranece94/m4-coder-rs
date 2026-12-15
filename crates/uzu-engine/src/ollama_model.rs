@@ -1886,16 +1886,6 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
                             ),
                         )));
                     }
-                    memory_reservations.push(
-                        engine
-                            .governor()
-                            .try_reserve(
-                                &format!("ollama:mtp:{}", dpath.display()),
-                                ModelRole::SpeculativeDrafter,
-                                mtp_bytes,
-                            )
-                            .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?,
-                    );
                     DrafterSource::StandaloneMtpValidated {
                         tensor_count: mtp_count,
                         weight_bytes: mtp_bytes,
@@ -1905,16 +1895,6 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
                 let loader = ParameterLoader::new(dpath, engine.context().as_ref()).await?;
                 let file_bytes = std::fs::metadata(dpath).map(|m| m.len() as usize).unwrap_or(0);
                 let _ = loader;
-                memory_reservations.push(
-                    engine
-                        .governor()
-                        .try_reserve(
-                            &format!("safetensors:mtp:{}", dpath.display()),
-                            ModelRole::SpeculativeDrafter,
-                            file_bytes,
-                        )
-                        .map_err(|e| EngineLoadLanguageModelError::IO(std::io::Error::other(e.to_string())))?,
-                );
                 DrafterSource::StandaloneMtpValidated {
                     tensor_count: 1,
                     weight_bytes: file_bytes,
@@ -1961,10 +1941,19 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         DrafterSource::DirectoryDFlash(resolved) => {
             Some(DFlashTfmSpeculator::load(resolved, decoder.embedding(), engine.context().clone()).await?)
         },
-        DrafterSource::None
-        | DrafterSource::StandaloneMtpValidated {
-            ..
-        } => None,
+        DrafterSource::StandaloneMtpValidated {
+            tensor_count,
+            weight_bytes,
+        } => {
+            // No governor memory is reserved: nothing from this drafter is loaded.
+            // `tracing` is not a dependency of this crate; stderr warnings are the existing convention here.
+            eprintln!(
+                "[ollama] warning: standalone MTP drafters are validated but not yet executed; speculation is \
+                 disabled ({tensor_count} tensors, {weight_bytes} bytes ignored)"
+            );
+            None
+        },
+        DrafterSource::None => None,
     };
 
     provider.assert_all_tensors_read()?;

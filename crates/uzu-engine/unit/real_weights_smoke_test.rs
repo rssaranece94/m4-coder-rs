@@ -1528,12 +1528,9 @@ fn gate6b_standalone_mtp_drafter_flag_test() {
             .load_language_model_with_drafter(Path::new(QWEN4_MANIFEST), Some(&st_path))
             .await
             .expect("load Qwen4 with standalone blk.40 safetensors drafter");
+        // Standalone MTP drafters are validated but not executed yet, so no governor memory is reserved.
         let reserved = engine.governor().role_reserved_bytes(ModelRole::SpeculativeDrafter);
-        assert!(
-            reserved >= bytes.len(),
-            "expected SpeculativeDrafter governor reservation >= {}, got {reserved}",
-            bytes.len()
-        );
+        assert_eq!(reserved, 0, "standalone MTP drafter must not reserve governor memory while it is not loaded");
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
