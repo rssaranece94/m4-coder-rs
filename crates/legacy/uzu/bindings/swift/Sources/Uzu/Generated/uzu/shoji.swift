@@ -1316,12 +1316,18 @@ public func FfiConverterTypeChatReplyConfig_lift(_ buf: RustBuffer) throws -> Ch
 public struct ChatReplySpeculatorStats: Equatable, Hashable, Codable {
     public var tokensPerForwardPass: Double
     public var numDecodeForwardPasses: UInt32
+    public var numLookupPasses: UInt32
+    public var numLookupTokensProposed: UInt32
+    public var numLookupTokensAccepted: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(tokensPerForwardPass: Double, numDecodeForwardPasses: UInt32) {
+    public init(tokensPerForwardPass: Double, numDecodeForwardPasses: UInt32, numLookupPasses: UInt32, numLookupTokensProposed: UInt32, numLookupTokensAccepted: UInt32) {
         self.tokensPerForwardPass = tokensPerForwardPass
         self.numDecodeForwardPasses = numDecodeForwardPasses
+        self.numLookupPasses = numLookupPasses
+        self.numLookupTokensProposed = numLookupTokensProposed
+        self.numLookupTokensAccepted = numLookupTokensAccepted
     }
 
     
@@ -1341,13 +1347,19 @@ public struct FfiConverterTypeChatReplySpeculatorStats: FfiConverterRustBuffer {
         return
             try ChatReplySpeculatorStats(
                 tokensPerForwardPass: FfiConverterDouble.read(from: &buf), 
-                numDecodeForwardPasses: FfiConverterUInt32.read(from: &buf)
+                numDecodeForwardPasses: FfiConverterUInt32.read(from: &buf), 
+                numLookupPasses: FfiConverterUInt32.read(from: &buf), 
+                numLookupTokensProposed: FfiConverterUInt32.read(from: &buf), 
+                numLookupTokensAccepted: FfiConverterUInt32.read(from: &buf)
         )
     }
 
     public static func write(_ value: ChatReplySpeculatorStats, into buf: inout [UInt8]) {
         FfiConverterDouble.write(value.tokensPerForwardPass, into: &buf)
         FfiConverterUInt32.write(value.numDecodeForwardPasses, into: &buf)
+        FfiConverterUInt32.write(value.numLookupPasses, into: &buf)
+        FfiConverterUInt32.write(value.numLookupTokensProposed, into: &buf)
+        FfiConverterUInt32.write(value.numLookupTokensAccepted, into: &buf)
     }
 }
 

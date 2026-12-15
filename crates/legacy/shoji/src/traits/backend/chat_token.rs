@@ -23,6 +23,12 @@ pub struct TokenStreamMetrics {
     pub num_tokens_proposed: usize,
     pub num_tokens_accepted: usize,
     pub num_tokens_returned: usize,
+    /// Decode passes whose draft came from the prompt-lookup drafter instead of the speculator.
+    pub num_lookup_passes: usize,
+    /// Draft tokens (excluding the root) proposed by lookup passes.
+    pub num_lookup_tokens_proposed: usize,
+    /// Of those, tokens accepted by the verifier (accepted path length minus the root/bonus row).
+    pub num_lookup_tokens_accepted: usize,
 }
 
 pub struct StreamConfig {

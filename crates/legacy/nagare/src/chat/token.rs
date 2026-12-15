@@ -704,6 +704,9 @@ fn speculator_stats(metrics: &TokenStreamMetrics) -> Option<ChatReplySpeculatorS
     (num_decode_tokens_proposed > metrics.num_decode_forward_passes).then_some(ChatReplySpeculatorStats {
         tokens_per_forward_pass: num_decode_tokens_accepted as f64 / metrics.num_decode_forward_passes as f64,
         num_decode_forward_passes: metrics.num_decode_forward_passes as u32,
+        num_lookup_passes: metrics.num_lookup_passes as u32,
+        num_lookup_tokens_proposed: metrics.num_lookup_tokens_proposed as u32,
+        num_lookup_tokens_accepted: metrics.num_lookup_tokens_accepted as u32,
     })
 }
 
@@ -737,6 +740,22 @@ mod tests {
         assert!(Session::attach_images(Some(42), images.iter().copied().skip(2), vec![42]).is_err());
         assert!(Session::attach_images(Some(42), suffix(), vec![42, 42]).is_err());
         assert!(Session::attach_images(Some(42), suffix(), vec![7]).is_err());
+    }
+
+    #[test]
+    fn lookup_counters_are_carried_into_speculator_stats() {
+        let metrics = TokenStreamMetrics {
+            num_prefill_forward_passes: 1,
+            num_decode_forward_passes: 3,
+            num_tokens_proposed: 25,
+            num_tokens_accepted: 10,
+            num_lookup_passes: 2,
+            num_lookup_tokens_proposed: 14,
+            num_lookup_tokens_accepted: 9,
+            ..Default::default()
+        };
+        let stats = speculator_stats(&metrics).unwrap();
+        assert_eq!((stats.num_lookup_passes, stats.num_lookup_tokens_proposed, stats.num_lookup_tokens_accepted), (2, 14, 9));
     }
 
     #[test]

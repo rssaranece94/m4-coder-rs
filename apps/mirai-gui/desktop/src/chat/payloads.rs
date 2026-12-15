@@ -293,6 +293,7 @@ mod tests {
         reply.stats.speculator_stats = Some(ChatReplySpeculatorStats {
             tokens_per_forward_pass: 2.5,
             num_decode_forward_passes: 4,
+            ..Default::default()
         });
         let stats = serde_json::to_value(map_reply_stats(Some(&reply))).unwrap();
         assert_eq!(stats["tokensPerForwardPass"], 2.5);

@@ -378,7 +378,10 @@ export declare class ChatReplyJoulesPerTokenTotal {
 export declare class ChatReplySpeculatorStats {
   tokensPerForwardPass: number
   numDecodeForwardPasses: number
-  constructor(tokensPerForwardPass: number, numDecodeForwardPasses: number)
+  numLookupPasses: number
+  numLookupTokensProposed: number
+  numLookupTokensAccepted: number
+  constructor(tokensPerForwardPass: number, numDecodeForwardPasses: number, numLookupPasses: number, numLookupTokensProposed: number, numLookupTokensAccepted: number)
 }
 
 export declare class ChatReplyStats {

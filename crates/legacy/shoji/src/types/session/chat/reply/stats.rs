@@ -158,6 +158,13 @@ impl ChatReplyJoulesPerToken {
 pub struct ChatReplySpeculatorStats {
     pub tokens_per_forward_pass: f64,
     pub num_decode_forward_passes: u32,
+    /// Passes drafted by prompt lookup (0 when the feature is off).
+    #[serde(default)]
+    pub num_lookup_passes: u32,
+    #[serde(default)]
+    pub num_lookup_tokens_proposed: u32,
+    #[serde(default)]
+    pub num_lookup_tokens_accepted: u32,
 }
 
 #[bindings::export(Structure(Class))]

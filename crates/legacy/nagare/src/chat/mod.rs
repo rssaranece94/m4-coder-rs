@@ -866,9 +866,16 @@ fn aggregate_speculator_stats(stats: &[&ChatReplyStats]) -> Option<ChatReplySpec
             )
         });
 
+    let sum = |field: fn(&ChatReplySpeculatorStats) -> u32| -> u32 {
+        stats.iter().filter_map(|stats| stats.speculator_stats.as_ref()).map(field).fold(0, u32::saturating_add)
+    };
+
     (num_decode_forward_passes > 0).then(|| ChatReplySpeculatorStats {
         tokens_per_forward_pass: num_decode_tokens / f64::from(num_decode_forward_passes),
         num_decode_forward_passes,
+        num_lookup_passes: sum(|stats| stats.num_lookup_passes),
+        num_lookup_tokens_proposed: sum(|stats| stats.num_lookup_tokens_proposed),
+        num_lookup_tokens_accepted: sum(|stats| stats.num_lookup_tokens_accepted),
     })
 }
 
