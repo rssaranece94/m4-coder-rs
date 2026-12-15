@@ -19,6 +19,12 @@ impl File {
         Ok(Self(futures::lock::Mutex::new(async_fs::File::open(path).await?)))
     }
 
+    /// Current length of the file in bytes.
+    pub async fn len(&self) -> io::Result<u64> {
+        let file = self.0.lock().await;
+        Ok(file.metadata().await?.len())
+    }
+
     pub async fn read_exact_at(
         &self,
         buffer: &mut [u8],

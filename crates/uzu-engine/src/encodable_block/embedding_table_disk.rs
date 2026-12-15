@@ -472,7 +472,10 @@ impl EmbeddingTableDisk {
         tree: &ParameterTree<'_, B>,
         files: &mut SharedFiles,
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
-        if let Some(sharded_ple) = tree.claim_sharded_ple("records", &[num_rows, row_size as u32], DataType::U8)? {
+        let row_size_u32 = u32::try_from(row_size).map_err(|_| {
+            EmbeddingTableDiskError::Open(io::Error::new(io::ErrorKind::InvalidInput, "row size does not fit in u32"))
+        })?;
+        if let Some(sharded_ple) = tree.claim_sharded_ple("records", &[num_rows, row_size_u32], DataType::U8)? {
             let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
             return Ok(Self {
                 file: None,
@@ -486,7 +489,7 @@ impl EmbeddingTableDisk {
                 row_size,
             });
         }
-        let region = tree.claim("records", &[num_rows, row_size as u32], DataType::U8)?;
+        let region = tree.claim("records", &[num_rows, row_size_u32], DataType::U8)?;
         let (file_id, file) = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
         #[cfg(unix)]
         let mmap = if files.backing_mode == DiskBackingMode::Mmap {
@@ -530,12 +533,16 @@ impl EmbeddingTableDisk {
         }
     }
 
+    /// File offset of row `id`, or `None` when `id` is outside the table.
     fn offset(
         &self,
         id: u32,
-    ) -> u64 {
-        assert!(id < self.num_rows, "n-gram id {id} out of range for a table with {} rows", self.num_rows);
-        self.range.start + id as u64 * self.row_size as u64
+    ) -> Option<u64> {
+        if id >= self.num_rows {
+            return None;
+        }
+        let row_offset = (id as u64).checked_mul(self.row_size as u64)?;
+        self.range.start.checked_add(row_offset)
     }
 }
 
@@ -561,7 +568,15 @@ pub fn start_lookup<'a>(
                 .as_ref()
                 .iter()
                 .map(|&id| {
-                    let file_offset = table.offset(id);
+                    let Some(file_offset) = table.offset(id) else {
+                        // Reported from `finish()`; an out-of-range id must not read (or panic).
+                        let slot_idx = slots.len();
+                        slots.push(UniqueSlot::Error(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("n-gram id {id} out of range for a table with {} rows", table.num_rows),
+                        )));
+                        return slot_idx;
+                    };
                     let cache_key = (table.file_id, file_offset);
                     if let Some(&existing) = unique_index.get(&cache_key) {
                         return existing;

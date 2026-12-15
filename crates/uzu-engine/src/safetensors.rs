@@ -17,9 +17,27 @@ use thiserror::Error;
 use crate::{
     backends::common::{Backend, Context, CpuBuffer, GlobalBufferCpuGpu},
     data_type::{DataType, DataTypeRepr},
-    safetensors_ollama::{OllamaManifest, OllamaShardedPleTable},
-    utils::{file::File, size_for_shape::size_for_shape, strict_serde::DeserializeStrictOwned},
+    safetensors_ollama::{
+        OllamaManifest, OllamaShardedPleTable, checked_header_data_start, invalid_data, validated_range,
+    },
+    utils::{file::File, size_for_shape::checked_size_for_shape, strict_serde::DeserializeStrictOwned},
 };
+
+fn size_overflow_error<B: Backend>(
+    key: &str,
+    shape: &[u32],
+    data_type: DataType,
+) -> ParameterLoaderError<B> {
+    ParameterLoaderError::InvalidTensorRepresentation {
+        key: key.to_owned(),
+        shape: shape.into(),
+        data_type,
+        expected_size: usize::MAX,
+        global_offset: 0,
+        begin: 0,
+        end: 0,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ParameterLoaderError<B: Backend> {
@@ -93,6 +111,7 @@ pub struct ParameterLoader<'a, B: Backend> {
     context: &'a B::Context,
     header: Header,
     data_offset: u64,
+    file_len: u64,
 }
 
 impl<'a, B: Backend> ParameterLoader<'a, B> {
@@ -105,6 +124,8 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
         let mut header_size = [0; 8];
         file.read_exact_at(&mut header_size, 0).await?;
         let header_size = u64::from_le_bytes(header_size);
+        let file_len = file.len().await?;
+        let data_offset = checked_header_data_start(header_size, file_len)?;
         let mut header = vec![0; header_size as usize];
         file.read_exact_at(&mut header, 8).await?;
         let header: Header = serde_json::from_slice(&header)?;
@@ -114,7 +135,8 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
             file,
             context,
             header,
-            data_offset: 8 + header_size,
+            data_offset,
+            file_len,
         })
     }
 
@@ -240,24 +262,26 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
         expected_size: usize,
         dst: &mut [u8],
     ) -> Result<(), ParameterLoaderError<B>> {
-        let (path, data_off, _meta, hdr) = manifest.read_tensor_header(blob_key)?;
-        let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
-        let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
-        let file = std::fs::File::open(path)?;
+        let header = manifest.read_blob_header(blob_key)?;
+        let meta =
+            header.tensors.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+        let (offset, raw_len) = header.range(meta, None)?;
+        let file = std::fs::File::open(&header.path)?;
+        let representation_error = || ParameterLoaderError::InvalidTensorRepresentation {
+            key: key.to_owned(),
+            shape: actual_shape.into(),
+            data_type: actual_dtype,
+            expected_size,
+            global_offset: header.data_start,
+            begin: meta.data_offsets.0,
+            end: meta.data_offsets.1,
+        };
         if bf16_to_f32 {
-            if raw_len * 2 != expected_size {
-                return Err(ParameterLoaderError::InvalidTensorRepresentation {
-                    key: key.to_owned(),
-                    shape: actual_shape.into(),
-                    data_type: actual_dtype,
-                    expected_size,
-                    global_offset: data_off,
-                    begin: meta.data_offsets.0,
-                    end: meta.data_offsets.1,
-                });
+            if raw_len % 2 != 0 || raw_len.checked_mul(2) != Some(expected_size) {
+                return Err(representation_error());
             }
             let mut tmp = vec![0u8; raw_len];
-            StdFileExt::read_exact_at(&file, &mut tmp, data_off + meta.data_offsets.0)?;
+            StdFileExt::read_exact_at(&file, &mut tmp, offset)?;
             for (idx, chunk) in tmp.chunks_exact(2).enumerate() {
                 let bf_bits = u16::from_le_bytes([chunk[0], chunk[1]]);
                 let f32_bits = (u32::from(bf_bits) << 16).to_le_bytes();
@@ -265,17 +289,9 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
             }
         } else {
             if raw_len != expected_size {
-                return Err(ParameterLoaderError::InvalidTensorRepresentation {
-                    key: key.to_owned(),
-                    shape: actual_shape.into(),
-                    data_type: actual_dtype,
-                    expected_size,
-                    global_offset: data_off,
-                    begin: meta.data_offsets.0,
-                    end: meta.data_offsets.1,
-                });
+                return Err(representation_error());
             }
-            StdFileExt::read_exact_at(&file, dst, data_off + meta.data_offsets.0)?;
+            StdFileExt::read_exact_at(&file, dst, offset)?;
         }
         Ok(())
     }
@@ -377,7 +393,8 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
                 expected_data_type: expected_dtype,
             });
         }
-        let expected_size = size_for_shape(expected_shape, expected_dtype);
+        let expected_size = checked_size_for_shape(expected_shape, expected_dtype)
+            .ok_or_else(|| size_overflow_error(key, expected_shape, expected_dtype))?;
         if dst.len() != expected_size {
             return Err(ParameterLoaderError::InvalidTensorRepresentation {
                 key: key.to_owned(),
@@ -435,21 +452,33 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
                 kernel_size,
                 side,
             } => {
-                let (path, data_off, _meta, hdr) = manifest.read_tensor_header(blob_key)?;
-                let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
-                let model_dim = shape[0] as usize;
+                let header = manifest.read_blob_header(blob_key)?;
+                let meta = header
+                    .tensors
+                    .get(subtensor_name)
+                    .ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+                let &[model_dim, shape_ksz] = shape.as_ref() else {
+                    return Err(
+                        invalid_data(format!("{key}: DFlash conv kernel shape must be 2-D, got {shape:?}")).into()
+                    );
+                };
+                if shape_ksz != *kernel_size || *side > 1 {
+                    return Err(invalid_data(format!(
+                        "{key}: DFlash conv kernel shape {shape:?} / kernel_size {kernel_size} / side {side} are inconsistent"
+                    ))
+                    .into());
+                }
+                let model_dim = model_dim as usize;
                 let ksz = *kernel_size as usize;
-                assert_eq!(shape.as_ref(), &[model_dim as u32, *kernel_size]);
-                let side_bytes = ksz * model_dim * 2;
-                let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
-                assert_eq!(raw_len, 2 * side_bytes);
-                let file = std::fs::File::open(path)?;
+                let side_bytes = ksz
+                    .checked_mul(model_dim)
+                    .and_then(|elems| elems.checked_mul(2))
+                    .ok_or_else(|| invalid_data(format!("{key}: DFlash conv kernel size overflows")))?;
+                let (offset, _raw_len) = header.range(meta, side_bytes.checked_mul(2))?;
+                let file = std::fs::File::open(&header.path)?;
                 let mut tmp = vec![0u8; side_bytes];
-                StdFileExt::read_exact_at(
-                    &file,
-                    &mut tmp,
-                    data_off + meta.data_offsets.0 + (*side as usize * side_bytes) as u64,
-                )?;
+                // `side <= 1` and the validated range covers `2 * side_bytes`, so this stays in bounds.
+                StdFileExt::read_exact_at(&file, &mut tmp, offset + (*side as usize * side_bytes) as u64)?;
                 for tap in 0..ksz {
                     let rev_tap = ksz - 1 - tap;
                     let src_row = &tmp[rev_tap * model_dim * 2..(rev_tap + 1) * model_dim * 2];
@@ -467,19 +496,28 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
                 part,
                 ..
             } => {
-                let (path, data_off, _meta, hdr) = self.manifest.read_tensor_header(blob_key)?;
-                let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
-                let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
-                assert_eq!(raw_len, expected_size * 2);
-                let chunk_bytes = expected_size / *num_chunks as usize;
-                let file = std::fs::File::open(path)?;
+                let header = self.manifest.read_blob_header(blob_key)?;
+                let meta = header
+                    .tensors
+                    .get(subtensor_name)
+                    .ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+                let num_chunks = *num_chunks as usize;
+                if num_chunks == 0 || *part > 1 || expected_size % num_chunks != 0 {
+                    return Err(invalid_data(format!(
+                        "{key}: cannot split {expected_size} bytes into {num_chunks} chunks (part {part})"
+                    ))
+                    .into());
+                }
+                let (offset, _raw_len) = header.range(meta, expected_size.checked_mul(2))?;
+                let chunk_bytes = expected_size / num_chunks;
+                let file = std::fs::File::open(&header.path)?;
                 let _ = chunk_rows;
-                for c in 0..*num_chunks as usize {
+                for c in 0..num_chunks {
                     let src_idx = c * 2 + *part as usize;
                     StdFileExt::read_exact_at(
                         &file,
                         &mut dst[c * chunk_bytes..(c + 1) * chunk_bytes],
-                        data_off + meta.data_offsets.0 + (src_idx * chunk_bytes) as u64,
+                        offset + (src_idx * chunk_bytes) as u64,
                     )?;
                 }
             },
@@ -489,15 +527,23 @@ impl<'a, B: Backend> VirtualParameterProvider<'a, B> {
                 experts,
                 ..
             } => {
-                let (path, data_off, _meta, hdr) = self.manifest.read_tensor_header(blob_key)?;
-                let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
-                let raw_len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
-                assert_eq!(raw_len, expected_size);
-                let expert_bytes = expected_size / *experts as usize;
+                let header = self.manifest.read_blob_header(blob_key)?;
+                let meta = header
+                    .tensors
+                    .get(subtensor_name)
+                    .ok_or_else(|| ParameterLoaderError::KeyNotFound(key.to_owned()))?;
+                let experts = *experts as usize;
+                if experts == 0 || expected_size % experts != 0 || (expected_size / experts) % 2 != 0 {
+                    return Err(invalid_data(format!(
+                        "{key}: {expected_size} bytes cannot be split into {experts} experts of two equal halves"
+                    ))
+                    .into());
+                }
+                let (base_off, _raw_len) = header.range(meta, Some(expected_size))?;
+                let expert_bytes = expected_size / experts;
                 let half_bytes = expert_bytes / 2;
-                let file = std::fs::File::open(path)?;
-                let base_off = data_off + meta.data_offsets.0;
-                for e in 0..*experts as usize {
+                let file = std::fs::File::open(&header.path)?;
+                for e in 0..experts {
                     let src_e = base_off + (e * expert_bytes) as u64;
                     let dst_e = e * expert_bytes;
                     // Source layout is [gate (0..half), up (half..2*half)]; target MoE expects [up, gate].
@@ -594,18 +640,21 @@ impl<B: Backend> ParameterTree<'_, B> {
             });
         }
         let (start, end) = tensor.data_offsets;
-        let expected_size = size_for_shape(shape, dtype);
-        if end.checked_sub(start) != Some(expected_size as u64) || loader.data_offset.checked_add(end).is_none() {
-            return Err(ParameterLoaderError::InvalidTensorRepresentation {
-                key,
-                shape: tensor.shape.clone(),
-                data_type: tensor.dtype,
-                expected_size,
-                global_offset: loader.data_offset,
-                begin: start,
-                end,
-            });
+        let expected_size = checked_size_for_shape(shape, dtype).unwrap_or(usize::MAX);
+        let representation_error = || ParameterLoaderError::InvalidTensorRepresentation {
+            key: key.clone(),
+            shape: tensor.shape.clone(),
+            data_type: tensor.dtype,
+            expected_size,
+            global_offset: loader.data_offset,
+            begin: start,
+            end,
+        };
+        if expected_size == usize::MAX {
+            return Err(representation_error());
         }
+        validated_range(tensor.data_offsets, loader.data_offset, loader.file_len, Some(expected_size))
+            .map_err(|_| representation_error())?;
         Ok(tensor)
     }
 
@@ -650,9 +699,12 @@ impl<B: Backend> ParameterTree<'_, B> {
                 buffer.handoff().map_err(ParameterLoaderError::BackendError)
             },
             ParameterSourceRef::Virtual(provider) => {
-                let expected_size = size_for_shape(shape, dtype);
-                let mut buffer =
-                    provider.context.create_buffer_cpu_gpu(expected_size).map_err(ParameterLoaderError::BackendError)?;
+                let expected_size =
+                    checked_size_for_shape(shape, dtype).ok_or_else(|| size_overflow_error(&key, shape, dtype))?;
+                let mut buffer = provider
+                    .context
+                    .create_buffer_cpu_gpu(expected_size)
+                    .map_err(ParameterLoaderError::BackendError)?;
                 provider.read_virtual_bytes(&key, shape, dtype, buffer.as_slice_mut::<u8>())?;
                 buffer.handoff().map_err(ParameterLoaderError::BackendError)
             },
@@ -665,20 +717,24 @@ impl<B: Backend> ParameterTree<'_, B> {
         shape: &[u32],
     ) -> Result<Box<[T]>, ParameterLoaderError<B>> {
         let key = format!("{}{name}", self.prefix);
-        let expected_size = size_for_shape(shape, T::data_type());
-        let mut data = vec![T::zeroed(); expected_size / size_of::<T>()];
-        match self.source {
+        let expected_size = checked_size_for_shape(shape, T::data_type())
+            .ok_or_else(|| size_overflow_error(&key, shape, T::data_type()))?;
+        let data = match self.source {
             ParameterSourceRef::File(loader) => {
+                // Validate against the header and file length before allocating.
                 let tensor = Self::file_tensor(loader, key, shape, T::data_type())?;
-                let (start, end) = tensor.data_offsets;
-                debug_assert_eq!((end - start) as usize, expected_size);
+                let (start, _end) = tensor.data_offsets;
+                let mut data = vec![T::zeroed(); expected_size / size_of::<T>()];
                 loader.file.read_exact_at(bytemuck::cast_slice_mut(&mut data), loader.data_offset + start).await?;
                 tensor.read.store(true, Ordering::Relaxed);
+                data
             },
             ParameterSourceRef::Virtual(provider) => {
+                let mut data = vec![T::zeroed(); expected_size / size_of::<T>()];
                 provider.read_virtual_bytes(&key, shape, T::data_type(), bytemuck::cast_slice_mut(&mut data))?;
+                data
             },
-        }
+        };
         Ok(data.into_boxed_slice())
     }
 
@@ -732,12 +788,16 @@ impl<B: Backend> ParameterTree<'_, B> {
                         expected_data_type: dtype,
                     });
                 }
-                let (path, data_off, _meta, hdr) = manifest.read_tensor_header(blob_key)?;
-                let meta = hdr.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
+                let header = manifest.read_blob_header(blob_key)?;
+                let meta =
+                    header.tensors.get(subtensor_name).ok_or_else(|| ParameterLoaderError::KeyNotFound(key.clone()))?;
+                let expected_size =
+                    checked_size_for_shape(shape, dtype).ok_or_else(|| size_overflow_error(&key, shape, dtype))?;
+                let (offset, len) = header.range(meta, Some(expected_size))?;
                 entry.read.store(true, Ordering::Relaxed);
                 Ok(TensorRegion {
-                    path,
-                    range: (data_off + meta.data_offsets.0..data_off + meta.data_offsets.1).into(),
+                    path: header.path,
+                    range: (offset..offset + len as u64).into(),
                 })
             },
         }
@@ -778,3 +838,7 @@ impl<B: Backend> ParameterTree<'_, B> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../unit/safetensors_test.rs"]
+mod tests;

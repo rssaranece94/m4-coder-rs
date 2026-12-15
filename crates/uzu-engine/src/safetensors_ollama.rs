@@ -2,7 +2,8 @@
 
 use std::{
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Read},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -80,6 +81,139 @@ pub struct BlobTensorMeta {
     pub data_offsets: (u64, u64),
 }
 
+/// Upper bound on the JSON header of a safetensors file / blob.
+pub(crate) const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+/// Upper bound on an Ollama manifest JSON file.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn invalid_data(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+fn invalid_data_from(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// Validates the 8-byte safetensors length prefix against the file length and returns the absolute offset at
+/// which tensor data starts (`8 + hdr_len`). Requires `hdr_len <= min(file_len - 8, 100 MiB)`.
+pub(crate) fn checked_header_data_start(
+    hdr_len: u64,
+    file_len: u64,
+) -> io::Result<u64> {
+    let max_len = file_len
+        .checked_sub(8)
+        .ok_or_else(|| invalid_data(format!("safetensors file too short ({file_len} bytes)")))?
+        .min(MAX_SAFETENSORS_HEADER_BYTES);
+    if hdr_len > max_len {
+        return Err(invalid_data(format!(
+            "safetensors header length {hdr_len} exceeds the limit {max_len} (file is {file_len} bytes)"
+        )));
+    }
+    // `hdr_len <= file_len - 8`, so this cannot overflow.
+    Ok(8 + hdr_len)
+}
+
+/// Validates a tensor's `data_offsets` and returns `(absolute file offset, byte length)`.
+///
+/// Checks (all with checked arithmetic) that `end >= start`, that the absolute end (`data_start + end`) lies
+/// within `file_len`, and, when `expected_bytes` is known, that the length equals it.
+pub(crate) fn validated_range(
+    meta_offsets: (u64, u64),
+    data_start: u64,
+    file_len: u64,
+    expected_bytes: Option<usize>,
+) -> io::Result<(u64, usize)> {
+    let (start, end) = meta_offsets;
+    let len =
+        end.checked_sub(start).ok_or_else(|| invalid_data(format!("tensor data_offsets end {end} < start {start}")))?;
+    let abs_start = data_start
+        .checked_add(start)
+        .ok_or_else(|| invalid_data(format!("tensor data offset overflow ({data_start} + {start})")))?;
+    let abs_end = data_start
+        .checked_add(end)
+        .ok_or_else(|| invalid_data(format!("tensor data offset overflow ({data_start} + {end})")))?;
+    if abs_end > file_len {
+        return Err(invalid_data(format!("tensor data range {abs_start}..{abs_end} exceeds file length {file_len}")));
+    }
+    if let Some(expected) = expected_bytes
+        && len != expected as u64
+    {
+        return Err(invalid_data(format!("tensor data length {len} does not match expected {expected} bytes")));
+    }
+    let len = usize::try_from(len).map_err(|_| invalid_data(format!("tensor data length {len} too large")))?;
+    Ok((abs_start, len))
+}
+
+/// Byte size implied by a blob tensor's dtype and shape, with checked multiplication.
+/// Returns `Ok(None)` when the dtype is not one we know the element size of.
+pub(crate) fn expected_tensor_bytes(
+    dtype: &str,
+    shape: &[usize],
+) -> io::Result<Option<usize>> {
+    let Some(data_type) = parse_blob_dtype(dtype) else {
+        return Ok(None);
+    };
+    let mut elements = 1usize;
+    for &dim in shape {
+        elements =
+            elements.checked_mul(dim).ok_or_else(|| invalid_data(format!("tensor shape {shape:?} overflows")))?;
+    }
+    elements
+        .checked_mul(data_type.size_in_bytes())
+        .map(Some)
+        .ok_or_else(|| invalid_data(format!("tensor shape {shape:?} @ {dtype} overflows")))
+}
+
+/// Reads a single-element `global_scale` tensor stored as F32, BF16 or F16 and widens it to `f32`.
+pub(crate) fn read_global_scale_f32(
+    file: &fs::File,
+    header: &BlobHeader,
+    key: &str,
+    meta: &BlobTensorMeta,
+) -> io::Result<f32> {
+    let width = match meta.dtype.as_str() {
+        "F32" => 4,
+        "BF16" | "F16" => 2,
+        other => return Err(invalid_data(format!("{key} must be F32, BF16 or F16, got {other}"))),
+    };
+    let (offset, _) = header.range(meta, Some(width))?;
+    let mut bytes = [0u8; 4];
+    file.read_exact_at(&mut bytes[..width], offset)?;
+    Ok(match meta.dtype.as_str() {
+        "F32" => f32::from_le_bytes(bytes),
+        "BF16" => half::bf16::from_le_bytes([bytes[0], bytes[1]]).to_f32(),
+        _ => half::f16::from_le_bytes([bytes[0], bytes[1]]).to_f32(),
+    })
+}
+
+/// A blob's parsed safetensors header together with the facts needed to validate tensor ranges.
+pub(crate) struct BlobHeader {
+    pub path: PathBuf,
+    pub data_start: u64,
+    pub file_len: u64,
+    pub metadata: HashMap<String, String>,
+    pub tensors: HashMap<String, BlobTensorMeta>,
+}
+
+impl BlobHeader {
+    /// `(absolute offset, byte length)` of `meta`, requiring the length to equal `expected_bytes` when given.
+    pub(crate) fn range(
+        &self,
+        meta: &BlobTensorMeta,
+        expected_bytes: Option<usize>,
+    ) -> io::Result<(u64, usize)> {
+        validated_range(meta.data_offsets, self.data_start, self.file_len, expected_bytes)
+    }
+
+    /// Like [`Self::range`], with the expected length derived from the tensor's own dtype and shape.
+    pub(crate) fn range_from_shape(
+        &self,
+        meta: &BlobTensorMeta,
+    ) -> io::Result<(u64, usize)> {
+        self.range(meta, expected_tensor_bytes(&meta.dtype, &meta.shape)?)
+    }
+}
+
 /// Decoded microfloat GPU buffer triple from an Ollama MLX `.safetensors` blob.
 pub struct LoadedMicrofloatTensor<B: Backend> {
     pub format: MicrofloatFormat,
@@ -91,6 +225,19 @@ pub struct LoadedMicrofloatTensor<B: Backend> {
     pub scales: B::GlobalGpuBuffer,
     pub global_scale: Option<B::GlobalGpuBuffer>,
     pub total_weight_bytes: usize,
+}
+
+/// Requires `sha256:` followed by exactly 64 lowercase hex characters, so a digest can never be used to
+/// escape the blobs directory.
+fn validate_blob_digest(digest: &str) -> io::Result<()> {
+    let valid = digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid_data(format!("invalid layer digest {digest:?}: expected sha256:<64 lowercase hex chars>")))
+    }
 }
 
 /// Ollama manifest + `/Users/Shared/ollama/blobs` resolver for multi-blob MLX/safetensors models.
@@ -113,9 +260,23 @@ impl OllamaManifest {
         blobs_dir: Option<&Path>,
     ) -> io::Result<Self> {
         let manifest_path = manifest_path.as_ref().to_path_buf();
-        let raw = fs::read(&manifest_path)?;
-        let parsed: ManifestSchema = serde_json::from_slice(&raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let manifest_file = fs::File::open(&manifest_path)?;
+        if manifest_file.metadata()?.len() > MAX_MANIFEST_BYTES {
+            return Err(invalid_data(format!(
+                "manifest {} exceeds the {MAX_MANIFEST_BYTES} byte limit",
+                manifest_path.display()
+            )));
+        }
+        let mut raw = Vec::new();
+        manifest_file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(invalid_data(format!(
+                "manifest {} exceeds the {MAX_MANIFEST_BYTES} byte limit",
+                manifest_path.display()
+            )));
+        }
+        let parsed: ManifestSchema =
+            serde_json::from_slice(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let blobs_dir = match blobs_dir {
             Some(p) => p.to_path_buf(),
@@ -139,7 +300,9 @@ impl OllamaManifest {
         let mut ordered_names = Vec::with_capacity(parsed.layers.len());
         let mut total_bytes = 0u64;
         for layer in parsed.layers {
-            total_bytes += layer.size;
+            validate_blob_digest(&layer.digest)?;
+            total_bytes =
+                total_bytes.checked_add(layer.size).ok_or_else(|| invalid_data("manifest layer sizes overflow u64"))?;
             if let Some(name) = &layer.name {
                 ordered_names.push(name.clone());
                 layers_by_name.insert(name.clone(), layer);
@@ -210,14 +373,33 @@ impl OllamaManifest {
         Some(self.blobs_dir.join(layer.digest.replace(':', "-")))
     }
 
+    /// Opens the blob for layer `name` and checks that its length equals the manifest's `layer.size`.
+    fn open_blob(
+        &self,
+        name: &str,
+    ) -> io::Result<(PathBuf, fs::File, u64)> {
+        let path = self
+            .blob_path_for(name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing manifest entry {name}")))?;
+        let size = self.layers_by_name.get(name).map(|layer| layer.size).unwrap_or_default();
+        let file = fs::File::open(&path)?;
+        let file_len = file.metadata()?.len();
+        if file_len != size {
+            return Err(invalid_data(format!(
+                "blob for {name} is {file_len} bytes but the manifest declares {size} bytes"
+            )));
+        }
+        Ok((path, file, file_len))
+    }
+
     pub fn read_json_bytes(
         &self,
         name: &str,
     ) -> io::Result<Vec<u8>> {
-        let path = self
-            .blob_path_for(name)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing manifest entry {name}")))?;
-        fs::read(path)
+        let (_path, file, file_len) = self.open_blob(name)?;
+        let mut out = Vec::new();
+        file.take(file_len).read_to_end(&mut out)?;
+        Ok(out)
     }
 
     /// Reads only the `.safetensors` header inside a tensor blob without loading weights into RAM.
@@ -225,18 +407,30 @@ impl OllamaManifest {
         &self,
         name: &str,
     ) -> io::Result<(PathBuf, u64, HashMap<String, String>, HashMap<String, BlobTensorMeta>)> {
-        let path = self
-            .blob_path_for(name)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing manifest entry {name}")))?;
-        let file = fs::File::open(&path)?;
+        let header = self.read_blob_header(name)?;
+        Ok((header.path, header.data_start, header.metadata, header.tensors))
+    }
+
+    /// Like [`Self::read_tensor_header`], but also keeps the blob length so tensor ranges can be validated.
+    pub(crate) fn read_blob_header(
+        &self,
+        name: &str,
+    ) -> io::Result<BlobHeader> {
+        let (path, file, file_len) = self.open_blob(name)?;
         let mut len_buf = [0u8; 8];
         file.read_exact_at(&mut len_buf, 0)?;
         let hdr_len = u64::from_le_bytes(len_buf);
+        let data_start = checked_header_data_start(hdr_len, file_len)?;
         let mut hdr_bytes = vec![0u8; hdr_len as usize];
         file.read_exact_at(&mut hdr_bytes, 8)?;
-        let hdr: BlobSafetensorsHeader = serde_json::from_slice(&hdr_bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Ok((path, 8 + hdr_len, hdr.metadata, hdr.tensors))
+        let hdr: BlobSafetensorsHeader = serde_json::from_slice(&hdr_bytes).map_err(invalid_data_from)?;
+        Ok(BlobHeader {
+            path,
+            data_start,
+            file_len,
+            metadata: hdr.metadata,
+            tensors: hdr.tensors,
+        })
     }
 
     /// Loads an unquantized tensor (`BF16`/`F32`/`I64`) or quantized MLX microfloat triple (`MXFP8`/`NVFP4`)
@@ -246,8 +440,8 @@ impl OllamaManifest {
         manifest_key: &str,
         context: &B::Context,
     ) -> Result<LoadedMicrofloatTensor<B>, OllamaLoadError<B>> {
-        let (path, data_offset, meta, tensors) = self.read_tensor_header(manifest_key)?;
-        let quant_type = meta.get("quant_type").map(String::as_str).unwrap_or("");
+        let header = self.read_blob_header(manifest_key)?;
+        let quant_type = header.metadata.get("quant_type").map(String::as_str).unwrap_or("");
         let (format, group_size, packing_divisor) = match quant_type {
             "nvfp4" => (MicrofloatFormat::Nvfp4, 16u32, 2u32),
             "mxfp8" => (MicrofloatFormat::Mxfp8, 32u32, 1u32),
@@ -255,67 +449,86 @@ impl OllamaManifest {
             other => return Err(OllamaLoadError::UnsupportedQuantType(other.to_owned())),
         };
 
-        let code_meta = tensors
-            .get(manifest_key)
-            .ok_or_else(|| OllamaLoadError::MissingTensor(manifest_key.to_owned()))?;
+        let code_meta =
+            header.tensors.get(manifest_key).ok_or_else(|| OllamaLoadError::MissingTensor(manifest_key.to_owned()))?;
         let scale_key = format!("{manifest_key}.scale");
-        let scale_meta = tensors
-            .get(&scale_key)
-            .ok_or_else(|| OllamaLoadError::MissingTensor(scale_key.clone()))?;
+        let scale_meta =
+            header.tensors.get(&scale_key).ok_or_else(|| OllamaLoadError::MissingTensor(scale_key.clone()))?;
+
+        let shape_err = |key: &str, msg: String| OllamaLoadError::ShapeMismatch {
+            key: key.to_owned(),
+            msg,
+        };
+        let dim = |value: usize| {
+            u32::try_from(value).map_err(|_| shape_err(manifest_key, format!("dimension {value} does not fit in u32")))
+        };
 
         // Infer logical dimensions (`U32` words pack 4 bytes = 8 FP4 or 4 FP8 elements).
         let (mixture_dim, output_dim, packed_u32_cols) = match code_meta.shape.as_slice() {
-            [out_dim, cols] => (None, *out_dim as u32, *cols as u32),
-            [mix, out_dim, cols] => (Some(*mix as u32), *out_dim as u32, *cols as u32),
+            [out_dim, cols] => (None, dim(*out_dim)?, dim(*cols)?),
+            [mix, out_dim, cols] => (Some(dim(*mix)?), dim(*out_dim)?, dim(*cols)?),
             other => {
-                return Err(OllamaLoadError::ShapeMismatch {
-                    key: manifest_key.to_owned(),
-                    msg: format!("expected 2D/3D codes shape, got {other:?}"),
-                });
+                return Err(shape_err(manifest_key, format!("expected 2D/3D codes shape, got {other:?}")));
             },
         };
         if code_meta.dtype != "U32" {
-            return Err(OllamaLoadError::ShapeMismatch {
-                key: manifest_key.to_owned(),
-                msg: format!("expected U32 packed codes, got {}", code_meta.dtype),
-            });
+            return Err(shape_err(manifest_key, format!("expected U32 packed codes, got {}", code_meta.dtype)));
         }
-        let byte_cols = packed_u32_cols * 4;
-        let input_dim = byte_cols * packing_divisor;
+        let input_dim = packed_u32_cols
+            .checked_mul(4)
+            .and_then(|byte_cols| byte_cols.checked_mul(packing_divisor))
+            .ok_or_else(|| shape_err(manifest_key, format!("input dimension overflows for {packed_u32_cols} cols")))?;
 
         let expected_scale_cols = input_dim / group_size;
-        let actual_scale_cols = *scale_meta.shape.last().unwrap_or(&0) as u32;
+        let actual_scale_cols = u32::try_from(*scale_meta.shape.last().unwrap_or(&0))
+            .map_err(|_| shape_err(&scale_key, "scale last dimension does not fit in u32".to_owned()))?;
         if actual_scale_cols != expected_scale_cols {
-            return Err(OllamaLoadError::ShapeMismatch {
-                key: scale_key,
-                msg: format!("expected scale last dim {expected_scale_cols}, got {actual_scale_cols}"),
-            });
+            return Err(shape_err(
+                &scale_key,
+                format!("expected scale last dim {expected_scale_cols}, got {actual_scale_cols}"),
+            ));
         }
 
-        let file = fs::File::open(&path)?;
-        let code_len = (code_meta.data_offsets.1 - code_meta.data_offsets.0) as usize;
+        let file = fs::File::open(&header.path)?;
+        let (code_off, code_len) = header.range_from_shape(code_meta)?;
+        let (scale_off, scale_len) = header.range_from_shape(scale_meta)?;
+        let gs_key = format!("{manifest_key}.global_scale");
+        let gs_range = if format == MicrofloatFormat::Nvfp4 {
+            let gs_meta = header.tensors.get(&gs_key).ok_or_else(|| OllamaLoadError::MissingTensor(gs_key.clone()))?;
+            let (gs_off, gs_len) = header.range_from_shape(gs_meta)?;
+            Some((gs_off, gs_len, gs_meta))
+        } else {
+            None
+        };
+
         let mut code_buf = context.create_buffer_cpu_gpu(code_len).map_err(OllamaLoadError::Backend)?;
-        file.read_exact_at(code_buf.as_slice_mut::<u8>(), data_offset + code_meta.data_offsets.0)?;
+        file.read_exact_at(code_buf.as_slice_mut::<u8>(), code_off)?;
         let codes = code_buf.handoff().map_err(OllamaLoadError::Backend)?;
 
-        let scale_len = (scale_meta.data_offsets.1 - scale_meta.data_offsets.0) as usize;
         let mut scale_buf = context.create_buffer_cpu_gpu(scale_len).map_err(OllamaLoadError::Backend)?;
-        file.read_exact_at(scale_buf.as_slice_mut::<u8>(), data_offset + scale_meta.data_offsets.0)?;
+        file.read_exact_at(scale_buf.as_slice_mut::<u8>(), scale_off)?;
         let scales = scale_buf.handoff().map_err(OllamaLoadError::Backend)?;
 
-        let gs_key = format!("{manifest_key}.global_scale");
-        let (global_scale, gs_len) = if format == MicrofloatFormat::Nvfp4 {
-            let gs_meta = tensors
-                .get(&gs_key)
-                .ok_or_else(|| OllamaLoadError::MissingTensor(gs_key.clone()))?;
-            let gs_bytes = (gs_meta.data_offsets.1 - gs_meta.data_offsets.0) as usize;
-            let mut gs_buf = context.create_buffer_cpu_gpu(gs_bytes).map_err(OllamaLoadError::Backend)?;
-            file.read_exact_at(gs_buf.as_slice_mut::<u8>(), data_offset + gs_meta.data_offsets.0)?;
-            (Some(gs_buf.handoff().map_err(OllamaLoadError::Backend)?), gs_bytes)
+        let (global_scale, gs_len) = if let Some((gs_off, gs_bytes, gs_meta)) = gs_range {
+            if matches!(gs_meta.dtype.as_str(), "BF16" | "F16") {
+                // Kernels read an F32 scale: widen half-precision scales on load.
+                let value = read_global_scale_f32(&file, &header, &gs_key, gs_meta)?;
+                let mut gs_buf = context.create_buffer_cpu_gpu(4).map_err(OllamaLoadError::Backend)?;
+                gs_buf.as_slice_mut::<u8>().copy_from_slice(&value.to_le_bytes());
+                (Some(gs_buf.handoff().map_err(OllamaLoadError::Backend)?), 4)
+            } else {
+                let mut gs_buf = context.create_buffer_cpu_gpu(gs_bytes).map_err(OllamaLoadError::Backend)?;
+                file.read_exact_at(gs_buf.as_slice_mut::<u8>(), gs_off)?;
+                (Some(gs_buf.handoff().map_err(OllamaLoadError::Backend)?), gs_bytes)
+            }
         } else {
             (None, 0)
         };
 
+        let total_weight_bytes = code_len
+            .checked_add(scale_len)
+            .and_then(|bytes| bytes.checked_add(gs_len))
+            .ok_or_else(|| shape_err(manifest_key, "total weight bytes overflow".to_owned()))?;
         Ok(LoadedMicrofloatTensor {
             format,
             group_size,
@@ -325,7 +538,7 @@ impl OllamaManifest {
             codes,
             scales,
             global_scale,
-            total_weight_bytes: code_len + scale_len + gs_len,
+            total_weight_bytes,
         })
     }
 
@@ -334,15 +547,16 @@ impl OllamaManifest {
         &self,
         manifest_key: &str,
     ) -> io::Result<(BlobTensorMeta, Vec<u8>)> {
-        let (path, data_offset, _, tensors) = self.read_tensor_header(manifest_key)?;
-        let meta = tensors
+        let header = self.read_blob_header(manifest_key)?;
+        let meta = header
+            .tensors
             .get(manifest_key)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing tensor {manifest_key}")))?
             .clone();
-        let len = (meta.data_offsets.1 - meta.data_offsets.0) as usize;
+        let (offset, len) = header.range_from_shape(&meta)?;
         let mut out = vec![0u8; len];
-        let file = fs::File::open(&path)?;
-        file.read_exact_at(&mut out, data_offset + meta.data_offsets.0)?;
+        let file = fs::File::open(&header.path)?;
+        file.read_exact_at(&mut out, offset)?;
         Ok((meta, out))
     }
 }
@@ -373,36 +587,53 @@ impl OllamaShardedPleTable {
         cache_bytes: usize,
         governor: Option<Arc<MemoryGovernor>>,
     ) -> io::Result<Self> {
-        let mut shards = Vec::with_capacity(num_shards);
+        // Every shard needs its own manifest layers, so never reserve more than the manifest can possibly hold.
+        let mut shards = Vec::with_capacity(num_shards.min(manifest.layer_count()));
         let mut total_mapped_bytes = 0usize;
 
         for s in 0..num_shards {
             let key = format!("{prefix}.shard_{s}.weight");
-            let (path, data_offset, _, tensors) = manifest.read_tensor_header(&key)?;
-            let code_meta = tensors
+            let header = manifest.read_blob_header(&key)?;
+            let code_meta = header
+                .tensors
                 .get(&key)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing {key}")))?;
             let scale_key = format!("{key}.scale");
-            let scale_meta = tensors
+            let scale_meta = header
+                .tensors
                 .get(&scale_key)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing {scale_key}")))?;
             let gs_key = format!("{key}.global_scale");
-            let gs_meta = tensors
+            let gs_meta = header
+                .tensors
                 .get(&gs_key)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing {gs_key}")))?;
 
-            let num_rows = code_meta.shape[0];
-            let code_len = (code_meta.data_offsets.1 - code_meta.data_offsets.0) as usize;
-            let scale_len = (scale_meta.data_offsets.1 - scale_meta.data_offsets.0) as usize;
+            let num_rows = *code_meta.shape.first().ok_or_else(|| invalid_data(format!("{key} has an empty shape")))?;
+            if num_rows == 0 {
+                return Err(invalid_data(format!("{key} has zero rows")));
+            }
+            let scale_rows = scale_meta.shape.first().copied();
+            if scale_rows != Some(num_rows) {
+                return Err(invalid_data(format!("{scale_key} has {scale_rows:?} rows but {key} has {num_rows} rows")));
+            }
+            let (code_off, code_len) = header.range_from_shape(code_meta)?;
+            let (scale_off, scale_len) = header.range_from_shape(scale_meta)?;
+            if code_len == 0 || scale_len == 0 || code_len % num_rows != 0 || scale_len % num_rows != 0 {
+                return Err(invalid_data(format!(
+                    "{key}: {code_len} code bytes / {scale_len} scale bytes are not a non-empty multiple of {num_rows} rows"
+                )));
+            }
 
-            let file = open_random_access(&path)?;
-            let mut gs_bytes = [0u8; 4];
-            file.read_exact_at(&mut gs_bytes, data_offset + gs_meta.data_offsets.0)?;
-            let global_scale = f32::from_le_bytes(gs_bytes);
+            let file = open_random_access(&header.path)?;
+            let global_scale = read_global_scale_f32(&file, &header, &gs_key, gs_meta)?;
 
-            let codes_mmap = MmapRegion::map_random_access(&file, data_offset + code_meta.data_offsets.0, code_len)?;
-            let scales_mmap = MmapRegion::map_random_access(&file, data_offset + scale_meta.data_offsets.0, scale_len)?;
-            total_mapped_bytes += code_len + scale_len;
+            let codes_mmap = MmapRegion::map_random_access(&file, code_off, code_len)?;
+            let scales_mmap = MmapRegion::map_random_access(&file, scale_off, scale_len)?;
+            total_mapped_bytes = total_mapped_bytes
+                .checked_add(code_len)
+                .and_then(|bytes| bytes.checked_add(scale_len))
+                .ok_or_else(|| invalid_data("PLE mapped byte count overflow"))?;
 
             shards.push(MappedPleShard {
                 shard_idx: s,
@@ -445,20 +676,60 @@ impl OllamaShardedPleTable {
         shard_idx: usize,
         row_idx: usize,
     ) -> io::Result<(Vec<u8>, f32)> {
-        let shard = &self.shards[shard_idx];
-        assert!(row_idx < shard.num_rows, "PLE shard row out of range");
+        let shard = self
+            .shards
+            .get(shard_idx)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PLE shard index out of range"))?;
+        if row_idx >= shard.num_rows {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "PLE shard row out of range"));
+        }
         let cache_key = (shard.shard_idx as u64, row_idx as u64);
-        let packed_len = shard.code_row_bytes + shard.scale_row_bytes;
+        let packed_len = shard
+            .code_row_bytes
+            .checked_add(shard.scale_row_bytes)
+            .ok_or_else(|| invalid_data("PLE packed row length overflow"))?;
 
         if let Some(hit) = self.hot_cache.get(cache_key) {
             return Ok((hit.to_vec(), shard.global_scale));
         }
 
         let mut row = vec![0u8; packed_len];
+        // `row_idx < num_rows` and `num_rows * row_bytes` is the mapped length, so these cannot overflow.
         shard.codes_mmap.read_slice(row_idx * shard.code_row_bytes, &mut row[..shard.code_row_bytes])?;
         shard.scales_mmap.read_slice(row_idx * shard.scale_row_bytes, &mut row[shard.code_row_bytes..])?;
         self.hot_cache.insert(cache_key, &row);
         Ok((row, shard.global_scale))
+    }
+
+    /// Checks the translator's declared `[total_rows, row_elems * 2]` byte table against what the shards
+    /// actually hold: total row count and, for every shard, NVFP4 code/scale widths of `row_elems` BF16 values.
+    pub fn validate_layout(
+        &self,
+        total_rows: usize,
+        row_elems: usize,
+    ) -> io::Result<()> {
+        let actual_rows = self
+            .shards
+            .iter()
+            .try_fold(0usize, |rows, shard| rows.checked_add(shard.num_rows))
+            .ok_or_else(|| invalid_data("PLE shard row count overflow"))?;
+        // Exports may pad shards, so more rows than declared is fine; fewer would make declared rows unreadable.
+        if actual_rows < total_rows {
+            return Err(invalid_data(format!(
+                "PLE shards hold only {actual_rows} rows but the model config declares {total_rows}"
+            )));
+        }
+        for shard in &self.shards {
+            if shard.code_row_bytes.checked_mul(2) != Some(row_elems)
+                || shard.scale_row_bytes.checked_mul(16) != Some(row_elems)
+            {
+                return Err(invalid_data(format!(
+                    "PLE shard {} rows are {} code + {} scale bytes, which does not match {row_elems} BF16 values",
+                    shard.shard_idx, shard.code_row_bytes, shard.scale_row_bytes
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn num_rows(&self) -> usize {
@@ -476,7 +747,9 @@ impl OllamaShardedPleTable {
         row_elems: usize,
         dst: &mut [u8],
     ) -> io::Result<()> {
-        assert_eq!(dst.len(), row_elems * 2, "BF16 output slice length mismatch");
+        if row_elems.checked_mul(2) != Some(dst.len()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "BF16 output slice length mismatch"));
+        }
         let global_row = global_row as usize;
         let mut row_offset = 0usize;
         let (shard_idx, row_idx) = self
@@ -494,8 +767,12 @@ impl OllamaShardedPleTable {
             })
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PLE global row out of range"))?;
         let shard = &self.shards[shard_idx];
-        assert_eq!(shard.code_row_bytes * 2, row_elems, "NVFP4 code row width mismatch");
-        assert_eq!(shard.scale_row_bytes * 16, row_elems, "NVFP4 scale row width mismatch");
+        if shard.code_row_bytes.checked_mul(2) != Some(row_elems) {
+            return Err(invalid_data("NVFP4 code row width mismatch"));
+        }
+        if shard.scale_row_bytes.checked_mul(16) != Some(row_elems) {
+            return Err(invalid_data("NVFP4 scale row width mismatch"));
+        }
 
         let (packed, global_scale) = self.lookup_packed_row(shard_idx, row_idx)?;
         let codes = &packed[..shard.code_row_bytes];

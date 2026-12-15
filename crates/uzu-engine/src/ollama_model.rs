@@ -51,7 +51,7 @@ use crate::{
         language_model::{EngineLoadLanguageModelError, LanguageModel},
     },
     safetensors::{ParameterLoader, VirtualParameterProvider, VirtualTensorSource},
-    safetensors_ollama::{OllamaManifest, OllamaShardedPleTable},
+    safetensors_ollama::{OllamaManifest, OllamaShardedPleTable, invalid_data},
     speculators::dflash_tfm::{DFlashTfmSpeculator, DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape},
 };
 
@@ -120,11 +120,22 @@ fn detect_linear_spec(
     let quant_type = meta.get("quant_type").map(String::as_str);
     let default_group_size = if quant_type == Some("nvfp4") { 16 } else { 32 };
     let group_size: u32 = meta.get("group_size").and_then(|s| s.parse().ok()).unwrap_or(default_group_size);
-    let out_dim = *w_meta.shape.first().unwrap_or(&0) as u32;
+    if group_size == 0 {
+        return Err(invalid_data(format!("group_size must be non-zero for {blob_key}")));
+    }
+    let dim = |value: usize| {
+        u32::try_from(value).map_err(|_| invalid_data(format!("dimension {value} of {blob_key} does not fit in u32")))
+    };
+    let unpack = |packed: u32, factor: u32| {
+        packed
+            .checked_mul(factor)
+            .ok_or_else(|| invalid_data(format!("{packed} packed columns of {blob_key} overflow u32")))
+    };
+    let out_dim = dim(*w_meta.shape.first().unwrap_or(&0))?;
 
     match (w_meta.dtype.as_str(), quant_type) {
         ("BF16", None) => {
-            let in_dim = *w_meta.shape.get(1).unwrap_or(&0) as u32;
+            let in_dim = dim(*w_meta.shape.get(1).unwrap_or(&0))?;
             let spec = AnyWeightMatrixSpec::FullPrecisionSpec(FullPrecisionSpec {
                 ty: Default::default(),
                 layout: Layout::OutputInput,
@@ -132,8 +143,8 @@ fn detect_linear_spec(
             Ok((spec, DataType::BF16, out_dim, in_dim))
         },
         ("U32", Some("mxfp8")) => {
-            let packed_in = *w_meta.shape.get(1).unwrap_or(&0) as u32;
-            let in_dim = packed_in * 4;
+            let packed_in = dim(*w_meta.shape.get(1).unwrap_or(&0))?;
+            let in_dim = unpack(packed_in, 4)?;
             let spec = AnyWeightMatrixSpec::MicrofloatSpec(MicrofloatSpec {
                 ty: Default::default(),
                 bits: 8,
@@ -144,8 +155,8 @@ fn detect_linear_spec(
             Ok((spec, DataType::F8E4M3, out_dim, in_dim))
         },
         ("U32", Some("nvfp4")) => {
-            let packed_in = *w_meta.shape.get(1).unwrap_or(&0) as u32;
-            let in_dim = packed_in * 8;
+            let packed_in = dim(*w_meta.shape.get(1).unwrap_or(&0))?;
+            let in_dim = unpack(packed_in, 8)?;
             let spec = AnyWeightMatrixSpec::MicrofloatSpec(MicrofloatSpec {
                 ty: Default::default(),
                 bits: 4,
@@ -539,6 +550,27 @@ fn register_qwen4_nvfp4_experts<B: Backend>(
     );
 }
 
+/// Row width (BF16 values) of the PLE n-gram table: `ple_embed_dim / ((ngram_size - 1) * heads_per_ngram)`.
+fn ple_row_dim(
+    ngram_size: u32,
+    heads_per_ngram: u32,
+    ple_embed_dim: u32,
+) -> std::io::Result<u32> {
+    let num_heads = ngram_size
+        .checked_sub(1)
+        .and_then(|n| n.checked_mul(heads_per_ngram))
+        .filter(|&heads| heads > 0)
+        .ok_or_else(|| {
+        invalid_data(format!(
+            "invalid PLE config: ngram_size={ngram_size}, heads_per_ngram={heads_per_ngram} must give at least one head"
+        ))
+    })?;
+    match ple_embed_dim / num_heads {
+        0 => Err(invalid_data(format!("ple_embed_dim {ple_embed_dim} is smaller than the {num_heads} PLE heads"))),
+        row_dim => Ok(row_dim),
+    }
+}
+
 fn translate_qwen4<B: Backend>(
     manifest: &OllamaManifest,
     cfg_val: &serde_json::Value,
@@ -548,8 +580,27 @@ fn translate_qwen4<B: Backend>(
     let text_val = cfg_val.get("text_config").unwrap_or(cfg_val);
     let hf: HfQwen4TextConfig = serde_json::from_value(text_val.clone())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    assert_eq!(hf.layer_types.len(), hf.num_hidden_layers as usize);
+    if hf.layer_types.len() != hf.num_hidden_layers as usize {
+        return Err(invalid_data(format!(
+            "layer_types has {} entries but num_hidden_layers is {}",
+            hf.layer_types.len(),
+            hf.num_hidden_layers
+        )));
+    }
     let active_layers = hf.layer_types.len();
+
+    // Determine PLE injection layer (`ple_layer_ids` in config is 1-based -> prologue of 0-based layer `id - 1`).
+    let ple_blob_layer = if !hf.ple_layer_ids.is_empty() {
+        hf.ple_layer_ids[0].saturating_sub(1)
+    } else {
+        1
+    };
+    // Validate the PLE (n-gram) geometry before touching any blob.
+    let ple_row_dim = if hf.split_ngram_parts > 0 && (ple_blob_layer as usize) < active_layers {
+        Some(ple_row_dim(hf.ngram_size, hf.heads_per_ngram, hf.ple_embed_dim)?)
+    } else {
+        None
+    };
 
     // Untied embedding: BF16 input table + MXFP8 lm_head (`OutputStackSpec` 1-part).
     provider.insert_metadata(
@@ -588,13 +639,6 @@ fn translate_qwen4<B: Backend>(
         hf.hc_lowrank,
         false,
     )?;
-
-    // Determine PLE injection layer (`ple_layer_ids` in config is 1-based -> prologue of 0-based layer `id - 1`).
-    let ple_blob_layer = if !hf.ple_layer_ids.is_empty() {
-        hf.ple_layer_ids[0].saturating_sub(1)
-    } else {
-        1
-    };
 
     let expert_dense_cfg =
         DenseMLPConfig::unclipped(LinearConfig {}, AnyActivation::SiLU(SiLU::default()), false, false);
@@ -937,11 +981,17 @@ fn translate_qwen4<B: Backend>(
                 .into_boxed_slice();
             let head_vocab_sizes_i64 =
                 read_i64_tensor(manifest, &format!("{ple_h}.ple_embedding.ngram_heads_vocab_sizes"))?;
-            let head_vocab_sizes =
-                head_vocab_sizes_i64.iter().map(|&v| v as u32).collect::<Vec<_>>().into_boxed_slice();
-            let total_rows: u32 = head_vocab_sizes.iter().sum();
-            let num_heads = (hf.ngram_size - 1) * hf.heads_per_ngram;
-            let row_dim = hf.ple_embed_dim / num_heads;
+            let head_vocab_sizes = head_vocab_sizes_i64
+                .iter()
+                .map(|&v| u32::try_from(v).map_err(|_| invalid_data(format!("invalid PLE head vocab size {v}"))))
+                .collect::<std::io::Result<Vec<_>>>()?
+                .into_boxed_slice();
+            let total_rows = head_vocab_sizes
+                .iter()
+                .try_fold(0u32, |total, &v| total.checked_add(v))
+                .ok_or_else(|| invalid_data("PLE head vocab sizes overflow u32"))?;
+            let row_dim = ple_row_dim.ok_or_else(|| invalid_data("PLE geometry was not validated"))?;
+            let row_bytes = row_dim.checked_mul(2).ok_or_else(|| invalid_data("PLE row width overflows u32"))?;
 
             let sharded_ple = Arc::new(OllamaShardedPleTable::open_qwen4_shards(
                 manifest,
@@ -950,6 +1000,8 @@ fn translate_qwen4<B: Backend>(
                 DEFAULT_HOT_ROW_CACHE_BYTES,
                 Some(governor.clone()),
             )?);
+            // The declared `[total_rows, row_dim * 2]` byte table must match what the shards actually hold.
+            sharded_ple.validate_layout(total_rows as usize, row_dim as usize)?;
             let ngram_spec = AnyWeightMatrixSpec::InterleavedRowsSpec(InterleavedRowsSpec {
                 ty: Default::default(),
                 quantization_spec: None,
@@ -964,7 +1016,7 @@ fn translate_qwen4<B: Backend>(
                 VirtualTensorSource::ShardedPle {
                     table: sharded_ple,
                     dtype: DataType::U8,
-                    shape: [total_rows, row_dim * 2].into(),
+                    shape: [total_rows, row_bytes].into(),
                 },
             );
             register_linear(
@@ -1112,8 +1164,16 @@ fn translate_lfm3<B: Backend>(
 ) -> std::io::Result<LanguageModelConfig> {
     let hf: HfLfm3Config =
         serde_json::from_slice(cfg_bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    assert!(hf.tie_word_embeddings, "LFM3 Ollama adapter currently expects tied embeddings");
-    assert_eq!(hf.layer_types.len(), hf.num_hidden_layers as usize);
+    if !hf.tie_word_embeddings {
+        return Err(invalid_data("LFM3 Ollama adapter currently expects tied embeddings"));
+    }
+    if hf.layer_types.len() != hf.num_hidden_layers as usize {
+        return Err(invalid_data(format!(
+            "layer_types has {} entries but num_hidden_layers is {}",
+            hf.layer_types.len(),
+            hf.num_hidden_layers
+        )));
+    }
 
     // Tied embedding `[vocab_size, hidden_size]` (`BF16`, InputOutput layout).
     provider.insert_metadata(
@@ -1739,7 +1799,7 @@ fn translate_ollama_dflash2<B: Backend>(
     let budget = std::env::var("UZU_DFLASH_BUDGET")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .map(|b| b.clamp(2, block_size))
+        .map(|b| clamp_dflash_budget(b, block_size))
         .unwrap_or(default_budget);
     let spec_config = DFlashSpeculatorConfig {
         ty: Default::default(),
@@ -1759,6 +1819,63 @@ fn translate_ollama_dflash2<B: Backend>(
         },
     };
     Ok((spec_config, shape, total_bytes))
+}
+
+enum DrafterFile {
+    /// A JSON Ollama manifest (first non-whitespace byte is `{`).
+    Manifest,
+    /// Anything else; handed to the safetensors loader, which validates it.
+    Safetensors,
+}
+
+/// Decides what a `--drafter` file is from its first bytes, without reading the whole file.
+///
+/// A safetensors file starts with a little-endian `u64` header length followed by a `{...}` JSON header, so
+/// that is recognised first (its length prefix can itself begin with `{`).
+fn classify_drafter_file(path: &Path) -> std::io::Result<DrafterFile> {
+    use std::{io::Read, os::unix::fs::FileExt};
+
+    const MAX_WHITESPACE_SCAN_BYTES: usize = 1024 * 1024;
+
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut prefix = [0u8; 9];
+    if file.read_exact_at(&mut prefix, 0).is_ok() {
+        let header_len = u64::from_le_bytes(prefix[..8].try_into().expect("8 bytes"));
+        if prefix[8] == b'{' && crate::safetensors_ollama::checked_header_data_start(header_len, file_len).is_ok() {
+            return Ok(DrafterFile::Safetensors);
+        }
+    }
+    let mut scanned = 0usize;
+    let mut chunk = [0u8; 4096];
+    while scanned < MAX_WHITESPACE_SCAN_BYTES {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        if let Some(byte) = chunk[..read].iter().find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
+            return Ok(if *byte == b'{' {
+                DrafterFile::Manifest
+            } else {
+                DrafterFile::Safetensors
+            });
+        }
+        scanned += read;
+    }
+    Ok(DrafterFile::Safetensors)
+}
+
+/// Whether a drafter manifest layer is an MTP tensor: `mtp.*`, or the `blk.40` segment (not `blk.400`).
+fn is_mtp_tensor_name(name: &str) -> bool {
+    name.starts_with("mtp.") || name.split('.').zip(name.split('.').skip(1)).any(|(a, b)| a == "blk" && b == "40")
+}
+
+/// Clamps a requested DFlash budget to `[2, block_size]` without panicking when `block_size < 2`.
+fn clamp_dflash_budget(
+    requested: u32,
+    block_size: u32,
+) -> u32 {
+    requested.max(2).min(block_size)
 }
 
 enum DrafterSource {
@@ -1849,7 +1966,9 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
             }
         },
         Some(dpath) => {
-            if let Ok(ext_manifest) = OllamaManifest::open(dpath, None).map(Arc::new) {
+            if let DrafterFile::Manifest = classify_drafter_file(dpath)? {
+                // A JSON manifest that fails to parse is an error; never fall through to the safetensors branch.
+                let ext_manifest = Arc::new(OllamaManifest::open(dpath, None)?);
                 if ext_manifest.blob_path_for("draft/config.json").is_some() {
                     let (spec_cfg, shape, drafter_bytes) =
                         translate_ollama_dflash2(&mut provider, &ext_manifest, true, num_target_layers)?;
@@ -1868,7 +1987,7 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
                     let mut mtp_count = 0usize;
                     let mut mtp_bytes = 0usize;
                     for name in ext_manifest.layer_names() {
-                        if name.starts_with("mtp.") || name.contains("blk.40") {
+                        if is_mtp_tensor_name(name) {
                             mtp_count += 1;
                             if let Some(p) = ext_manifest.blob_path_for(name)
                                 && let Ok(meta) = std::fs::metadata(p)
@@ -2003,13 +2122,14 @@ fn read_ollama_f32_vector(
     key: &str,
 ) -> std::io::Result<Box<[f32]>> {
     use std::os::unix::fs::FileExt;
-    let (path, data_offset, _meta, tensors) = manifest.read_tensor_header(key)?;
-    let t = tensors
+    let header = manifest.read_blob_header(key)?;
+    let t = header
+        .tensors
         .get(key)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing tensor {key}")))?;
-    let byte_len = (t.data_offsets.1 - t.data_offsets.0) as usize;
+    let (offset, byte_len) = header.range_from_shape(t)?;
     let mut bytes = vec![0u8; byte_len];
-    std::fs::File::open(&path)?.read_exact_at(&mut bytes, data_offset + t.data_offsets.0)?;
+    std::fs::File::open(&header.path)?.read_exact_at(&mut bytes, offset)?;
     let out: Vec<f32> = match t.dtype.as_str() {
         "F32" => bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
         "BF16" => bytes.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
@@ -2024,47 +2144,68 @@ fn read_ollama_f32_vector(
     Ok(out.into_boxed_slice())
 }
 
+/// `(rows, FP16 columns)` of a 2-D weight as loaded for the ANE: packed `U32`/mxfp8 tensors hold four FP8
+/// elements per word, so their FP16 width is `u32_cols * 4`; everything else keeps `shape[1]`.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn ollama_fp16_dims(
+    key: &str,
+    dtype: &str,
+    quant_type: &str,
+    shape: &[usize],
+) -> std::io::Result<(usize, usize)> {
+    let &[rows, cols] = shape else {
+        return Err(invalid_data(format!("expected 2D weight for {key}, got shape {shape:?}")));
+    };
+    if dtype == "U32" && quant_type == "mxfp8" {
+        let cols =
+            cols.checked_mul(4).ok_or_else(|| invalid_data(format!("mxfp8 column count overflows for {key}")))?;
+        Ok((rows, cols))
+    } else {
+        Ok((rows, cols))
+    }
+}
+
 #[cfg(all(feature = "ane", target_os = "macos"))]
 fn read_ollama_linear_parts_raw(
     manifest: &OllamaManifest,
     key: &str,
 ) -> std::io::Result<(usize, usize, Vec<half::f16>)> {
     use std::os::unix::fs::FileExt;
-    let (path, data_offset, meta, tensors) = manifest.read_tensor_header(key)?;
-    let t = tensors
+    let header = manifest.read_blob_header(key)?;
+    let t = header
+        .tensors
         .get(key)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing tensor {key}")))?;
-    let file = std::fs::File::open(&path)?;
-    let quant_type = meta.get("quant_type").map(String::as_str).unwrap_or("");
+    let file = std::fs::File::open(&header.path)?;
+    let quant_type = header.metadata.get("quant_type").map(String::as_str).unwrap_or("");
+    let (rows, cols) = ollama_fp16_dims(key, &t.dtype, quant_type, &t.shape)?;
+    let elements =
+        rows.checked_mul(cols).ok_or_else(|| invalid_data(format!("weight element count overflows for {key}")))?;
     if t.dtype == "U32" && quant_type == "mxfp8" {
-        let [rows, u32_cols] = t.shape.as_slice() else {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("expected 2D U32 {key}")));
-        };
-        let rows = *rows;
-        let cols = *u32_cols * 4;
-        let code_bytes_len = (t.data_offsets.1 - t.data_offsets.0) as usize;
+        let (code_off, code_bytes_len) = header.range_from_shape(t)?;
         let mut codes = vec![0u8; code_bytes_len];
-        file.read_exact_at(&mut codes, data_offset + t.data_offsets.0)?;
+        file.read_exact_at(&mut codes, code_off)?;
         let scale_key = format!("{key}.scale");
-        let st = tensors
+        let st = header
+            .tensors
             .get(&scale_key)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing scale {scale_key}")))?;
-        let mut scales = vec![0u8; (st.data_offsets.1 - st.data_offsets.0) as usize];
-        file.read_exact_at(&mut scales, data_offset + st.data_offsets.0)?;
+        let (scale_off, scale_len) = header.range_from_shape(st)?;
+        let mut scales = vec![0u8; scale_len];
+        file.read_exact_at(&mut scales, scale_off)?;
         let surf = crate::backends::ane::lfm3_prefill::mxfp8_to_fp16_iosurface(&codes, &scales, rows, cols)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let mut vals = Vec::with_capacity(rows * cols);
-        surf.read_f16(|s| vals.extend_from_slice(&s[..rows * cols]));
+        let mut vals = Vec::with_capacity(elements);
+        let copied = surf.read_f16(|s| s.get(..elements).map(|prefix| vals.extend_from_slice(prefix)).is_some());
+        if !copied {
+            return Err(invalid_data(format!("ANE surface for {key} is smaller than {elements} FP16 values")));
+        }
         Ok((rows, cols, vals))
     } else {
-        let [rows, cols] = t.shape.as_slice() else {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("expected 2D {key}")));
-        };
-        let rows = *rows;
-        let cols = *cols;
-        let mut bytes = vec![0u8; (t.data_offsets.1 - t.data_offsets.0) as usize];
-        file.read_exact_at(&mut bytes, data_offset + t.data_offsets.0)?;
-        let vals = match t.dtype.as_str() {
+        let (offset, byte_len) = header.range_from_shape(t)?;
+        let mut bytes = vec![0u8; byte_len];
+        file.read_exact_at(&mut bytes, offset)?;
+        let vals: Vec<half::f16> = match t.dtype.as_str() {
             "BF16" => bytes
                 .chunks_exact(2)
                 .map(|c| half::f16::from_f32(half::bf16::from_le_bytes([c[0], c[1]]).to_f32()))
@@ -2081,6 +2222,9 @@ fn read_ollama_linear_parts_raw(
                 ));
             },
         };
+        if vals.len() != elements {
+            return Err(invalid_data(format!("{key} holds {} values but its shape needs {elements}", vals.len())));
+        }
         Ok((rows, cols, vals))
     }
 }
@@ -2105,15 +2249,24 @@ fn load_stacked_fp16_iosurface(
         } else {
             expected_cols = Some(cols);
         }
-        total_rows += rows;
+        total_rows = total_rows.checked_add(rows).ok_or_else(|| invalid_data("ANE weight row count overflow"))?;
         all_vals.extend_from_slice(&vals);
     }
     let cols = expected_cols.unwrap_or(0);
+    let elements = total_rows.checked_mul(cols).ok_or_else(|| invalid_data("ANE weight element count overflow"))?;
+    if elements != all_vals.len() {
+        return Err(invalid_data(format!(
+            "stacked ANE weight has {} values but {total_rows}x{cols} needs {elements}",
+            all_vals.len()
+        )));
+    }
     let surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(total_rows, cols)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    surf.write_f16(|dst| {
-        dst[..all_vals.len()].copy_from_slice(&all_vals);
-    });
+    let written =
+        surf.write_f16(|dst| dst.get_mut(..all_vals.len()).map(|prefix| prefix.copy_from_slice(&all_vals)).is_some());
+    if !written {
+        return Err(invalid_data("ANE surface is smaller than the stacked weight"));
+    }
     Ok(std::sync::Arc::new(surf))
 }
 
@@ -2125,12 +2278,14 @@ fn stacked_fp16_iosurface_bytes(
     let mut total_rows = 0usize;
     let mut expected_cols = None;
     for key in keys {
-        let (_, _, _, tensors) = manifest.read_tensor_header(key)?;
-        let tensor = tensors
+        let header = manifest.read_blob_header(key)?;
+        let tensor = header
+            .tensors
             .get(*key)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing tensor {key}")))?;
-        let rows = *tensor.shape.first().unwrap_or(&0);
-        let cols = *tensor.shape.get(1).unwrap_or(&0);
+        // Same width the real load uses (`read_ollama_linear_parts_raw`), so the governor reservation matches.
+        let quant_type = header.metadata.get("quant_type").map(String::as_str).unwrap_or("");
+        let (rows, cols) = ollama_fp16_dims(key, &tensor.dtype, quant_type, &tensor.shape)?;
         if let Some(expected_cols) = expected_cols
             && expected_cols != cols
         {
@@ -2173,14 +2328,16 @@ fn build_ollama_ane_lfm3(
     };
     let full_rope = hf.rope_parameters.get("full_attention")?;
     let swa_rope = hf.rope_parameters.get("sliding_attention")?;
-    let Ok((embed_path, embed_data_offset, _, embed_tensors)) =
-        manifest.read_tensor_header("model.embed_tokens.weight")
-    else {
+    let Ok(embed_header) = manifest.read_blob_header("model.embed_tokens.weight") else {
         eprintln!("[ane] LFM3 embed_tokens header missing; falling back to Metal");
         return None;
     };
-    let embed_meta = embed_tensors.get("model.embed_tokens.weight")?;
-    let embed_offset = embed_data_offset + embed_meta.data_offsets.0;
+    let embed_meta = embed_header.tensors.get("model.embed_tokens.weight")?;
+    let Ok((embed_offset, _)) = embed_header.range_from_shape(embed_meta) else {
+        eprintln!("[ane] LFM3 embed_tokens data range invalid; falling back to Metal");
+        return None;
+    };
+    let embed_path = embed_header.path.clone();
     let Ok(output_norm) = read_ollama_f32_vector(manifest, "model.embedding_norm.weight") else {
         eprintln!("[ane] LFM3 embedding_norm load failed; falling back to Metal");
         return None;
@@ -2259,6 +2416,13 @@ fn build_ollama_ane_lfm3(
                 // Transpose `[d, kernel_size]` -> `[kernel_size, d]` for contiguous SIMD tap sweeps.
                 let ksz = hf.conv_l_cache as usize;
                 let hd_sz = hf.hidden_size as usize;
+                if hd_sz.checked_mul(ksz).is_none_or(|needed| needed > conv_weights_raw.len()) {
+                    eprintln!(
+                        "[ane] LFM3 conv weight has {} values, fewer than {hd_sz}x{ksz}; falling back to Metal",
+                        conv_weights_raw.len()
+                    );
+                    return None;
+                }
                 let mut conv_weights = vec![0.0f32; conv_weights_raw.len()];
                 for ch in 0..hd_sz {
                     for tap in 0..ksz {

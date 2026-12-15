@@ -132,8 +132,15 @@ fn lookup_rejects_out_of_range_id() {
     let (table, path) = load_table("ngram-table-range");
     std::fs::remove_file(&path).expect("remove safetensors");
 
+    // Out-of-range ids surface as an `Err` from `finish()` rather than a panic.
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| lookup(&[(&table, [NUM_ROWS])])));
-    assert!(result.is_err(), "id equal to the row count must not be read");
+    let lookup_result = result.expect("an out-of-range id must not panic");
+    let error = lookup_result.expect_err("id equal to the row count must not be read");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+    // In-range ids in the same lookup are unaffected by a later lookup failing.
+    assert!(lookup(&[(&table, [NUM_ROWS - 1])]).is_ok());
+    assert!(lookup(&[(&table, [u32::MAX])]).is_err());
 }
 
 #[uzu_test]

@@ -15,3 +15,23 @@ pub fn size_for_shape(
 
     num_rows * padded_bytes_per_row
 }
+
+/// Like [`size_for_shape`], but returns `None` instead of overflowing.
+pub fn checked_size_for_shape(
+    shape: &[u32],
+    data_type: DataType,
+) -> Option<usize> {
+    let Some(last_dim) = shape.last() else {
+        return Some(data_type.size_in_bytes());
+    };
+
+    let bits_per_row = (*last_dim as usize).checked_mul(data_type.size_in_bits())?;
+    let padded_bytes_per_row = bits_per_row.div_ceil(8);
+
+    let mut num_rows = 1usize;
+    for &dim in shape.iter().rev().skip(1) {
+        num_rows = num_rows.checked_mul(dim as usize)?;
+    }
+
+    num_rows.checked_mul(padded_bytes_per_row)
+}
