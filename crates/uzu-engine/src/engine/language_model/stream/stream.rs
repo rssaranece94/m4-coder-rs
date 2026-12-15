@@ -578,6 +578,23 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             return Ok(None);
         }
 
+        if let Err(error) = crate::backends::ane::check_prefill_len(tokens.len(), crate::backends::ane::prefill_max_tokens()) {
+            eprintln!("[ane] lfm3 prefill fallback: ANE evaluation failed ({error})");
+            return Ok(None);
+        }
+
+        let arbiter = self.model.engine.governor().arbiter();
+        if crate::engine::sidecar_routing::choose_sidecar_prefill_device(
+            crate::engine::sidecar_routing::sidecar_routing_mode(),
+            true,
+            arbiter.active_coder_count() > 0,
+        ) == crate::engine::sidecar_routing::PrefillDevice::Metal
+        {
+            arbiter.record_sidecar_prefill_on_metal_by_routing();
+            eprintln!("[ane] lfm3 prefill routed to Metal: GPU idle (auto routing)");
+            return Ok(None);
+        }
+
         let started = std::time::Instant::now();
         let ane_output = match binding.prefill_tokens(&token_ids, Some(self.model.engine.governor().arbiter())) {
             Ok(output) => output,
@@ -586,6 +603,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 return Ok(None);
             },
         };
+        self.model.engine.governor().arbiter().record_sidecar_prefill_on_ane();
         let sequence_length = ane_output.sequence_length;
         if sequence_length != tokens.len() {
             eprintln!(

@@ -12,7 +12,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -809,6 +809,8 @@ struct ArbiterInner {
     waiting_sidecar_count: AtomicUsize,
     active_sidecar_gpu_count: AtomicUsize,
     active_ane_sidecar_count: AtomicUsize,
+    sidecar_prefills_on_ane: AtomicU64,
+    sidecar_prefills_on_metal_by_routing: AtomicU64,
     gate: Mutex<()>,
     condvar: Condvar,
     notify: Notify,
@@ -831,6 +833,8 @@ impl GpuPriorityArbiter {
                 waiting_sidecar_count: AtomicUsize::new(0),
                 active_sidecar_gpu_count: AtomicUsize::new(0),
                 active_ane_sidecar_count: AtomicUsize::new(0),
+                sidecar_prefills_on_ane: AtomicU64::new(0),
+                sidecar_prefills_on_metal_by_routing: AtomicU64::new(0),
                 gate: Mutex::new(()),
                 condvar: Condvar::new(),
                 notify: Notify::new(),
@@ -931,6 +935,26 @@ impl GpuPriorityArbiter {
     /// Returns the number of concurrently running ANE sidecar prefills.
     pub fn active_ane_sidecar_count(&self) -> usize {
         self.inner.active_ane_sidecar_count.load(Ordering::SeqCst)
+    }
+
+    /// Records a sidecar prefill that the routing decision sent to the ANE.
+    pub fn record_sidecar_prefill_on_ane(&self) {
+        self.inner.sidecar_prefills_on_ane.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records an ANE-eligible sidecar prefill that routing sent to Metal instead (GPU idle, auto mode).
+    pub fn record_sidecar_prefill_on_metal_by_routing(&self) {
+        self.inner.sidecar_prefills_on_metal_by_routing.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Total sidecar prefills routed to the ANE since process start.
+    pub fn sidecar_prefills_on_ane(&self) -> u64 {
+        self.inner.sidecar_prefills_on_ane.load(Ordering::Relaxed)
+    }
+
+    /// Total ANE-eligible sidecar prefills routed to Metal by the auto routing policy.
+    pub fn sidecar_prefills_on_metal_by_routing(&self) -> u64 {
+        self.inner.sidecar_prefills_on_metal_by_routing.load(Ordering::Relaxed)
     }
 }
 

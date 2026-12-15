@@ -1640,6 +1640,8 @@ fn gate6c_ane_linear_1x1_microtest() {
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn gate6c_ane_lfm3_parity_and_leak_test() {
+    // Assert ANE use regardless of a developer-exported UZU_SIDECAR_ROUTING.
+    crate::engine::sidecar_routing::set_sidecar_routing_mode(crate::engine::sidecar_routing::SidecarRoutingMode::Static);
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Path::new(LFM3_MANIFEST).exists() {
         skip_or_fail("gate6c", "lfm3 manifest not present");
@@ -1789,6 +1791,8 @@ fn gate6c_ane_lfm3_parity_and_leak_test() {
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
+    // Assert ANE use regardless of a developer-exported UZU_SIDECAR_ROUTING.
+    crate::engine::sidecar_routing::set_sidecar_routing_mode(crate::engine::sidecar_routing::SidecarRoutingMode::Static);
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Path::new(LFM3_MANIFEST).exists() {
         skip_or_fail("gate6c_stream", "LFM3 manifest not present");
@@ -2282,6 +2286,8 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
+    // Assert ANE use regardless of a developer-exported UZU_SIDECAR_ROUTING.
+    crate::engine::sidecar_routing::set_sidecar_routing_mode(crate::engine::sidecar_routing::SidecarRoutingMode::Static);
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !have_local_ollama_models() {
         skip_or_fail("gate6c_concurrent", "Qwen4 or LFM3 manifest missing");

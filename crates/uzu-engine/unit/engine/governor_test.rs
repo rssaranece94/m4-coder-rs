@@ -704,3 +704,17 @@ fn per_engine_env_value_parsing() {
     assert!(parse(Some("true")));
     assert!(parse(Some(" TRUE ")));
 }
+
+#[uzu_test]
+fn sidecar_routing_counters_start_at_zero_and_increment_independently() {
+    let arbiter = GpuPriorityArbiter::new();
+    assert_eq!(arbiter.sidecar_prefills_on_ane(), 0);
+    assert_eq!(arbiter.sidecar_prefills_on_metal_by_routing(), 0);
+    arbiter.record_sidecar_prefill_on_ane();
+    arbiter.record_sidecar_prefill_on_ane();
+    arbiter.record_sidecar_prefill_on_metal_by_routing();
+    assert_eq!(arbiter.sidecar_prefills_on_ane(), 2);
+    assert_eq!(arbiter.sidecar_prefills_on_metal_by_routing(), 1);
+    // Clones share the same counters.
+    assert_eq!(arbiter.clone().sidecar_prefills_on_ane(), 2);
+}
