@@ -1,5 +1,7 @@
+#[cfg(backend = "metal")]
 use std::time::Instant;
 
+#[cfg(backend = "metal")]
 use futures::executor::block_on;
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use uzu_engine_macros::uzu_test;
