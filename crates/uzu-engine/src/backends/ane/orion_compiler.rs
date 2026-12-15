@@ -4,8 +4,8 @@
 //! AppleNeuralEngine's ~119-compilations-per-process limit even across 1,000+ evaluations.
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::{Arc, Condvar, Mutex},
 };
 
 #[cfg(test)]
@@ -156,10 +156,72 @@ fn mil_conv1x1_static(
     )
 }
 
+/// Single-flight keyed cache: at most one thread builds a value per key; concurrent callers wait
+/// and reuse the winner's value (a failed build is retried by the next waiter).
+struct SingleFlight<K, V> {
+    values: Mutex<HashMap<K, V>>,
+    inflight: Mutex<HashSet<K>>,
+    done: Condvar,
+}
+
+impl<K, V> Default for SingleFlight<K, V> {
+    fn default() -> Self {
+        Self {
+            values: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashSet::new()),
+            done: Condvar::new(),
+        }
+    }
+}
+
+/// Removes the key from the in-flight set and wakes waiters, even if the build panics.
+struct InflightGuard<'a, K: Copy + Eq + std::hash::Hash, V> {
+    flight: &'a SingleFlight<K, V>,
+    key: K,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V> Drop for InflightGuard<'_, K, V> {
+    fn drop(&mut self) {
+        self.flight.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        self.flight.done.notify_all();
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: Clone> SingleFlight<K, V> {
+    fn get_or_build<E>(
+        &self,
+        key: K,
+        build: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
+        loop {
+            if let Some(v) = self.values.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                return Ok(v.clone());
+            }
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if inflight.contains(&key) {
+                drop(self.done.wait_while(inflight, |set| set.contains(&key)).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            inflight.insert(key);
+            drop(inflight);
+            let _guard = InflightGuard {
+                flight: self,
+                key,
+            };
+            // Re-check: the previous owner may have inserted between our miss and our claim.
+            if let Some(v) = self.values.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                return Ok(v.clone());
+            }
+            let built = build()?;
+            return Ok(self.values.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(built).clone());
+        }
+    }
+}
+
 /// Thread-safe Orion compiled template cache with bounded total compilation count.
 #[derive(Default)]
 pub struct OrionTemplateCache {
-    models: Mutex<HashMap<OrionTemplateKey, Arc<Mutex<AneCompiledModel>>>>,
+    models: SingleFlight<OrionTemplateKey, Arc<Mutex<AneCompiledModel>>>,
     compile_count: Mutex<usize>,
 }
 
@@ -170,6 +232,18 @@ impl OrionTemplateCache {
 
     pub fn compile_count(&self) -> usize {
         *self.compile_count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get_or_compile_with(
+        &self,
+        key: OrionTemplateKey,
+        compile: impl FnOnce() -> Result<AneCompiledModel, AneError>,
+    ) -> Result<Arc<Mutex<AneCompiledModel>>, AneError> {
+        self.models.get_or_build(key, || {
+            let compiled = Arc::new(Mutex::new(compile()?));
+            *self.compile_count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            Ok(compiled)
+        })
     }
 
     pub fn get_or_compile_linear_1x1(
@@ -183,14 +257,10 @@ impl OrionTemplateCache {
             out_c,
             seq_bucket,
         };
-        if let Some(m) = self.models.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Ok(Arc::clone(m));
-        }
-        let mil = mil_linear_1x1(in_c, out_c, seq_bucket);
-        let compiled = Arc::new(Mutex::new(AneCompiledModel::compile_and_load(&mil, &[])?));
-        let mut map = self.models.lock().unwrap_or_else(|e| e.into_inner());
-        *self.compile_count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        Ok(Arc::clone(map.entry(key).or_insert(compiled)))
+        self.get_or_compile_with(key, || {
+            let mil = mil_linear_1x1(in_c, out_c, seq_bucket);
+            AneCompiledModel::compile_and_load(&mil, &[])
+        })
     }
 
     #[cfg(test)]
@@ -205,14 +275,10 @@ impl OrionTemplateCache {
             hidden_dim,
             seq_bucket,
         };
-        if let Some(m) = self.models.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Ok(Arc::clone(m));
-        }
-        let mil = mil_swiglu_mlp(model_dim, hidden_dim, seq_bucket);
-        let compiled = Arc::new(Mutex::new(AneCompiledModel::compile_and_load(&mil, &[])?));
-        let mut map = self.models.lock().unwrap_or_else(|e| e.into_inner());
-        *self.compile_count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        Ok(Arc::clone(map.entry(key).or_insert(compiled)))
+        self.get_or_compile_with(key, || {
+            let mil = mil_swiglu_mlp(model_dim, hidden_dim, seq_bucket);
+            AneCompiledModel::compile_and_load(&mil, &[])
+        })
     }
 
     #[cfg(test)]
@@ -265,5 +331,45 @@ impl OrionTemplateCache {
         let model = self.get_or_compile_swiglu_mlp(model_dim, hidden_dim, seq_bucket)?;
         let guard = model.lock().unwrap_or_else(|e| e.into_inner());
         guard.evaluate(&[x, w_up, w_gate, w_down], &[y])
+    }
+}
+
+#[cfg(test)]
+mod single_flight_tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use super::*;
+
+    #[uzu_engine_macros::uzu_test]
+    fn concurrent_misses_build_once_and_share_value() {
+        let flight: SingleFlight<u32, Arc<usize>> = SingleFlight::default();
+        let builds = AtomicUsize::new(0);
+        let results: Vec<Arc<usize>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        flight
+                            .get_or_build(7, || {
+                                std::thread::sleep(Duration::from_millis(50));
+                                Ok::<_, ()>(Arc::new(builds.fetch_add(1, Ordering::SeqCst)))
+                            })
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "key must be built exactly once");
+        assert!(results.iter().all(|r| Arc::ptr_eq(r, &results[0])));
+    }
+
+    #[uzu_engine_macros::uzu_test]
+    fn failed_build_is_retried_by_next_caller() {
+        let flight: SingleFlight<u32, Arc<usize>> = SingleFlight::default();
+        assert!(flight.get_or_build(1, || Err::<Arc<usize>, _>("boom")).is_err());
+        assert_eq!(*flight.get_or_build(1, || Ok::<_, &str>(Arc::new(5))).unwrap(), 5);
     }
 }

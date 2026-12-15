@@ -161,6 +161,19 @@ impl UzuLlmBackend {
         shared_engine::<B>().await
     }
 
+    /// Releases the process-wide shared engines so their models (and any ANE bundles they own) drop
+    /// deterministically. Statics are never dropped by Rust, so call `UzuLlmBackend::shutdown_shared_engines()` on shutdown,
+    /// after dropping every session. Engines still referenced elsewhere are freed when the last `Arc` drops.
+    /// Returns the number of engine slots cleared. Later `shared_engine` calls create fresh engines.
+    pub fn shutdown_shared_engines() -> usize {
+        // Take the entries out so engines drop after the lock is released (drop may be slow / re-enter).
+        let drained = SHARED_ENGINES.get().map(|map| std::mem::take(&mut *map.lock())).unwrap_or_default();
+        let cleared = drained.len();
+        drop(drained);
+        tracing::info!(engines = cleared, "shared engines released");
+        cleared
+    }
+
     /// Returns the active [`MemoryGovernor`] shared across co-resident backend instances.
     pub async fn shared_governor() -> Result<Arc<uzu_engine::engine::governor::MemoryGovernor>, BackendError> {
         select_backend(SharedGovernorSelection, BackendError::from("Unable to open any backend")).await
@@ -264,6 +277,9 @@ impl DecisionBackend for UzuLlmBackend {
 mod tests {
     use super::*;
 
+    /// Serializes tests that touch the process-global `SHARED_ENGINES`.
+    static SHARED_ENGINES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     struct SharedEnginePtrsSelection;
 
     impl BackendSelection for SharedEnginePtrsSelection {
@@ -281,11 +297,41 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn shared_engine_reuses_same_engine_and_governor() {
+        let _serial = SHARED_ENGINES_TEST_LOCK.lock().await;
         let ((e1, g1), (e2, g2)) =
             select_backend(SharedEnginePtrsSelection, BackendError::from("Unable to open any backend"))
                 .await
                 .expect("shared engine selection failed");
         assert_eq!(e1, e2, "expected shared_engine calls to return the same Arc<Engine<B>>");
         assert_eq!(g1, g2, "expected shared_engine calls to share the same MemoryGovernor");
+    }
+
+    struct ShutdownProbe;
+
+    impl BackendSelection for ShutdownProbe {
+        type Output = (std::sync::Weak<dyn Any + Send + Sync>, usize, usize);
+        type Error = BackendError;
+
+        async fn select<B: Backend>(self) -> Result<Self::Output, Self::Error> {
+            let first = shared_engine::<B>().await?;
+            let weak_typed = Arc::downgrade(&first);
+            let weak: std::sync::Weak<dyn Any + Send + Sync> = weak_typed;
+            let first_ptr = Arc::as_ptr(&first) as usize;
+            drop(first);
+            UzuLlmBackend::shutdown_shared_engines();
+            let upgraded = weak.upgrade().is_some();
+            let second = shared_engine::<B>().await?;
+            Ok((weak, usize::from(upgraded), (Arc::as_ptr(&second) as usize != first_ptr) as usize))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_shared_engines_drops_engine_and_allows_fresh_one() {
+        let _serial = SHARED_ENGINES_TEST_LOCK.lock().await;
+        let (_weak, upgraded, fresh) = select_backend(ShutdownProbe, BackendError::from("Unable to open any backend"))
+            .await
+            .expect("shutdown probe failed");
+        assert_eq!(upgraded, 0, "engine must be dropped after shutdown_shared_engines");
+        assert_eq!(fresh, 1, "a new shared_engine call must build a fresh engine");
     }
 }

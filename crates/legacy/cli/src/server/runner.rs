@@ -81,6 +81,9 @@ pub async fn run_server(
     };
     log::init(tracing::Level::INFO, file_logger.clone(), tracing::Level::DEBUG)?;
 
+    // Releases shared engines on every exit path (early `?` returns included); idempotent.
+    let _shutdown_guard = SharedEnginesShutdownGuard;
+
     let engine_config = EngineConfig::from_env().with_measure_energy(measure_energy);
     let engine = Engine::new(engine_config).await.context("Failed to create engine")?;
 
@@ -317,11 +320,33 @@ pub async fn run_server(
         details = details,
     );
 
-    if let Err(error) = rocket.launch().await {
+    // Keep the launch result so the shutdown below runs on both the Ok and Err paths.
+    let launch_result = rocket.launch().await;
+
+    // Deterministic teardown: statics are never dropped by Rust, so release everything that holds
+    // models explicitly. Order: Rocket (and its managed ChatState sessions), local engine, shared engines.
+    let launch_result = launch_result.map(drop);
+    drop(engine);
+    let released = uzu::engine::bridge::UzuLlmBackend::shutdown_shared_engines();
+    tracing::info!(
+        shared_engines = released,
+        ok = launch_result.is_ok(),
+        "server shutdown complete: sessions and engines released"
+    );
+
+    if let Err(error) = launch_result {
         bail!("Server error: {error}");
     }
 
     Ok(())
+}
+
+struct SharedEnginesShutdownGuard;
+
+impl Drop for SharedEnginesShutdownGuard {
+    fn drop(&mut self) {
+        uzu::engine::bridge::UzuLlmBackend::shutdown_shared_engines();
+    }
 }
 
 /// The model's architectural context length, when its metadata is available locally.
