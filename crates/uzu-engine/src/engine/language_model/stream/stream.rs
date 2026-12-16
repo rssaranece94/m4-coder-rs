@@ -864,9 +864,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         self.metrics.num_tokens_proposed += 1;
         let pending = command_buffer.end_encoding().submit();
         eprintln!(
-            "[ane] lfm3 prefill: {} tokens on ANE ({:.1} ms)",
+            "[ane] lfm3 prefill: {} tokens on ANE ({:.1} ms) {}",
             sequence_length,
-            started.elapsed().as_secs_f64() * 1000.0
+            started.elapsed().as_secs_f64() * 1000.0,
+            ane_output.timings.summary()
         );
 
         Ok(Some(GenerationJob::Pending {

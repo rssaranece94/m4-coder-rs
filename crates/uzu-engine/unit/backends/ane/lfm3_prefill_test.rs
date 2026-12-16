@@ -425,3 +425,116 @@ fn linear_surfaces_are_padded_to_the_row_alignment_and_zeroed() {
     })
     .unwrap();
 }
+
+// ---- prefill timing breakdown ----------------------------------------------------------------------
+
+#[uzu_test]
+fn prefill_timings_accumulate_and_format() {
+    use std::time::Duration;
+
+    let ms = Duration::from_millis;
+    let timings = AnePrefillTimings {
+        total: ms(100),
+        ane: ms(30),
+        io: ms(10),
+    };
+    assert_eq!(timings.cpu(), ms(60));
+    assert!((timings.ane_share_percent() - 30.0).abs() < 1e-9);
+    assert_eq!(timings.summary(), "ane=30.0ms cpu=60.0ms io=10.0ms ane_share=30%");
+
+    // `ane + io` can never push the derived CPU share below zero, and an empty prefill has no share.
+    let skewed = AnePrefillTimings {
+        total: ms(10),
+        ane: ms(8),
+        io: ms(5),
+    };
+    assert_eq!(skewed.cpu(), Duration::ZERO);
+    assert_eq!(AnePrefillTimings::default().ane_share_percent(), 0.0);
+
+    // `timed` adds to the slot rather than overwriting it, and returns the closure's value.
+    let mut slot = Duration::ZERO;
+    assert_eq!(timed(&mut slot, || 7), 7);
+    let first = slot;
+    timed(&mut slot, || std::thread::sleep(ms(2)));
+    assert!(slot >= first + ms(2));
+}
+
+fn synthetic_layer(
+    d: usize,
+    hid: usize,
+    attention: bool,
+    seed: &mut u64,
+) -> AneLfm3LayerWeights {
+    let conv_weights: Box<[f32]> = (0..3 * d).map(|_| (lcg(seed) + 1.0) * 0.1).collect();
+    let mut weights = |rows: usize, cols: usize| {
+        let w: Vec<bf16> = (0..rows * cols).map(|_| bf16::from_f32((lcg(seed) + 1.0) * 0.02)).collect();
+        bf16_to_fp16_iosurface(&w, rows, cols).unwrap()
+    };
+    let mixer = if attention {
+        let (nh, nkv, hd) = (4u32, 2u32, (d / 4) as u32);
+        AneLfm3MixerWeights::Attention {
+            qkvg_proj_w: weights(((nh + 2 * nkv) * hd + nh) as usize, d),
+            out_proj_w: weights(d, d),
+            q_norm: vec![1.0; hd as usize].into(),
+            k_norm: vec![1.0; hd as usize].into(),
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            rope_dim: hd,
+            rope_base: 10000.0,
+            sliding_window: None,
+        }
+    } else {
+        AneLfm3MixerWeights::ShortConv {
+            in_proj_w: weights(3 * d, d),
+            out_proj_w: weights(d, d),
+            conv_weights,
+            kernel_size: 3,
+        }
+    };
+    AneLfm3LayerWeights {
+        mixer_norm: vec![1.0; d].into(),
+        mixer_post_norm: None,
+        mlp_norm: vec![1.0; d].into(),
+        mlp_post_norm: None,
+        mixer,
+        w_up: weights(hid, d),
+        w_gate: weights(hid, d),
+        w_down: weights(d, hid),
+    }
+}
+
+/// Real-ANE prefill on a small synthetic model (skipped where ANE is unavailable): the breakdown must be
+/// self-consistent, and the numbers are printed for `--nocapture` runs.
+#[uzu_test]
+fn ane_prefill_reports_timing_breakdown() {
+    use crate::engine::governor::MemoryGovernorConfig;
+
+    if !crate::backends::ane::is_available() {
+        return;
+    }
+    let (d, hid, seq) = (512usize, 1024usize, 300usize);
+    let mut seed = 11u64;
+    let layers = vec![
+        synthetic_layer(d, hid, false, &mut seed),
+        synthetic_layer(d, hid, true, &mut seed),
+        synthetic_layer(d, hid, false, &mut seed),
+        synthetic_layer(d, hid, true, &mut seed),
+    ];
+    let governor = MemoryGovernor::new(MemoryGovernorConfig::with_wired_limit_bytes(256 * 1024 * 1024));
+    let pool = AneLfm3WeightPool::reserve(&governor, 64 * 1024 * 1024).unwrap();
+    let coprocessor = AneLfm3Coprocessor::new(d as u32, hid as u32, 1e-5, layers, vec![1.0; d].into(), pool).unwrap();
+    coprocessor.warmup_buckets().unwrap();
+
+    let embeddings: Vec<f32> = (0..seq * d).map(|_| (lcg(&mut seed) + 1.0) * 0.1).collect();
+    let output = coprocessor.prefill_embeddings(&embeddings, seq as u32, None).unwrap();
+    let t = output.timings;
+    println!("[ane] synthetic prefill: {seq} tokens, {}", t.summary());
+
+    assert!(t.total > std::time::Duration::ZERO);
+    assert!(t.ane > std::time::Duration::ZERO, "every layer evaluates on the ANE");
+    assert!(t.io > std::time::Duration::ZERO, "every ANE call is bracketed by surface copies");
+    assert!(t.ane + t.io <= t.total, "timed phases cannot exceed the wall clock");
+    assert_eq!(t.cpu() + t.ane + t.io, t.total);
+    assert!((0.0..=100.0).contains(&t.ane_share_percent()));
+}
