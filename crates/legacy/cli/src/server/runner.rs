@@ -121,13 +121,11 @@ pub async fn run_server(
         set_sidecar_routing_mode(mode);
     }
     let effective_routing = sidecar_routing_mode();
-    tracing::info!(mode = effective_routing.as_str(), "sidecar prefill routing");
     // Also before any model is created. An explicit flag overrides UZU_PROMPT_LOOKUP (tuning stays env-driven).
     let lookup_config = apply_prompt_lookup_flag(prompt_lookup, prompt_lookup_config());
     set_prompt_lookup_config(lookup_config);
-    tracing::info!("{}", lookup_config.describe());
-    if let Some(warning) = prompt_lookup_warning(&lookup_config, drafter_model.is_some()) {
-        tracing::warn!("{warning}");
+    let lookup_warning = prompt_lookup_warning(&lookup_config, drafter_model.is_some());
+    if let Some(warning) = &lookup_warning {
         eprintln!("warning: {warning}");
     }
     let HardeningOptions {
@@ -139,9 +137,6 @@ pub async fn run_server(
     } = hardening;
     // Read by the tool-call parser while it builds messages; set before any request runs.
     hanashi::chat::hanashi::messages::streamed::set_tool_call_recovery(tool_call_recovery);
-    if tool_call_recovery {
-        tracing::info!("tool call recovery enabled");
-    }
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -154,6 +149,15 @@ pub async fn run_server(
         None
     };
     log::init(tracing::Level::INFO, file_logger.clone(), tracing::Level::DEBUG)?;
+    // Logged only now: events emitted before log::init are dropped.
+    tracing::info!(mode = effective_routing.as_str(), "sidecar prefill routing");
+    tracing::info!("{}", lookup_config.describe());
+    if let Some(warning) = &lookup_warning {
+        tracing::warn!("{warning}");
+    }
+    if tool_call_recovery {
+        tracing::info!("tool call recovery enabled");
+    }
 
     // Releases shared engines on every exit path (early `?` returns included); idempotent.
     let _shutdown_guard = SharedEnginesShutdownGuard;
