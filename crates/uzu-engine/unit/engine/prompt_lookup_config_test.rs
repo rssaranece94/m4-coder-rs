@@ -1,6 +1,9 @@
 use uzu_engine_macros::uzu_test;
 
-use super::{PromptLookupConfig, parse_prompt_lookup_config, prompt_lookup_config, set_prompt_lookup_config};
+use super::{
+    DeepVerifyConfig, PromptLookupConfig, deep_verify_config, parse_deep_verify_config, parse_prompt_lookup_config,
+    prompt_lookup_config, set_deep_verify_config, set_prompt_lookup_config,
+};
 
 #[uzu_test]
 fn parser_defaults_are_off_and_silent() {
@@ -75,4 +78,72 @@ fn setter_roundtrips_and_sanitizes() {
     assert_eq!((clamped.min_ngram, clamped.max_ngram, clamped.min_draft_tokens, clamped.min_match), (1, 1, 1, 1));
     set_prompt_lookup_config(previous);
     assert_eq!(prompt_lookup_config(), previous);
+}
+
+#[uzu_test]
+fn deep_verify_is_off_when_unset_or_blank() {
+    assert_eq!(parse_deep_verify_config(None, None), (None, vec![]));
+    assert_eq!(parse_deep_verify_config(Some("  "), Some("12")), (None, vec![]));
+}
+
+#[uzu_test]
+fn deep_verify_accepts_four_to_seven_with_default_min_match() {
+    for value in 4..=7usize {
+        let (config, warnings) = parse_deep_verify_config(Some(&format!(" {value} ")), None);
+        assert!(warnings.is_empty());
+        assert_eq!(
+            config,
+            Some(DeepVerifyConfig {
+                max_draft: value,
+                min_match: 8
+            })
+        );
+    }
+    let (config, warnings) = parse_deep_verify_config(Some("5"), Some("6"));
+    assert!(warnings.is_empty());
+    assert_eq!(
+        config,
+        Some(DeepVerifyConfig {
+            max_draft: 5,
+            min_match: 6
+        })
+    );
+}
+
+#[uzu_test]
+fn deep_verify_invalid_values_are_ignored_with_one_warning() {
+    for bad in ["3", "8", "0", "-1", "abc", "4.5", "99999999999999999999"] {
+        let (config, warnings) = parse_deep_verify_config(Some(bad), Some("6"));
+        assert_eq!(config, None, "{bad}");
+        assert_eq!(warnings.len(), 1, "{bad}");
+        assert!(warnings[0].contains("UZU_LOOKUP_DEEP_VERIFY"), "{bad}");
+    }
+    // A bad min-match keeps the flag on with the default threshold, warning once.
+    for bad in ["0", "x", "99999"] {
+        let (config, warnings) = parse_deep_verify_config(Some("6"), Some(bad));
+        assert_eq!(
+            config,
+            Some(DeepVerifyConfig {
+                max_draft: 6,
+                min_match: 8
+            }),
+            "{bad}"
+        );
+        assert_eq!(warnings.len(), 1, "{bad}");
+        assert!(warnings[0].contains("UZU_LOOKUP_DEEP_MIN_MATCH"), "{bad}");
+    }
+}
+
+#[uzu_test]
+fn deep_verify_setter_wins_and_round_trips() {
+    let before = deep_verify_config();
+    let on = DeepVerifyConfig {
+        max_draft: 7,
+        min_match: 300,
+    };
+    set_deep_verify_config(Some(on));
+    assert_eq!(deep_verify_config(), Some(on));
+    set_deep_verify_config(None);
+    assert_eq!(deep_verify_config(), None);
+    set_deep_verify_config(before);
 }

@@ -18,8 +18,9 @@ use std::{
 };
 
 use crate::{
-    backends::common::gpu_types::trie::TrieNode, encodable_block::sampling::PRng,
-    engine::prompt_lookup_config::PromptLookupConfig,
+    backends::common::gpu_types::trie::TrieNode,
+    encodable_block::sampling::PRng,
+    engine::prompt_lookup_config::{DeepVerifyConfig, PromptLookupConfig},
 };
 
 const NONE: u32 = u32::MAX;
@@ -388,6 +389,108 @@ pub fn build_chain(
         }
     }
     (nodes, token_ids, seeds)
+}
+
+/// Decides the final draft chain for a lookup pass from a draft proposed with `max_draft = ask_max` (see
+/// [`deep_ask_max`]). Returns `true` when the pass is "deep" (the chain is longer than `normal_max` draft tokens);
+/// returns `None` when there is no usable draft.
+///
+/// Without `deep`, or when the suffix match is shorter than `deep.min_match`, the draft is cut to `normal_max`,
+/// which is exactly what `PromptLookup::propose_match(.., normal_max)` would have returned (the candidate filter and
+/// the draft slice only depend on `max_draft` through `min(.., max_draft)`), so the flag cannot change shallow passes.
+pub fn plan_lookup_draft(
+    draft: &mut Vec<u64>,
+    match_len: usize,
+    normal_max: usize,
+    min_draft_tokens: usize,
+    deep: Option<&DeepVerifyConfig>,
+) -> Option<bool> {
+    let go_deep = deep.is_some_and(|deep| match_len >= deep.min_match) && draft.len() > normal_max;
+    if !go_deep {
+        draft.truncate(normal_max);
+        if normal_max < min_draft_tokens || draft.len() < min_draft_tokens {
+            return None;
+        }
+    }
+    Some(go_deep)
+}
+
+/// The `max_draft` to ask [`PromptLookup::propose_match`] for: the normal limit, or the deep limit (bounded by the
+/// context left: the chain, root included, must fit) when that is larger.
+pub fn deep_ask_max(
+    normal_max: usize,
+    deep: Option<&DeepVerifyConfig>,
+    remaining_context: Option<u32>,
+) -> usize {
+    let Some(deep) = deep else {
+        return normal_max;
+    };
+    let fits = remaining_context.map_or(usize::MAX, |remaining| (remaining as usize).saturating_sub(1));
+    normal_max.max(deep.max_draft.min(fits))
+}
+
+/// Number of buckets in [`LookupStats::accepted_run_histogram`]: runs `0..=7`, then `8+`.
+pub const LOOKUP_RUN_BUCKETS: usize = 9;
+
+/// Per-request prompt-lookup counters, kept next to the engine's shared `TokenStreamMetrics` (whose fields are part
+/// of the public stats contract) so measuring deep verify does not change that contract.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LookupStats {
+    pub passes: u32,
+    pub deep_passes: u32,
+    pub proposed: u32,
+    pub accepted: u32,
+    pub deep_proposed: u32,
+    pub deep_accepted: u32,
+    /// `accepted_run_histogram[n]` = lookup passes that accepted `n` draft tokens (the last bucket is `n >= 8`).
+    pub accepted_run_histogram: [u32; LOOKUP_RUN_BUCKETS],
+}
+
+impl LookupStats {
+    /// Records one resolved lookup pass that proposed `proposed` draft tokens and accepted `accepted` of them.
+    pub fn record(
+        &mut self,
+        proposed: usize,
+        accepted: usize,
+        deep: bool,
+    ) {
+        self.passes += 1;
+        self.proposed += proposed as u32;
+        self.accepted += accepted as u32;
+        if deep {
+            self.deep_passes += 1;
+            self.deep_proposed += proposed as u32;
+            self.deep_accepted += accepted as u32;
+        }
+        self.accepted_run_histogram[accepted.min(LOOKUP_RUN_BUCKETS - 1)] += 1;
+    }
+
+    /// Mean accepted draft tokens per lookup pass (0 without passes).
+    pub fn mean_accepted_run(&self) -> f64 {
+        if self.passes == 0 {
+            0.0
+        } else {
+            f64::from(self.accepted) / f64::from(self.passes)
+        }
+    }
+
+    /// One log line, `None` when no lookup pass ran.
+    pub fn summary(&self) -> Option<String> {
+        if self.passes == 0 {
+            return None;
+        }
+        let histogram = self.accepted_run_histogram.iter().map(|count| count.to_string()).collect::<Vec<_>>().join(",");
+        Some(format!(
+            "lookup passes={} accepted={}/{} mean_run={:.2} deep_passes={} deep_accepted={}/{} run_histogram[0..=8+]=[{histogram}]",
+            self.passes,
+            self.accepted,
+            self.proposed,
+            self.mean_accepted_run(),
+            self.deep_passes,
+            self.deep_accepted,
+            self.deep_proposed,
+        ))
+    }
 }
 
 #[cfg(test)]

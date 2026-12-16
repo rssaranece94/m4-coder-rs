@@ -213,6 +213,110 @@ pub fn prompt_lookup_config() -> PromptLookupConfig {
     }
 }
 
+// ---- deep verify (opt-in experiment) ---------------------------------------------------------------------------
+
+/// `UZU_LOOKUP_DEEP_VERIFY=<max_draft>`: for prompt-lookup passes with a long suffix match, let the draft chain be up
+/// to `max_draft` tokens (verify batch of `max_draft + 1` rows) instead of `budget - 1`. Valid `4..=7`; unset or
+/// invalid (warned once) leaves the lookup behaviour exactly as it is without the flag.
+pub const LOOKUP_DEEP_VERIFY_ENV: &str = "UZU_LOOKUP_DEEP_VERIFY";
+/// Minimum suffix match length for a pass to go deep (default [`DEFAULT_DEEP_MIN_MATCH`]). The match length is capped
+/// at `UZU_PROMPT_LOOKUP_MAX_NGRAM` (default 8), so a larger value than that never fires.
+pub const LOOKUP_DEEP_MIN_MATCH_ENV: &str = "UZU_LOOKUP_DEEP_MIN_MATCH";
+pub const DEEP_VERIFY_MIN_DRAFT: usize = 4;
+pub const DEEP_VERIFY_MAX_DRAFT: usize = 7;
+pub const DEFAULT_DEEP_MIN_MATCH: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeepVerifyConfig {
+    /// Longest lookup draft (excluding the root) on a deep pass, in `DEEP_VERIFY_MIN_DRAFT..=DEEP_VERIFY_MAX_DRAFT`.
+    pub max_draft: usize,
+    /// Suffix match length from which a lookup pass may go deep.
+    pub min_match: usize,
+}
+
+/// Pure parser over the raw environment values (`None` = unset). `None` result = flag off. Invalid values of the
+/// flag itself turn it off with one warning; an invalid min-match falls back to the default with one warning.
+pub fn parse_deep_verify_config(
+    max_draft: Option<&str>,
+    min_match: Option<&str>,
+) -> (Option<DeepVerifyConfig>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let Some(raw) = max_draft.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, warnings);
+    };
+    let max_draft = match raw.parse::<usize>() {
+        Ok(value) if (DEEP_VERIFY_MIN_DRAFT..=DEEP_VERIFY_MAX_DRAFT).contains(&value) => value,
+        _ => {
+            warnings.push(format!(
+                "[prompt-lookup] ignoring invalid {LOOKUP_DEEP_VERIFY_ENV}={raw:?} (expected an integer in \
+                 {DEEP_VERIFY_MIN_DRAFT}..={DEEP_VERIFY_MAX_DRAFT}); deep verify disabled"
+            ));
+            return (None, warnings);
+        },
+    };
+    let min_match = match min_match.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_DEEP_MIN_MATCH,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if (1..=MAX_CONFIG_VALUE).contains(&value) => value,
+            _ => {
+                warnings.push(format!(
+                    "[prompt-lookup] ignoring invalid {LOOKUP_DEEP_MIN_MATCH_ENV}={raw:?} (expected an integer in \
+                     1..={MAX_CONFIG_VALUE}); using {DEFAULT_DEEP_MIN_MATCH}"
+                ));
+                DEFAULT_DEEP_MIN_MATCH
+            },
+        },
+    };
+    (
+        Some(DeepVerifyConfig {
+            max_draft,
+            min_match,
+        }),
+        warnings,
+    )
+}
+
+// Packed state: 0 = unset, else bit 0 = initialised, bits 8..16 = max_draft (0 = off), bits 16..48 = min_match.
+static DEEP_CONFIG: AtomicU64 = AtomicU64::new(0);
+
+fn pack_deep(config: Option<DeepVerifyConfig>) -> u64 {
+    INITIALISED_BIT | config.map_or(0, |config| ((config.max_draft as u64) << 8) | ((config.min_match as u64) << 16))
+}
+
+fn unpack_deep(bits: u64) -> Option<DeepVerifyConfig> {
+    let max_draft = ((bits >> 8) & 0xff) as usize;
+    (max_draft != 0).then_some(DeepVerifyConfig {
+        max_draft,
+        min_match: ((bits >> 16) & 0xffff_ffff) as usize,
+    })
+}
+
+/// Sets the process-wide deep-verify configuration, overriding the environment. `None` turns it off.
+pub fn set_deep_verify_config(config: Option<DeepVerifyConfig>) {
+    DEEP_CONFIG.store(pack_deep(config), Ordering::SeqCst);
+}
+
+/// Effective process-wide deep-verify configuration. Until [`set_deep_verify_config`] is called it is read once from
+/// the `UZU_LOOKUP_DEEP_*` environment (invalid values warn once).
+pub fn deep_verify_config() -> Option<DeepVerifyConfig> {
+    let bits = DEEP_CONFIG.load(Ordering::SeqCst);
+    if bits != 0 {
+        return unpack_deep(bits);
+    }
+    let var = |name: &str| std::env::var(name).ok();
+    let (config, warnings) =
+        parse_deep_verify_config(var(LOOKUP_DEEP_VERIFY_ENV).as_deref(), var(LOOKUP_DEEP_MIN_MATCH_ENV).as_deref());
+    match DEEP_CONFIG.compare_exchange(0, pack_deep(config), Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => {
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+            config
+        },
+        Err(current) => unpack_deep(current),
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../unit/engine/prompt_lookup_config_test.rs"]
 mod tests;

@@ -3,14 +3,15 @@ use std::{mem::size_of, time::Instant};
 use futures::executor::block_on;
 use uzu_engine_macros::uzu_test;
 
-use super::{LookupGate, PromptLookup, build_chain};
+use super::{LookupGate, LookupStats, PromptLookup, build_chain, deep_ask_max, plan_lookup_draft};
 use crate::{
     backends::common::{
         Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
         gpu_types::trie::TrieNode, kernel::LinearizeChainKernel,
     },
-    engine::prompt_lookup_config::PromptLookupConfig,
+    engine::prompt_lookup_config::{DeepVerifyConfig, PromptLookupConfig},
     tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_backend},
+    trie,
 };
 
 fn config(
@@ -379,4 +380,175 @@ fn gate_without_dflash_samples_does_not_block_lookup() {
         gate.observe_lookup(1);
     }
     assert!(gate.should_use(5, 4));
+}
+
+// ---- deep verify (UZU_LOOKUP_DEEP_VERIFY) ------------------------------------------------------------------------
+
+const DEEP: DeepVerifyConfig = DeepVerifyConfig {
+    max_draft: 7,
+    min_match: 8,
+};
+
+#[uzu_test]
+fn flag_off_plan_is_the_plain_truncation() {
+    // draft asked with the normal limit only: untouched, never deep
+    let mut draft = vec![1, 2, 3];
+    assert_eq!(plan_lookup_draft(&mut draft, 8, 3, 3, None), Some(false));
+    assert_eq!(draft, [1, 2, 3]);
+    // fewer than `min_draft_tokens`, or a normal limit below it: no draft (as `propose_match` says)
+    let mut short = vec![1, 2];
+    assert_eq!(plan_lookup_draft(&mut short, 8, 3, 3, None), None);
+    let mut tiny_budget = vec![1, 2, 3];
+    assert_eq!(plan_lookup_draft(&mut tiny_budget, 8, 2, 3, None), None);
+    assert_eq!(deep_ask_max(3, None, Some(1000)), 3);
+}
+
+#[uzu_test]
+fn deep_plan_keeps_long_drafts_only_for_long_matches() {
+    let long: Vec<u64> = (1..=7).collect();
+    // long match: the whole chain, flagged deep
+    let mut draft = long.clone();
+    assert_eq!(plan_lookup_draft(&mut draft, 8, 3, 3, Some(&DEEP)), Some(true));
+    assert_eq!(draft, long);
+    // match one short of the threshold: cut back to the normal limit, exactly like flag off
+    let mut draft = long.clone();
+    assert_eq!(plan_lookup_draft(&mut draft, 7, 3, 3, Some(&DEEP)), Some(false));
+    assert_eq!(draft, [1, 2, 3]);
+    // long match but the draft is not longer than the normal limit: not a deep pass
+    let mut draft = vec![1, 2, 3];
+    assert_eq!(plan_lookup_draft(&mut draft, 8, 3, 3, Some(&DEEP)), Some(false));
+}
+
+#[uzu_test]
+fn deep_ask_limit_respects_the_context_left() {
+    assert_eq!(deep_ask_max(3, Some(&DEEP), None), 7);
+    assert_eq!(deep_ask_max(3, Some(&DEEP), Some(100)), 7);
+    // the chain (root + draft) must fit in what is left
+    assert_eq!(deep_ask_max(3, Some(&DEEP), Some(6)), 5);
+    assert_eq!(deep_ask_max(3, Some(&DEEP), Some(2)), 3);
+    assert_eq!(deep_ask_max(3, Some(&DEEP), Some(0)), 3);
+    // a larger normal limit is never lowered
+    assert_eq!(
+        deep_ask_max(
+            6,
+            Some(&DeepVerifyConfig {
+                max_draft: 4,
+                min_match: 8
+            }),
+            Some(100)
+        ),
+        6
+    );
+}
+
+#[uzu_test]
+fn shallow_deep_asks_return_the_flag_off_draft() {
+    // For every history prefix of a mixed sequence, asking for the deep limit and then planning with a short match
+    // must equal asking for the normal limit directly.
+    let mut tokens: Vec<u64> = Vec::new();
+    let pattern: Vec<u64> = (100..140).collect();
+    for round in 0..3u64 {
+        tokens.extend(&pattern);
+        tokens.extend([900 + round, 901 + round]);
+    }
+    let high = DeepVerifyConfig {
+        max_draft: 7,
+        min_match: 1000,
+    };
+    for end in 4..=tokens.len() {
+        let history = &tokens[..end];
+        let plain = PromptLookup::new(config(3, 8, 3)).propose_match(history, 3);
+        let mut deep = PromptLookup::new(config(3, 8, 3));
+        let planned = deep.propose_match(history, deep_ask_max(3, Some(&high), None)).and_then(|(mut draft, len)| {
+            plan_lookup_draft(&mut draft, len, 3, 3, Some(&high)).map(|is_deep| {
+                assert!(!is_deep);
+                (draft, len)
+            })
+        });
+        assert_eq!(planned, plain, "prefix of {end} tokens");
+    }
+}
+
+/// Greedy decode of a periodic text where the "target" always continues the period: every draft token that equals
+/// the true continuation is accepted (the real `trie::accept` walk over a `build_chain` chain). The emitted text is
+/// the true continuation either way; deep verify only changes how many passes it takes.
+fn simulate_lookup_decode(
+    deep: Option<&DeepVerifyConfig>,
+    budget: usize,
+) -> (Vec<u64>, LookupStats) {
+    let period = 24u64;
+    let truth = |position: usize| 1000 + (position as u64 % period);
+    let mut tokens: Vec<u64> = (0..3 * period as usize).map(truth).collect();
+    let target_len = tokens.len() + 96;
+    let mut stats = LookupStats::default();
+    let mut lookup = PromptLookup::new(config(3, 8, 3));
+    while tokens.len() < target_len {
+        let root = *tokens.last().unwrap();
+        let normal_max = budget - 1;
+        let proposal =
+            lookup.propose_match(&tokens, deep_ask_max(normal_max, deep, None)).and_then(|(mut draft, len)| {
+                plan_lookup_draft(&mut draft, len, normal_max, 3, deep).map(|is_deep| (draft, is_deep))
+            });
+        let (draft, is_deep) = proposal.expect("a periodic text always has a match");
+        let rows = budget.max(draft.len() + 1);
+        let (nodes, token_ids, _) = build_chain(root, &draft, rows, 0, tokens.len() as u32, false);
+        // The target's sample at row r is the true token after the r-th chain token.
+        let outputs: Vec<u64> = (0..rows).map(|row| truth(tokens.len() + row)).collect();
+        let real = nodes.iter().position(|node| node.trie_start == u32::MAX).unwrap_or(rows);
+        let (indices, _, emitted) = trie::accept(&nodes[..real], &outputs[..real], &token_ids[..real], None).unwrap();
+        assert_eq!(indices.len(), emitted.len());
+        stats.record(draft.len(), emitted.len() - 1, is_deep);
+        tokens.extend(emitted.iter());
+    }
+    (tokens, stats)
+}
+
+#[uzu_test]
+fn deep_verify_on_a_repetitive_text_gives_identical_output_and_longer_runs() {
+    let budget = 4;
+    let (off_tokens, off) = simulate_lookup_decode(None, budget);
+    let (on_tokens, on) = simulate_lookup_decode(Some(&DEEP), budget);
+
+    let common = off_tokens.len().min(on_tokens.len());
+    assert_eq!(off_tokens[..common], on_tokens[..common], "deep verify must not change the emitted text");
+
+    assert_eq!(off.deep_passes, 0);
+    assert!(on.deep_passes > 0, "the repetitive text has long matches, so deep passes must trigger");
+    assert!(on.mean_accepted_run() > off.mean_accepted_run(), "{on:?} vs {off:?}");
+    assert!(on.passes < off.passes, "longer runs mean fewer passes: {on:?} vs {off:?}");
+    // Without the flag no pass can accept more than `budget - 1` tokens.
+    assert!(off.accepted_run_histogram[budget..].iter().all(|&count| count == 0));
+    assert!(on.accepted_run_histogram[budget..].iter().any(|&count| count > 0));
+}
+
+#[uzu_test]
+fn deep_chains_fit_the_gdn_verifier_and_keep_the_chain_layout() {
+    // 8 rows is the deepest chain; GDN_MAX_TREE_SIZE is 16.
+    assert!(DEEP.max_draft + 1 <= crate::backends::common::kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE as usize);
+    let draft: Vec<u64> = (1..=7).collect();
+    let (nodes, tokens, seeds) = build_chain(9, &draft, 8, 7, 100, true);
+    assert_eq!((nodes.len(), tokens.len(), seeds.as_ref().unwrap().len()), (8, 8, 8));
+    assert!(nodes.iter().enumerate().all(|(row, node)| {
+        node.trie_start == row as u32
+            && node.trie_end == 7
+            && node.height == row as u32
+            && node.parent == row as i32 - 1
+    }));
+    assert_eq!(tokens, [9, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[uzu_test]
+fn lookup_stats_record_and_summarise() {
+    let mut stats = LookupStats::default();
+    assert_eq!(stats.summary(), None);
+    stats.record(3, 3, false);
+    stats.record(7, 7, true);
+    stats.record(7, 20, true); // clamped into the last bucket
+    assert_eq!((stats.passes, stats.deep_passes, stats.proposed, stats.accepted), (3, 2, 17, 30));
+    assert_eq!((stats.deep_proposed, stats.deep_accepted), (14, 27));
+    assert_eq!(stats.accepted_run_histogram, [0, 0, 0, 1, 0, 0, 0, 1, 1]);
+    assert!((stats.mean_accepted_run() - 10.0).abs() < 1e-9);
+    let summary = stats.summary().unwrap();
+    assert!(summary.contains("passes=3") && summary.contains("deep_passes=2"), "{summary}");
+    assert!(summary.contains("run_histogram[0..=8+]=[0,0,0,1,0,0,0,1,1]"), "{summary}");
 }

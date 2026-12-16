@@ -32,12 +32,12 @@ use crate::{
             state::LanguageModelState,
             stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
         },
-        prompt_lookup_config::prompt_lookup_config,
+        prompt_lookup_config::{DeepVerifyConfig, deep_verify_config, prompt_lookup_config},
         radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
     },
     speculators::{
         dflash_tfm::{DFlashTfmTreeShape, TreeDraft},
-        prompt_lookup::{LookupGate, PromptLookup, build_chain},
+        prompt_lookup::{LookupGate, LookupStats, PromptLookup, build_chain, deep_ask_max, plan_lookup_draft},
     },
     trie,
     utils::{
@@ -213,6 +213,10 @@ struct StreamEnqueuer<'a, B: Backend> {
     /// `None` keeps the decode path identical to before. The index itself lives in
     /// `LanguageModelState::prompt_lookup` so it persists across requests.
     lookup_gate: Option<LookupGate>,
+    /// Opt-in deep verify (`UZU_LOOKUP_DEEP_VERIFY`), read once when the stream starts; `None` = off.
+    deep_verify: Option<DeepVerifyConfig>,
+    /// Per-request lookup counters (passes, accepted run lengths), logged by `close()`.
+    lookup_stats: LookupStats,
     thinking_guard: Option<ThinkingGuard>,
     prefix_coordinator: Option<&'a mut HybridPrefixCoordinator<B>>,
 }
@@ -226,6 +230,8 @@ struct LookupPass<B: Backend> {
     trie_cpu: (Vec<TrieNodeGpu>, Vec<u32>),
     /// Draft tokens in the chain, excluding the root.
     draft_len: usize,
+    /// The chain is longer than the DFlash budget allows (`UZU_LOOKUP_DEEP_VERIFY`).
+    deep: bool,
 }
 
 fn upload<B: Backend, T: bytemuck::NoUninit + bytemuck::AnyBitPattern>(
@@ -251,6 +257,8 @@ enum GenerationJob<B: Backend> {
         pendings: Box<[<<B as Backend>::CommandBuffer as CommandBuffer>::Pending]>,
         /// Draft tokens (excluding the root) when this pass was drafted by prompt lookup, else 0.
         lookup_draft_len: usize,
+        /// Whether that lookup chain was a deep one (longer than `budget - 1` draft tokens).
+        lookup_deep: bool,
     },
     Resolved(ResolvedJob<B>),
     Invalid,
@@ -268,6 +276,8 @@ struct ResolvedJob<B: Backend> {
     guard_observed: bool,
     /// Prompt-lookup draft tokens this pass carried (0 if none).
     lookup_draft_len: usize,
+    /// Whether that lookup chain was a deep one.
+    lookup_deep: bool,
     /// Set once this pass was counted in the lookup metrics / gate EWMAs, so it is never counted twice.
     gate_observed: bool,
 }
@@ -335,6 +345,7 @@ impl<B: Backend> GenerationJob<B> {
                 capture_span,
                 pendings,
                 lookup_draft_len,
+                lookup_deep,
             } => {
                 let _span = CpuSpan::start(timestamps, "resolve");
                 for pending in pendings {
@@ -380,6 +391,7 @@ impl<B: Backend> GenerationJob<B> {
                     capture_span,
                     guard_observed: false,
                     lookup_draft_len,
+                    lookup_deep,
                     gate_observed: false,
                 }
             },
@@ -484,6 +496,8 @@ fn lookup_pass<B: Backend>(
     root: u32,
     shape: &DFlashTfmTreeShape,
     context_length: u32,
+    deep: Option<&DeepVerifyConfig>,
+    remaining_context: Option<u32>,
 ) -> Result<Option<LookupPass<B>>, LanguageModelStreamError<B>> {
     // The drafter's context must end with the root. It does when every token of the previous pass was emitted
     // (the normal case); anything else (e.g. the final `close()` pass) just falls back to DFlash.
@@ -497,7 +511,16 @@ fn lookup_pass<B: Backend>(
     // Row `d` of the chain is at depth `d`: honour both the batch size and the shape's depth limit (which
     // shrinks near the end of the context window).
     let max_draft = (budget - 1).min(shape.max_tree_depth as usize);
-    let Some((draft, match_len)) = lookup.propose_match(tokens, max_draft) else {
+    // Deep verify (opt-in): ask for a longer chain, then keep it only if the suffix match is long enough; a shallow
+    // pass is cut back to exactly what it would have been without the flag. Every structure of the verify pass
+    // (batch topology, scratch, KV/GDN suffix, speculator accept) is sized from the pass's own row count, and the
+    // GDN tree verifier takes up to 16 rows, so a chain of at most 8 rows needs no startup allocation.
+    let ask_max = deep_ask_max(max_draft, deep, remaining_context);
+    let Some((mut draft, match_len)) = lookup.propose_match(tokens, ask_max) else {
+        return Ok(None);
+    };
+    let Some(is_deep) = plan_lookup_draft(&mut draft, match_len, max_draft, lookup.config().min_draft_tokens, deep)
+    else {
         return Ok(None);
     };
     // Match-quality and adaptive gates: lookup must never be expected to lose to the DFlash tree.
@@ -506,7 +529,9 @@ fn lookup_pass<B: Backend>(
     }
 
     let stochastic = matches!(sampling_method, SamplingMethod::Stochastic { .. });
-    let (nodes, token_ids, seeds) = build_chain(root as u64, &draft, budget, prng_seed, context_length, stochastic);
+    // A deep chain can need more rows than the DFlash budget; a shallow one keeps the budget-sized, padded batch.
+    let rows = budget.max(draft.len() + 1);
+    let (nodes, token_ids, seeds) = build_chain(root as u64, &draft, rows, prng_seed, context_length, stochastic);
     let nodes_buffer = upload::<B, _>(context, &nodes).map_err(LanguageModelStreamError::Backend)?;
     let token_buffer = upload::<B, _>(context, &token_ids).map_err(LanguageModelStreamError::Backend)?;
     let seeds_buffer = seeds
@@ -517,11 +542,12 @@ fn lookup_pass<B: Backend>(
 
     Ok(Some(LookupPass {
         // A chain is "flat", like DFlash's argmax chain.
-        topology: BatchTopology::trie(nodes_buffer, budget as u32, true),
+        topology: BatchTopology::trie(nodes_buffer, rows as u32, true),
         token_ids: token_buffer,
         seeds: seeds_buffer,
         trie_cpu: (nodes, token_ids),
-        draft_len: draft.len().min(budget - 1),
+        draft_len: draft.len().min(rows - 1),
+        deep: is_deep,
     }))
 }
 
@@ -580,6 +606,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             None
         };
 
+        let deep_verify = lookup_gate.as_ref().and_then(|_| deep_verify_config());
+
         Ok(StreamEnqueuer {
             model,
             model_state,
@@ -589,6 +617,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             metrics,
             propose_trie: true,
             lookup_gate,
+            deep_verify,
+            lookup_stats: LookupStats::default(),
             thinking_guard,
             prefix_coordinator,
         })
@@ -882,6 +912,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             capture_span: None,
             pendings: vec![pending].into_boxed_slice(),
             lookup_draft_len: 0,
+            lookup_deep: false,
         }))
     }
 
@@ -908,6 +939,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 // bonus sample, so accepted draft tokens = `path - 1`. Counted when the pass resolves, even if the
                 // consumer stops before emitting all of them.
                 self.metrics.num_lookup_tokens_accepted += emitted.saturating_sub(1);
+                self.lookup_stats.record(resolved.lookup_draft_len, emitted.saturating_sub(1), resolved.lookup_deep);
                 if let Some(gate) = self.lookup_gate.as_mut() {
                     gate.observe_lookup(emitted);
                 }
@@ -1239,6 +1271,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             capture_span: None,
             pendings: pendings.into_boxed_slice(),
             lookup_draft_len: 0,
+            lookup_deep: false,
         })
     }
 
@@ -1263,6 +1296,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut trie_cpu = None;
         let mut tree_draft = None;
         let mut lookup_draft_len = 0;
+        let mut lookup_deep = false;
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
@@ -1316,6 +1350,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     root,
                     &shape,
                     context_length,
+                    self.deep_verify.as_ref(),
+                    self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
                 )?,
                 _ => None,
             };
@@ -1323,6 +1359,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 // Everything downstream (verify, grammar, n-gram reads, accept, `encode_accept` of the speculator
                 // from the target's hidden features) works on any trie; DFlash is simply not drafted this pass.
                 lookup_draft_len = lookup.draft_len;
+                lookup_deep = lookup.deep;
                 self.metrics.num_lookup_passes += 1;
                 self.metrics.num_lookup_tokens_proposed += lookup.draft_len;
                 trie_cpu = Some(lookup.trie_cpu);
@@ -1675,6 +1712,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             capture_span,
             pendings: pendings.into_boxed_slice(),
             lookup_draft_len,
+            lookup_deep,
         };
 
         // Return results
@@ -2013,7 +2051,20 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         &self.submitter.metrics
     }
 
+    /// Per-request prompt-lookup counters (passes, accepted run lengths, deep passes).
+    pub fn lookup_stats(&self) -> &LookupStats {
+        &self.submitter.lookup_stats
+    }
+
     pub async fn close(&mut self) -> Result<(), LanguageModelStreamError<B>> {
+        let result = self.close_inner().await;
+        if let Some(summary) = self.submitter.lookup_stats.summary() {
+            eprintln!("[lookup] {summary}");
+        }
+        result
+    }
+
+    async fn close_inner(&mut self) -> Result<(), LanguageModelStreamError<B>> {
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();
             let accept_len = output_len.min(emitted_len + 1);

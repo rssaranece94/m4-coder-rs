@@ -1925,6 +1925,129 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
     });
 }
 
+/// Restores the process-global deep-verify setting when dropped.
+struct DeepVerifyRestore(Option<crate::engine::prompt_lookup_config::DeepVerifyConfig>);
+
+impl Drop for DeepVerifyRestore {
+    fn drop(&mut self) {
+        crate::engine::prompt_lookup_config::set_deep_verify_config(self.0);
+    }
+}
+
+/// Like `gate7_decode`, but returns the stream's per-request lookup counters instead of the shared metrics.
+async fn gate8_decode(
+    model: &crate::engine::language_model::LanguageModel<Metal>,
+    prompt_ids: &[u64],
+    max_tokens: usize,
+) -> (Vec<u64>, crate::speculators::prompt_lookup::LookupStats, f64) {
+    let mut state = model.create_empty_state(Some(4096), 42).expect("gate8 state");
+    let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+        sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
+        timestamps: None,
+        grammar: None,
+        max_thinking_tokens: None,
+        anchor_c0_tokens: None,
+    };
+    let mut stream = model
+        .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_ids)], &mut state, options)
+        .expect("gate8 stream");
+    let mut tokens = Vec::with_capacity(max_tokens);
+    tokens.extend(stream.generate().await.expect("gate8 first token"));
+    let started = Instant::now();
+    while tokens.len() < max_tokens {
+        match stream.generate().await.expect("gate8 token") {
+            Some(token) => tokens.push(token),
+            None => break,
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let stats = stream.lookup_stats().clone();
+    stream.close().await.expect("gate8 close");
+    (tokens, stats, elapsed)
+}
+
+/// Hardware gate for `UZU_LOOKUP_DEEP_VERIFY` (deeper verify of long prompt-lookup matches), to be run on the M4 Pro:
+/// `cargo test -p uzu-engine --release --lib gate8_lookup_deep_verify -- --nocapture`.
+///
+/// Correctness (asserted): greedy output with deep verify on (7 draft tokens, match >= 8) equals deep verify off,
+/// since the target still verifies every token. Whether it pays is printed: tok/s, passes, mean accepted run and the
+/// accepted-run histogram of the lookup passes, per mode.
+#[uzu_test]
+fn gate8_lookup_deep_verify_parity_and_runs() {
+    use crate::engine::prompt_lookup_config::{DeepVerifyConfig, deep_verify_config, set_deep_verify_config};
+
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !Path::new(QWEN4_MANIFEST).exists() || !Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
+        skip_or_fail("gate8", "qwen4 base or dflash2 Ollama manifest not present");
+        return;
+    }
+    let _restore_lookup = PromptLookupRestore(crate::engine::prompt_lookup_config::prompt_lookup_config());
+    let _restore_deep = DeepVerifyRestore(deep_verify_config());
+    gate7_set_lookup(true);
+
+    let copy_prompt = format!(
+        "<|im_start|>system\nYou are a precise coding assistant. Output only code.<|im_end|>\n<|im_start|>user\n\
+         Here is a Rust file:\n\n```rust\n{GATE7_SOURCE}\n```\n\nRewrite the file exactly as it is, but rename the struct \
+         `Ledger` to `Bank`. Output the whole file.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n"
+    );
+    const MAX_TOKENS: usize = 256;
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let model = engine
+            .load_language_model_with_drafter(Path::new(QWEN4_MANIFEST), Some(Path::new(QWEN4_DFLASH2_MANIFEST)))
+            .await
+            .expect("load Qwen4 + DFlash2");
+        let ids: Vec<u64> = model
+            .tokenizer()
+            .encode(copy_prompt.as_str(), false)
+            .expect("encode")
+            .get_ids()
+            .iter()
+            .map(|&id| id as u64)
+            .collect();
+
+        set_deep_verify_config(None);
+        let _ = gate8_decode(&model, &ids, 16).await; // warm-up
+
+        let mut runs: Vec<(Option<usize>, _)> = Vec::new();
+        for max_draft in [None, Some(7), Some(7), None, Some(5), Some(4)] {
+            set_deep_verify_config(max_draft.map(|max_draft| DeepVerifyConfig {
+                max_draft,
+                min_match: 8,
+            }));
+            let run = gate8_decode(&model, &ids, MAX_TOKENS).await;
+            eprintln!(
+                "[gate8] deep={max_draft:?}: {} tok, {:.2} tok/s, {}",
+                run.0.len(),
+                run.0.len().saturating_sub(1) as f64 / run.2,
+                run.1.summary().unwrap_or_else(|| "no lookup passes".to_string())
+            );
+            runs.push((max_draft, run));
+        }
+
+        let reference = &runs[0].1;
+        assert_eq!(reference.1.deep_passes, 0, "no deep passes with the flag off");
+        for (max_draft, run) in &runs {
+            let matched = reference.0.iter().zip(&run.0).take_while(|(a, b)| a == b).count();
+            assert_eq!(
+                run.0,
+                reference.0,
+                "deep verify {max_draft:?} changed greedy output (first {matched} of {} tokens match)",
+                reference.0.len()
+            );
+        }
+        let deep_run = &runs.iter().find(|(max_draft, _)| *max_draft == Some(7)).unwrap().1;
+        assert!(deep_run.1.deep_passes > 0, "deep verify never triggered on a copy task: the gate proves nothing");
+        assert!(
+            deep_run.1.mean_accepted_run() >= reference.1.mean_accepted_run(),
+            "deep verify shortened the accepted runs: {:?} vs {:?}",
+            deep_run.1,
+            reference.1
+        );
+    });
+}
+
 #[uzu_test]
 fn gate6b_standalone_mtp_drafter_flag_test() {
     if !Path::new(QWEN4_MANIFEST).exists() {
