@@ -15,6 +15,7 @@
 #   VERIFY_GATE7_SPEEDUP=0    run gate7 without UZU_GATE7_REQUIRE_SPEEDUP=1 (parity only)
 #   VERIFY_DOUBLE_SERVER=1    governor-double-load: also start a second server (loads a second model set; opt-in)
 #   VERIFY_MAX_DROP_PCT       compactor-contention: FAIL if coder tok/s drops by more than this percent (default 10)
+#   VERIFY_ENGINE_FEATURES    cargo features for every uzu-engine test run (default "ane", so gate6c ANE tests compile)
 #   UZU_GATE6B_MIN_TOKS       force the gate6b tok/s floor (default 75 on AC; on battery the speed assert is skipped unless this is set)
 #   UZU_GOVERNOR_PER_ENGINE=1 kill switch: isolated per-engine governor (do not set when verifying the governor)
 set -euo pipefail
@@ -29,6 +30,7 @@ QWEN4_MANIFEST="$OLLAMA_LIB/qwen4/35b-a3b-nvfp4"
 QWEN4_DFLASH2_MANIFEST="$OLLAMA_LIB/qwen4/35b-a3b-dflash2-nvfp4"
 LFM3_MANIFEST="$OLLAMA_LIB/lfm3/1.7b-mxfp8"
 
+ENGINE_FEATURES="${VERIFY_ENGINE_FEATURES-ane}"
 PORT=8000 # hard-coded by the launcher
 BASE_URL="http://127.0.0.1:$PORT"
 CODER_MODEL="${VERIFY_CODER_MODEL:-qwen4-coder-fast}"
@@ -40,7 +42,7 @@ STEPS="metal-build unit real-weights gate7-lookup ane-cap server-smoke governor-
 describe_step() {
   case "$1" in
     metal-build) echo "Metal compile of cli (--features ane) + engine test binary (icb.rs removal)";;
-    unit) echo "full uzu-engine test suite, default features";;
+    unit) echo "full uzu-engine test suite, default features + ane (override: VERIFY_ENGINE_FEATURES)";;
     real-weights) echo "real-weight tests serial: real_weights, gate5, gate6, gate7";;
     gate7-lookup) echo "prompt-lookup greedy/stochastic parity + speedup (UZU_GATE7_REQUIRE_SPEEDUP=1)";;
     ane-cap) echo "ANE prefill cap: 4096 inclusive on ANE, 4097 and ~4920 fall back to Metal";;
@@ -222,14 +224,14 @@ step_metal_build() {
   run_logged "$LOG_DIR/metal-build.cli.log" cargo build --release -p cli --features ane || {
     tail -n 25 "$LOG_DIR/metal-build.cli.log" | sed 's/^/      /'; return 1; }
   note "cli release build OK (metal default + ane)"
-  run_logged "$LOG_DIR/metal-build.tests.log" cargo test -p uzu-engine --lib --no-run || {
+  run_logged "$LOG_DIR/metal-build.tests.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" --lib --no-run || {
     tail -n 25 "$LOG_DIR/metal-build.tests.log" | sed 's/^/      /'; return 1; }
   note "engine test binary compiles"
 }
 
 step_unit() {
   command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
-  run_logged "$LOG_DIR/unit.log" cargo test -p uzu-engine || {
+  run_logged "$LOG_DIR/unit.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" || {
     grep -E "FAILED|failed|panicked|error" "$LOG_DIR/unit.log" | head -n 30 | sed 's/^/      /'; return 1; }
   grep -E "test result|tests? (passed|failed)" "$LOG_DIR/unit.log" | tail -n 5 | sed 's/^/      /' || true
 }
@@ -239,7 +241,7 @@ run_filters() { # run_filters <logprefix> <filter>...
   local prefix="$1"; shift
   local f rc=0
   for f in "$@"; do
-    if run_logged "$LOG_DIR/${prefix}.${f}.log" cargo test -p uzu-engine --lib -- "$f" --test-threads=1 --nocapture; then
+    if run_logged "$LOG_DIR/${prefix}.${f}.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" --lib -- "$f" --test-threads=1 --nocapture; then
       note "filter '$f': PASS"
     else
       note "filter '$f': FAIL (log: $LOG_DIR/${prefix}.${f}.log)"
@@ -308,7 +310,7 @@ step_ane_cap() {
   local rc=0
   # Part 1 (no models): the pure cap logic. 4096 accepted (inclusive), 4097 rejected, env override parsing.
   command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
-  if run_logged "$LOG_DIR/ane-cap.unit.log" cargo test -p uzu-engine --lib -- prefill_limit --test-threads=1; then
+  if run_logged "$LOG_DIR/ane-cap.unit.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" --lib -- prefill_limit --test-threads=1; then
     note "unit: prefill_limit_check_rejects_only_above_max + prefill_limit_env_parsing PASS (4096 inclusive, 4097 rejected)"
   else
     note "FAIL: prefill_limit unit tests (log: $LOG_DIR/ane-cap.unit.log)"; rc=1
@@ -418,7 +420,7 @@ step_governor_double_load() {
   local rc=0 f
   [[ -z "${UZU_GOVERNOR_PER_ENGINE:-}" ]] || note "WARN: UZU_GOVERNOR_PER_ENGINE is set in your shell; it disables process-wide accounting"
   for f in process_shared_governors_see_each_others_reservations dropping_process_shared_governor_returns_orphaned_reservations per_engine_env_value_parsing; do
-    if run_logged "$LOG_DIR/governor.${f}.log" cargo test -p uzu-engine --lib -- "$f" --test-threads=1; then
+    if run_logged "$LOG_DIR/governor.${f}.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" --lib -- "$f" --test-threads=1; then
       note "unit $f: PASS"
     else note "unit $f: FAIL (log: $LOG_DIR/governor.${f}.log)"; rc=1; fi
   done
