@@ -6,6 +6,7 @@ mod embedding;
 mod gated_act_mul_test;
 mod gated_residual_test;
 mod gdn;
+mod greedy_tie_test;
 mod linearize_tree_test;
 mod logit_transform_test;
 mod matmul;
