@@ -20,6 +20,7 @@
 #   VERIFY_UNIT_HEAVY=1       unit: also run the heavy model tests (real_weights, gate5-8); by default the real-weights
 #                             and gate7-lookup steps run them, one at a time
 #   VERIFY_PROGRESS_SECS      seconds between progress lines while a cargo command runs (default 60)
+#   VERIFY_REQUIRE_DROP=1     compactor-contention: assert the drop limit on battery too (also sets UZU_GATE6C_REQUIRE_DROP=1)
 #   VERIFY_ENGINE_FEATURES    cargo features for every uzu-engine test run (default "ane", so gate6c ANE tests compile)
 #   UZU_GATE6B_MIN_TOKS       force the gate6b tok/s floor (default 75 on AC; on battery the speed assert is skipped unless this is set)
 #   UZU_GOVERNOR_PER_ENGINE=1 kill switch: isolated per-engine governor (do not set when verifying the governor)
@@ -68,6 +69,15 @@ PROGRESS_SECS="${VERIFY_PROGRESS_SECS:-60}"
 
 say() { printf '%s\n' "$*"; }
 note() { printf '  - %s\n' "$*"; }
+# power_source: AC, battery or unknown (pmset). Throughput limits are only judged on AC.
+power_source() {
+  local line; line="$(pmset -g batt 2>/dev/null | head -n 1 || true)"
+  case "$line" in
+    *"AC Power"*) echo AC;;
+    *"Battery Power"*) echo battery;;
+    *) echo unknown;;
+  esac
+}
 # ane_cap_expect_fallback <target> <prompt_tokens>: yes/no. Use the actual count when numeric,
 # because the prompt generator may not hit the target exactly; otherwise fall back to the target.
 ane_cap_expect_fallback() {
@@ -444,9 +454,13 @@ step_server_smoke() {
   # 1. blocking
   chat_body "$CODER_MODEL" false 64 "Write a Rust function that reverses a string." >"$body"
   res="$(post_chat "$body" "$out" || true)"; http="${res%% *}"
-  if [[ "$http" == "200" && -n "$(json_get "$out" 'd["choices"][0]["message"]["content"]')" ]]; then
-    note "blocking: PASS (HTTP 200, ${res##* }s, completion tokens=$(json_get "$out" 'd["usage"]["completion_tokens"]'))"
-  else note "blocking: FAIL (HTTP $http)"; rc=1; fi
+  # Qwen4 thinks by default, so a short reply can be all reasoning_content; either field counts as an answer.
+  local answer_field=""
+  if [[ -n "$(json_get "$out" 'd["choices"][0]["message"]["content"]')" ]]; then answer_field=content
+  elif [[ -n "$(json_get "$out" 'd["choices"][0]["message"].get("reasoning_content")')" ]]; then answer_field=reasoning_content; fi
+  if [[ "$http" == "200" && -n "$answer_field" ]]; then
+    note "blocking: PASS (HTTP 200, ${res##* }s, completion tokens=$(json_get "$out" 'd["usage"]["completion_tokens"]'), text in $answer_field)"
+  else note "blocking: FAIL (HTTP $http, no content or reasoning_content)"; rc=1; fi
   local spt; spt="$(json_get "$out" 'd["usage"].get("spec_tokens_per_pass")')"
   if [[ -n "$spt" ]]; then note "usage.spec_tokens_per_pass=$spt: PASS"; else note "usage.spec_tokens_per_pass missing: FAIL"; rc=1; fi
   note "usage: $(json_get "$out" 'json.dumps(d["usage"])')"
@@ -454,8 +468,9 @@ step_server_smoke() {
   # 2. streaming (SSE ends with [DONE]; keep-alive comments are ': keep-alive')
   chat_body "$CODER_MODEL" true 64 "Write a Rust function that reverses a string." >"$body"
   res="$(post_chat "$body" "$LOG_DIR/smoke.stream.txt" -N || true)"; http="${res%% *}"
-  if [[ "$http" == "200" ]] && grep -q '^data: \[DONE\]' "$LOG_DIR/smoke.stream.txt" && grep -q '^data: {' "$LOG_DIR/smoke.stream.txt"; then
-    note "streaming: PASS (HTTP 200, [DONE] seen, $(grep -c '^data: {' "$LOG_DIR/smoke.stream.txt") chunks, keep-alive comments: $(grep -c 'keep-alive' "$LOG_DIR/smoke.stream.txt"))"
+  # SSE allows "data:" with or without a space; the server sends "data:{...}".
+  if [[ "$http" == "200" ]] && grep -qE '^data: ?\[DONE\]' "$LOG_DIR/smoke.stream.txt" && grep -qE '^data: ?\{' "$LOG_DIR/smoke.stream.txt"; then
+    note "streaming: PASS (HTTP 200, [DONE] seen, $(grep -cE '^data: ?\{' "$LOG_DIR/smoke.stream.txt") chunks, keep-alive comments: $(grep -c 'keep-alive' "$LOG_DIR/smoke.stream.txt"))"
   else note "streaming: FAIL (HTTP $http)"; rc=1; fi
 
   # 3. stop sequence: output must end before "10" and finish_reason must be "stop"
@@ -635,8 +650,17 @@ print(json.dumps({"model":sys.argv[1],"max_tokens":64,"temperature":0,"stream":F
   drop="$(awk -v s="$solo" -v c="$conc" 'BEGIN{if (s > 0) printf "%.1f", (s-c)/s*100; else print "0"}')"
   note "RESULT coder decode tok/s: solo=$solo concurrent-with-sidecar=$conc drop=${drop}% (limit ${max}%)"
   grep -c "compactor sidecar job running now" "$log" | sed 's/^/  - log: compactor run-now lines: /' || true
-  awk -v d="$drop" -v m="$max" 'BEGIN{exit !(d>m)}' && { note "FAIL: drop exceeds ${max}%"; rc=1; }
+  local power; power="$(power_source)"
+  local judged=1
+  if [[ "$power" == battery && "${VERIFY_REQUIRE_DROP:-0}" != "1" ]]; then
+    judged=0
+    note "on battery: drop not judged (GPU and ANE share a throttled power budget); rerun on AC or set VERIFY_REQUIRE_DROP=1"
+  elif awk -v d="$drop" -v m="$max" 'BEGIN{exit !(d>m)}'; then
+    note "FAIL: drop exceeds ${max}%"; rc=1
+  fi
   stop_server "$log" || rc=1
+  # Ran fine but the throughput limit was not judged: report SKIP, not PASS.
+  if [[ "$rc" -eq 0 && "$judged" -eq 0 ]]; then return "$SKIP_RC"; fi
   return "$rc"
 }
 
@@ -677,7 +701,11 @@ if [[ -z "$LOG_DIR" ]]; then
 fi
 mkdir -p "$LOG_DIR" || { echo "cannot create log dir: $LOG_DIR" >&2; exit 2; }
 say "verify-m4: repo=$REPO_ROOT logs=$LOG_DIR"
-say "host: $(uname -sm), chip: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), wired_limit_mb: $(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo n/a)"
+say "host: $(uname -sm), chip: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), wired_limit_mb: $(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo n/a), power: $(power_source)"
+if [[ "$(power_source)" == battery ]]; then
+  say "note: on battery, throughput limits (gate6b speed, gate6c and compactor-contention drop) are reported but not judged; plug in for a full run"
+fi
+[[ "${VERIFY_REQUIRE_DROP:-0}" == "1" ]] && export UZU_GATE6C_REQUIRE_DROP=1
 
 for s in $SELECTED; do
   say ""
