@@ -1789,6 +1789,136 @@ fn radix_cache_coordinator_failed_restore_resets_state() {
     });
 }
 
+/// Test-only fault hook: encodes one prefill chunk (including `encode_accept`, which advances the
+/// context exactly like the streaming path does before it waits) and then drops the command buffer
+/// without submitting it, as a failed GPU submission would. Returns the error the stream would see.
+fn encode_prefill_chunk_then_fail<B: Backend>(
+    fx: &mut CoordFixture<B>,
+    chunk: &[u64],
+) -> Result<(), String> {
+    let seq_len = chunk.len() as u32;
+    let input = embed_tokens(chunk, fx.model_dim);
+    fx.state.prepare(fx.state.context_length(), seq_len).map_err(|e| e.to_string())?;
+    let mut command_buffer =
+        fx.context.create_command_buffer(None, Some(fx.pool.clone())).map_err(|e| e.to_string())?;
+    let input_bytes = size_for_shape(&[seq_len, fx.model_dim], DataType::BF16);
+    let mut scratch = command_buffer.allocate_scratch(input_bytes).map_err(|e| e.to_string())?;
+    let input_const = command_buffer.allocate_constant_from_slice(&input).map_err(|e| e.to_string())?;
+    command_buffer.encode_copy(&input_const, &mut scratch);
+    let batch = BatchTopology::flat(seq_len);
+    fx.transformer
+        .encode(
+            scratch,
+            None::<&B::ScratchBuffer>,
+            &batch,
+            Some((0..seq_len).into()),
+            Some(&mut fx.state),
+            &mut command_buffer,
+        )
+        .map_err(|e| e.to_string())?;
+    fx.state
+        .encode_accept(&batch, &(0..seq_len).collect::<Box<[u32]>>(), &mut command_buffer)
+        .map_err(|e| e.to_string())?;
+    Err("injected prefill failure".to_string())
+}
+
+/// Resumes `target` on `fx` through the coordinator, returning the restored token count.
+fn resume_prefix<B: Backend>(
+    fx: &mut CoordFixture<B>,
+    target: &[u64],
+) -> usize {
+    let plan = fx.coordinator.rewind_or_match(target, &mut fx.state, true, &fx.context).expect("rewind_or_match");
+    fx.tokens = target[..plan.replay_start].to_vec();
+    assert_eq!(fx.state.context_length() as usize, plan.replay_start, "state resumes exactly at the replay start");
+    plan.replay_start
+}
+
+// A prefill that fails partway on a session with a restored prefix must surface as an error, leave
+// no lease/pin/offload accounting behind, and let the next request match a fresh session exactly.
+#[uzu_test]
+fn radix_cache_failed_prefill_after_restore_leaves_no_leases_and_next_request_matches_fresh() {
+    coordinator_test("r10-failed-prefill", |config, weights| {
+        for_each_backend!(|B| {
+            let turn1 = make_token_stream(700, 16);
+            let suffix = make_token_stream(800, 8);
+            let target: Vec<u64> = turn1.iter().chain(suffix.iter()).copied().collect();
+
+            // Turn 1 builds the prefix (C0 at 8 tokens, a periodic checkpoint at 16) on `fx`.
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(6, 100 * slot));
+            fx.advance(&turn1[..8]);
+            fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("capture C0");
+            fx.advance(&turn1[8..]);
+            fx.capture(CheckpointAnchorKind::PeriodicBoundary).expect("capture turn-1 checkpoint");
+            let tree_before = fx.coordinator.radix_cache().stats();
+            let manager_before = fx.manager_stats();
+
+            // Turn 2 restores the shared prefix, then its prefill dies on the second chunk.
+            assert_eq!(resume_prefix(&mut fx, &target), 16, "turn 2 must restore the turn-1 checkpoint");
+            fx.advance(&suffix[..4]);
+            let failure = catch_unwind(AssertUnwindSafe(|| encode_prefill_chunk_then_fail(&mut fx, &suffix[4..])));
+            match failure {
+                Ok(Err(_)) => {},
+                Ok(Ok(())) => panic!("injected fault must surface as an error"),
+                Err(_) => panic!("failed prefill panicked instead of returning an error"),
+            }
+
+            // (b) nothing is left held by the aborted request.
+            let tree_after = fx.coordinator.radix_cache().stats();
+            assert_eq!(tree_after.pinned_nodes, tree_before.pinned_nodes, "pins leaked by failed prefill");
+            let manager_after = fx.manager_stats();
+            assert_eq!(manager_after.hot_gpu_slots_pinned, manager_before.hot_gpu_slots_pinned);
+            assert_eq!(manager_after.hot_gpu_slots_used, manager_before.hot_gpu_slots_used);
+            assert_eq!(manager_after.staging_ring_slots_busy, 0);
+            assert_eq!(manager_after.pending_offloads, 0);
+            assert_eq!(manager_after.promotions_in_flight, 0);
+
+            // (c) the retry on the same session restores the checkpoint again (resetting the
+            // half-advanced state) and reproduces a fresh session's output bit for bit.
+            assert_eq!(resume_prefix(&mut fx, &target), 16, "retry must restore the turn-1 checkpoint");
+            let mut retried = Vec::new();
+            for chunk in suffix.chunks(4) {
+                fx.tokens.extend_from_slice(chunk);
+                retried.extend(run_transformer_tokens::<B>(
+                    &fx.context,
+                    &fx.pool,
+                    &fx.transformer,
+                    &mut fx.state,
+                    fx.model_dim,
+                    chunk,
+                    &fx.tokens,
+                    None,
+                ));
+            }
+
+            let mut fresh = CoordFixture::<B>::new(config, weights, |slot| big_cfg(6, 100 * slot));
+            fresh.advance(&turn1[..8]);
+            fresh.advance(&turn1[8..]);
+            let mut expected = Vec::new();
+            for chunk in suffix.chunks(4) {
+                fresh.tokens.extend_from_slice(chunk);
+                expected.extend(run_transformer_tokens::<B>(
+                    &fresh.context,
+                    &fresh.pool,
+                    &fresh.transformer,
+                    &mut fresh.state,
+                    fresh.model_dim,
+                    chunk,
+                    &fresh.tokens,
+                    None,
+                ));
+            }
+            assert_bf16_bit_exact("retry after failed prefill vs fresh session", &expected, &retried);
+
+            // No checkpoint lease survives: `remove` refuses leased checkpoints.
+            fx.coordinator.flush_async_offloads();
+            let ids: Vec<CheckpointId> = fx.coordinator.records_mut_for_test().keys().copied().collect();
+            for id in ids {
+                assert!(fx.coordinator.checkpoints().unwrap().remove(id), "checkpoint {id:?} still leased");
+            }
+        });
+    });
+}
+
 // R2: the tree reports the checkpoint it displaced, and removing a C0 checkpoint unpins its node.
 #[uzu_test]
 fn radix_cache_tree_reports_displaced_checkpoint_and_unpins_removed_c0() {
