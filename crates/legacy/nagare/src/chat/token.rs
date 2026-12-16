@@ -10,7 +10,7 @@ use shoji::{
     traits::{
         State,
         backend::{
-            Error,
+            Error, SessionRewindReport,
             chat_message::{Output, ToolCallState},
             chat_token::{
                 Backend, Instance as ChatTokenBackendInstance, StreamConfig, StreamImage, StreamInput, StreamOutput,
@@ -315,6 +315,38 @@ impl Session {
             return Ok(cached_ids.len());
         }
 
+        // The cache diverged from the rendered prompt. Before throwing it all away, let the backend
+        // restore its longest checkpointed prefix (the pinned system/tools prefix) and prefill the rest.
+        if cached_images_match && image_hashes.is_empty() {
+            let target = rendered_ids.clone();
+            match self.rewind_backend(target).await {
+                Ok(Some(report))
+                    if (report.restored_checkpoint_len > 0 || report.replay_start > 0)
+                        && report.replay_start < rendered_ids.len() =>
+                {
+                    let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
+                    let rendered_text = self.encoding.state().text();
+                    tracing::warn!(
+                        "Reprefill: rendered text changed; reusing {} of {} rendered tokens via checkpoint rewind instead of discarding all {} cached tokens ({})",
+                        report.replay_start,
+                        rendered_ids.len(),
+                        cached_ids.len(),
+                        describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
+                    );
+                    self.image_extra_tokens = 0;
+                    self.rewind_replay_start = None;
+                    self.input = Self::attach_images(pad, suffix_images, rendered_ids[report.replay_start..].to_vec())?;
+                    let full_ids =
+                        self.encoding.state().tokens.iter().map(|token| u64::from(token.id)).collect::<Vec<_>>();
+                    self.input.anchor_c0_tokens = self.stable_prefix_boundary(messages, &full_ids)?;
+                    self.cached_image_ids = image_hashes;
+                    return Ok(report.replay_start);
+                },
+                Ok(_) => {},
+                Err(error) => tracing::warn!("Reprefill: checkpoint rewind failed, prefilling everything: {error}"),
+            }
+        }
+
         self.state_reset().await?;
         if cached_images_match {
             let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
@@ -346,24 +378,7 @@ impl Session {
         let target_tokens = self.build_tokens_input(messages)?;
         let target_tokens = target_tokens.into_iter().map(u64::from).collect::<Vec<_>>();
         self.build_tokens_input(&previous_messages)?;
-        let state = self.take_backend_state();
-        let target_for_task = target_tokens.clone();
-        let (state, result) = tokio::task::spawn_blocking(move || {
-            let mut state = state;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let Some(control) = state.as_mut().session_control() else {
-                    return Ok(None);
-                };
-                control.rewind_or_match(&target_for_task).map(Some)
-            }))
-            .map_err(|_| "backend prefix rewind panicked".to_string())
-            .and_then(|result| result);
-            (state, result)
-        })
-        .await
-        .map_err(|error| ChatSessionError::backend(format!("backend prefix rewind task failed: {error}")))?;
-        self.put_backend_state(state);
-        let Some(report) = result.map_err(ChatSessionError::backend)? else {
+        let Some(report) = self.rewind_backend(target_tokens).await? else {
             return Ok(None);
         };
         if report.restored_checkpoint_len == 0 && report.replay_start == 0 {
@@ -372,6 +387,31 @@ impl Session {
         self.rewind_replay_start = Some(report.replay_start);
         self.prefix_valid = true;
         Ok(Some(report.replay_start))
+    }
+
+    /// Asks the backend's session control to rewind its cache to the longest restorable prefix of
+    /// `target_tokens`. `None` means the backend has no session control. The state is always put back.
+    async fn rewind_backend(
+        &mut self,
+        target_tokens: Vec<u64>,
+    ) -> Result<Option<SessionRewindReport>, ChatSessionError> {
+        let state = self.take_backend_state();
+        let (state, result) = tokio::task::spawn_blocking(move || {
+            let mut state = state;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(control) = state.as_mut().session_control() else {
+                    return Ok(None);
+                };
+                control.rewind_or_match(&target_tokens).map(Some)
+            }))
+            .map_err(|_| "backend prefix rewind panicked".to_string())
+            .and_then(|result| result);
+            (state, result)
+        })
+        .await
+        .map_err(|error| ChatSessionError::backend(format!("backend prefix rewind task failed: {error}")))?;
+        self.put_backend_state(state);
+        result.map_err(ChatSessionError::backend)
     }
 
     fn build_tokens_input(

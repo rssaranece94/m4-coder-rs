@@ -13,7 +13,8 @@ use std::{
 use hanashi::chat::{EncodingConfig, hanashi::config::HanashiConfig};
 use shoji::{
     traits::backend::{
-        Error, Instance as BackendInstance, InstanceStream, NoMetricsStream, State,
+        Error, Instance as BackendInstance, InstanceStream, NoMetricsStream, SessionControl, SessionRewindReport,
+        State,
         chat_token::{Instance as TokenInstance, StreamConfig, StreamInput, StreamOutput, TokenStreamMetrics},
     },
     types::{
@@ -25,8 +26,40 @@ use tokenizers::{AddedToken, Tokenizer, models::bpe::BPE, pre_tokenizers::byte_l
 
 use super::*;
 
-struct PlainState;
-impl State for PlainState {}
+/// Fake session control: restores `replay_start` tokens of the cache when set, nothing otherwise.
+struct ControlState {
+    cached_tokens: Arc<StdMutex<Vec<u32>>>,
+    replay_start: Arc<StdMutex<Option<usize>>>,
+    rewind_calls: Arc<AtomicUsize>,
+}
+impl SessionControl for ControlState {
+    fn current_token_count(&self) -> usize {
+        self.cached_tokens.lock().unwrap().len()
+    }
+    fn compact_to_anchor_c0(&mut self) -> Result<shoji::traits::backend::SessionCompactionReport, String> {
+        Err("unused".to_string())
+    }
+    fn rewind_or_match(
+        &mut self,
+        _target_tokens: &[u64],
+    ) -> Result<SessionRewindReport, String> {
+        self.rewind_calls.fetch_add(1, Ordering::SeqCst);
+        let Some(replay_start) = *self.replay_start.lock().unwrap() else {
+            return Ok(SessionRewindReport::default());
+        };
+        self.cached_tokens.lock().unwrap().truncate(replay_start);
+        Ok(SessionRewindReport {
+            restored_checkpoint_len: replay_start,
+            replay_start,
+            ..Default::default()
+        })
+    }
+}
+impl State for ControlState {
+    fn session_control(&mut self) -> Option<&mut dyn SessionControl> {
+        Some(self)
+    }
+}
 
 struct Qwen {
     tokenizer: Arc<Tokenizer>,
@@ -34,6 +67,9 @@ struct Qwen {
     // (tokens already cached before this prefill, prefill input length)
     prefills: Arc<StdMutex<Vec<(usize, usize)>>>,
     state_calls: Arc<AtomicUsize>,
+    output: StdMutex<String>,
+    replay_start: Arc<StdMutex<Option<usize>>>,
+    rewind_calls: Arc<AtomicUsize>,
 }
 
 impl BackendInstance for Qwen {
@@ -46,7 +82,11 @@ impl BackendInstance for Qwen {
         Box::pin(async {
             self.cached_tokens.lock().unwrap().clear();
             self.state_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(PlainState) as Box<dyn State>)
+            Ok(Box::new(ControlState {
+                cached_tokens: self.cached_tokens.clone(),
+                replay_start: self.replay_start.clone(),
+                rewind_calls: self.rewind_calls.clone(),
+            }) as Box<dyn State>)
         })
     }
 
@@ -64,7 +104,7 @@ impl BackendInstance for Qwen {
             cached.extend(input.tokens.iter().map(|id| *id as u32));
         }
         // The model writes `?<|im_end|>\n<|endoftext|>`; each token enters the KV cache only when sampled.
-        let tokens = self.tokenizer.encode("Why?<|im_end|>\n<|endoftext|>", false).unwrap().get_ids().to_vec();
+        let tokens = self.tokenizer.encode(self.output.lock().unwrap().as_str(), false).unwrap().get_ids().to_vec();
         let cached = self.cached_tokens.clone();
         Box::pin(NoMetricsStream::new(futures::stream::iter(tokens.into_iter().map(move |id| {
             cached.lock().unwrap().push(id);
@@ -131,6 +171,9 @@ async fn session() -> (ChatSession, Arc<Qwen>) {
         cached_tokens: Arc::default(),
         prefills: Arc::default(),
         state_calls: Arc::new(AtomicUsize::new(0)),
+        output: StdMutex::new("Why?<|im_end|>\n<|endoftext|>".to_string()),
+        replay_start: Arc::default(),
+        rewind_calls: Arc::new(AtomicUsize::new(0)),
     });
     let mut encoding = serde_json::to_value(EncodingConfig::Hanashi {
         config: HanashiConfig::Custom {
@@ -198,4 +241,43 @@ async fn turn_close_token_stops_generation_and_the_follow_up_reuses_the_whole_ca
         prefills[1].0,
         prefills[1].1
     );
+}
+
+// Safety net: a model that ends a turn without the turn-close token leaves the cache diverged from the
+// re-rendered prompt. The follow-up must reuse the backend's restorable prefix, not reprefill everything.
+async fn diverged_follow_up(replay_start: Option<usize>) -> (Arc<Qwen>, usize) {
+    let (session, backend) = session().await;
+    *backend.output.lock().unwrap() = "Why?<|endoftext|>".to_string();
+    session.reply(vec![ChatMessage::user().with_text("Hi".into())], ChatReplyConfig::default()).await.unwrap();
+    *backend.replay_start.lock().unwrap() = replay_start;
+    let cached_before = backend.cached_tokens.lock().unwrap().len();
+    session.reply(vec![ChatMessage::user().with_text("More".into())], ChatReplyConfig::default()).await.unwrap();
+    (backend, cached_before)
+}
+
+#[tokio::test]
+async fn diverged_cache_reuses_the_restorable_checkpoint_prefix() {
+    let (backend, _) = diverged_follow_up(Some(5)).await;
+    assert_eq!(backend.rewind_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.state_calls.load(Ordering::SeqCst), 1, "a restorable prefix must not reset the backend state");
+    let prefills = backend.prefills.lock().unwrap();
+    let (cached, prefilled) = prefills[1];
+    assert_eq!(cached, 5, "only the restored prefix counts as cached");
+    // The cache now holds the whole rendered prompt: prefix + the prefilled remainder.
+    let rendered =
+        backend.tokenizer.decode(&backend.cached_tokens.lock().unwrap()[..cached + prefilled], false).unwrap();
+    assert!(rendered.contains("<|im_start|>user\nMore<|im_end|>"), "unexpected prompt: {rendered}");
+    assert!(prefilled > 1);
+}
+
+#[tokio::test]
+async fn diverged_cache_without_a_restorable_checkpoint_resets_everything() {
+    let (backend, _) = diverged_follow_up(None).await;
+    assert_eq!(backend.rewind_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.state_calls.load(Ordering::SeqCst), 2, "no checkpoint: the backend state is reset");
+    let prefills = backend.prefills.lock().unwrap();
+    assert_eq!(prefills[1].0, 0);
+    let prompt = backend.tokenizer.decode(&backend.cached_tokens.lock().unwrap(), false).unwrap();
+    assert!(prompt.starts_with("<|im_start|>system"), "unexpected prompt: {prompt}");
+    assert!(prompt.contains("Hi") && prompt.contains("More"));
 }
