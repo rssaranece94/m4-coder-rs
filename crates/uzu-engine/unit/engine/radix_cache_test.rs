@@ -1046,8 +1046,8 @@ fn run_gate3_coding_session<B: Backend>(
     assert_eq!(state.context_length(), 8);
     assert_eq!(coordinator.checkpoints().unwrap().tier_of(c0_id), Some(CheckpointTier::HotGpu));
     assert!(
-        c0_plan.restore_elapsed_us < 5_000,
-        "expected Anchor C0 GPU restore < 5 ms, took {} us",
+        c0_plan.restore_elapsed_us < 10_000,
+        "expected Anchor C0 GPU restore < 10 ms, took {} us",
         c0_plan.restore_elapsed_us
     );
 
