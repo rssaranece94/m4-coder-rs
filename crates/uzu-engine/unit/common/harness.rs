@@ -34,9 +34,9 @@ fn effective_test_threads(
 
 /// Heavy tests (real model weights and the speed/bandwidth gates) are timing-sensitive: they run alone, after the
 /// parallel batch. Same set as the nextest `real-weights` group in `.config/nextest.toml`
-/// (`real_weights|gate5|gate6|gate7`).
+/// (`real_weights|gate5|gate6|gate7|gate8`).
 pub(crate) fn is_heavy_test_name(name: &str) -> bool {
-    ["real_weights", "gate5", "gate6", "gate7"].iter().any(|marker| name.contains(marker))
+    ["real_weights", "gate5", "gate6", "gate7", "gate8"].iter().any(|marker| name.contains(marker))
 }
 
 /// Sums two phase results into one run result (exit code and summary).
@@ -127,6 +127,7 @@ fn harness_heavy_name_predicate_matches_nextest_group() {
         "safetensors_ollama::tests::gate6b_dflash2_greedy_parity_and_speed",
         "gate5_something",
         "gate7_prompt_lookup_speed",
+        "safetensors_ollama::tests::gate8_lookup_deep_verify_parity_and_runs",
         "tests::real_weights_smoke",
         "x::gate6c_ane_linear_1x1_microtest",
     ] {
