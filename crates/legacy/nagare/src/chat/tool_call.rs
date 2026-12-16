@@ -338,6 +338,7 @@ fn json_candidate_name(raw: &str) -> Option<String> {
 pub struct ToolCallArgumentStream {
     state: Arc<Mutex<ArgumentState>>,
     types: ToolParameterTypes,
+    head_gate: bool,
 }
 
 #[derive(Default)]
@@ -360,8 +361,41 @@ impl ToolCallArgumentStream {
         Self {
             state: Arc::new(Mutex::new(ArgumentState::default())),
             types,
+            head_gate: false,
         }
     }
+
+    /// Announces a `<function=NAME>` call only once the first character after the header is
+    /// `<`, `{` or `[`: a header followed by prose is quoted text, not a call, and a name once
+    /// streamed to the client cannot be taken back.
+    pub fn with_head_gate(
+        mut self,
+        enabled: bool,
+    ) -> Self {
+        self.head_gate = enabled;
+        self
+    }
+}
+
+/// Whether the first `<function=` header in a framed call is decided to open a call. Undecided
+/// (nothing after the header yet) counts as not confirmed.
+fn function_head_confirmed(raw: &str) -> bool {
+    let Some(start) = raw.find("<function=") else {
+        return true;
+    };
+    let mut after_name = false;
+    for character in raw[start + "<function=".len()..].chars() {
+        if after_name {
+            if !character.is_whitespace() {
+                return matches!(character, '<' | '{' | '[');
+            }
+        } else if character == '<' {
+            return true;
+        } else if character == '>' || character.is_whitespace() {
+            after_name = true;
+        }
+    }
+    false
 }
 
 #[bindings::export(Implementation)]
@@ -389,7 +423,9 @@ impl ToolCallArgumentStream {
             let call = parse_framed_call(&raw);
             state.key_order = call.params.iter().map(|(key, _)| key.clone()).collect();
             let next = open_arguments_text(&call, &self.types);
-            (call.name, next)
+            let confirmed =
+                !self.head_gate || call.parameter_close != "\n</parameter>" || function_head_confirmed(&raw);
+            (call.name.filter(|_| confirmed), next.filter(|_| confirmed))
         } else {
             (json_candidate_name(&raw), None)
         };

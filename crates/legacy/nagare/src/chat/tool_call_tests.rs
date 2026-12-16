@@ -164,3 +164,20 @@ fn declared_types_discard_partial_results_when_work_is_exhausted() {
         assert_eq!(serialize_param_value("{\"a\": 1}", types.declared("read", "options")), r#""{\"a\": 1}""#);
     }
 }
+
+#[test]
+fn head_gate_withholds_the_name_until_a_call_shaped_character_follows_the_header() {
+    let gated = ToolCallArgumentStream::create(Vec::new()).with_head_gate(true);
+    let plain = ToolCallArgumentStream::create(Vec::new());
+    for raw in ["\n<function=NAME>", "\n<function=NAME>\n", "\n<function=NAME>\nthen words"] {
+        assert_eq!(plain.update(raw.into()).unwrap().name, "NAME", "ungated {raw:?}");
+        assert_eq!(gated.update(raw.into()).unwrap().name, "", "gated {raw:?}");
+    }
+    let gated = ToolCallArgumentStream::create(Vec::new()).with_head_gate(true);
+    assert_eq!(gated.update("\n<function=write>\n<".into()).unwrap().name, "write");
+    let gated = ToolCallArgumentStream::create(Vec::new()).with_head_gate(true);
+    assert_eq!(gated.update("<function=write>\n<parameter=path>\nx".into()).unwrap().name, "write");
+    // the atem format of another model is not gated
+    let gated = ToolCallArgumentStream::create(Vec::new()).with_head_gate(true);
+    assert_eq!(gated.update("<atem:invoke name=\"write\">".into()).unwrap().name, "write");
+}
