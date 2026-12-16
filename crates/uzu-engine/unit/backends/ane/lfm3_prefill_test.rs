@@ -16,8 +16,11 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn surf(rows: usize, cols: usize) -> Arc<AneIoSurface> {
-    Arc::new(AneIoSurface::new_fp16_channel_first(rows, cols).unwrap())
+fn surf(
+    rows: usize,
+    cols: usize,
+) -> Arc<AneIoSurface> {
+    Arc::new(new_linear_surface(rows, cols).unwrap())
 }
 
 // ---- non-finite handling -------------------------------------------------------------------------
@@ -311,4 +314,96 @@ fn pool_reentrant_run_is_rejected_in_debug_builds() {
     }));
     assert!(r.is_err());
     pool.run(2, &|_| {}); // pool still usable
+}
+
+// ---- ANE linear output tail (real ANE; skipped where ANE is unavailable) -------------------------
+
+/// Relative RMS error of `y` against `y_ref` over `rows` of a row-major `[s, out_c]` output.
+fn linear_rows_rel_err(
+    y: &[f32],
+    y_ref: &[f32],
+    out_c: usize,
+    s: usize,
+    rows: std::ops::Range<usize>,
+) -> f64 {
+    let (mut err, mut norm) = (0f64, 0f64);
+    for t in 0..s {
+        for r in rows.clone() {
+            let (a, b) = (y[t * out_c + r] as f64, y_ref[t * out_c + r] as f64);
+            err += (a - b) * (a - b);
+            norm += b * b;
+        }
+    }
+    (err / norm.max(1e-30)).sqrt()
+}
+
+/// The ANE computes a short output tail of a 1x1 linear wrongly at large K and S >= 256: 2048->3088 at S=256
+/// (LFM3's qkvg width, whose last 16 rows are the per-head gates) got the last 16 rows wrong. The surfaces are
+/// built the way LFM3 prefill builds them.
+#[uzu_test]
+fn ane_linear_short_output_tail_matches_cpu() {
+    if !crate::backends::ane::is_available() {
+        return;
+    }
+    let cache = OrionTemplateCache::new();
+    for s in [256usize, 512] {
+        check_linear_tail(&cache, 2048, 3088, s);
+    }
+}
+
+fn check_linear_tail(
+    cache: &OrionTemplateCache,
+    in_c: usize,
+    out_c: usize,
+    s: usize,
+) {
+    let mut seed = 7u64;
+    // `lcg` spans [-2, 0]; shift to zero mean so a shared offset cannot hide per-row errors.
+    let mut centered = || lcg(&mut seed) + 1.0;
+    let x: Vec<f32> = (0..s * in_c).map(|_| centered()).collect();
+    let w: Vec<bf16> = (0..out_c * in_c).map(|_| bf16::from_f32(centered() * 0.02)).collect();
+    let w_surf = bf16_to_fp16_iosurface(&w, out_c, in_c).unwrap();
+    let x_surf = AneIoSurface::new_fp16_channel_first(in_c, s).unwrap();
+    x_surf.write_from_row_major_f32(&x, in_c, s, s).unwrap();
+    let y_surf = new_linear_surface(out_c, s).unwrap();
+    // An output surface without the padded rows is refused, never written past.
+    let tight = AneIoSurface::new_fp16_channel_first(out_c, s).unwrap();
+    let err = cache.eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &tight).unwrap_err();
+    assert!(matches!(&err, AneError::ShapeMismatch(m) if m.contains("linear output")), "{err}");
+    cache.eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf).unwrap();
+    let mut y = vec![0f32; s * out_c];
+    y_surf.read_to_row_major_f32(&mut y, out_c, s, s).unwrap();
+
+    // Reference on fp16-rounded inputs with f32 accumulation, for the first and last 64 rows only.
+    let x16: Vec<f32> = x.iter().map(|&v| f16::from_f32(v).to_f32()).collect();
+    let mut y_ref = vec![0f32; s * out_c];
+    for t in 0..s {
+        for r in (0..64).chain(out_c - 64..out_c) {
+            let w_row = &w[r * in_c..(r + 1) * in_c];
+            let x_row = &x16[t * in_c..(t + 1) * in_c];
+            y_ref[t * out_c + r] = w_row.iter().zip(x_row).map(|(a, b)| f16::from_f32(a.to_f32()).to_f32() * b).sum();
+        }
+    }
+    // fp16 rounding alone gives ~2e-4 here; the broken tail gave ~2e-2.
+    let head = linear_rows_rel_err(&y, &y_ref, out_c, s, 0..64);
+    let tail = linear_rows_rel_err(&y, &y_ref, out_c, s, out_c - 16..out_c);
+    assert!(head < 2e-3, "S={s}: first 64 rows relative RMS error {head:.3e}");
+    assert!(tail < 2e-3, "S={s}: last 16 rows (the short tail) relative RMS error {tail:.3e}");
+}
+
+#[uzu_test]
+fn linear_surfaces_are_padded_to_the_row_alignment_and_zeroed() {
+    use crate::backends::ane::orion_compiler::{ANE_LINEAR_ROW_ALIGN, ane_linear_rows};
+    assert_eq!(ANE_LINEAR_ROW_ALIGN, 64);
+    assert_eq!(ane_linear_rows(3088), 3136);
+    assert_eq!(ane_linear_rows(3072), 3072, "aligned widths are unchanged");
+    assert_eq!(ane_linear_rows(1), 64);
+    let w: Vec<bf16> = (0..3 * 8).map(|i| bf16::from_f32(i as f32 + 1.0)).collect();
+    let s = bf16_to_fp16_iosurface(&w, 3, 8).unwrap();
+    assert!(s.byte_len() >= 64 * 8 * 2);
+    s.read_f16(|v| {
+        assert_eq!(v[3 * 8 - 1].to_f32(), 24.0, "real rows are kept");
+        assert!(v[3 * 8..64 * 8].iter().all(|x| x.to_f32() == 0.0), "padding rows are zero");
+    })
+    .unwrap();
 }

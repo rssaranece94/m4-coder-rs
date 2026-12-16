@@ -2271,7 +2271,8 @@ fn load_stacked_fp16_iosurface(
             all_vals.len()
         )));
     }
-    let surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(total_rows, cols)
+    // Padded to the ANE linear row alignment; the extra rows are zero (see `ANE_LINEAR_ROW_ALIGN`).
+    let surf = crate::backends::ane::orion_compiler::new_linear_surface(total_rows, cols)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let written = surf
         .write_f16(|dst| dst.get_mut(..all_vals.len()).map(|prefix| prefix.copy_from_slice(&all_vals)).is_some())
@@ -2311,7 +2312,8 @@ fn stacked_fp16_iosurface_bytes(
             .checked_add(rows)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "ANE weight row count overflow"))?;
     }
-    total_rows
+    // The surface holds the padded row count (`load_stacked_fp16_iosurface` uses `new_linear_surface`).
+    crate::backends::ane::orion_compiler::ane_linear_rows(total_rows)
         .checked_mul(expected_cols.unwrap_or(0))
         .and_then(|elements| elements.checked_mul(std::mem::size_of::<half::f16>()))
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "ANE weight byte count overflow"))

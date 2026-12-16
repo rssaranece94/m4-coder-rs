@@ -389,11 +389,12 @@ fn stacked_bytes_for(
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn l9_ane_preflight_counts_unpacked_mxfp8_width() {
-    // U32 [4, 8] mxfp8 unpacks to 8 * 4 = 32 FP16 columns => 4 * 32 * 2 bytes.
+    // U32 [4, 8] mxfp8 unpacks to 8 * 4 = 32 FP16 columns; the 4 rows are padded to the ANE linear row
+    // alignment (64) => 64 * 32 * 2 bytes.
     let bytes =
         stacked_bytes_for("l9-mxfp8", serde_json::json!({"quant_type": "mxfp8"}), "U32", serde_json::json!([4, 8]))
             .expect("valid mxfp8 weight");
-    assert_eq!(bytes, 4 * 32 * 2);
+    assert_eq!(bytes, crate::backends::ane::orion_compiler::ane_linear_rows(4) * 32 * 2);
 }
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
@@ -401,7 +402,7 @@ fn l9_ane_preflight_counts_unpacked_mxfp8_width() {
 fn l9_ane_preflight_keeps_bf16_width() {
     let bytes = stacked_bytes_for("l9-bf16", serde_json::json!({}), "BF16", serde_json::json!([4, 8]))
         .expect("valid bf16 weight");
-    assert_eq!(bytes, 4 * 8 * 2);
+    assert_eq!(bytes, crate::backends::ane::orion_compiler::ane_linear_rows(4) * 8 * 2);
 }
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
@@ -476,7 +477,10 @@ fn l9_ane_preflight_bytes_match_real_load_bytes() {
         let preflight = super::stacked_fp16_iosurface_bytes(&manifest, &[key]).expect("preflight");
         let (rows, cols, vals) = super::read_ollama_linear_parts_raw(&manifest, key).expect("real load");
         assert_eq!(vals.len(), rows * cols, "{test}");
-        assert_eq!(preflight, vals.len() * std::mem::size_of::<half::f16>(), "{test}: preflight vs real load bytes");
+        // The load allocates the rows padded to the ANE linear row alignment (`new_linear_surface`); the
+        // governor reservation counts the same padded rows.
+        let padded = crate::backends::ane::orion_compiler::ane_linear_rows(rows) * cols;
+        assert_eq!(preflight, padded * std::mem::size_of::<half::f16>(), "{test}: preflight vs real load bytes");
         fs::remove_dir_all(root).unwrap();
     }
 }

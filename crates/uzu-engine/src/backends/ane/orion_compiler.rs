@@ -8,10 +8,53 @@ use std::{
     sync::{Arc, Condvar, Mutex},
 };
 
-#[cfg(test)]
 use half::f16;
 
 use super::{ANE_SEQ_BUCKETS, AneError, iosurface_bridge::AneIoSurface, runtime::AneCompiledModel};
+
+/// Output-row alignment of every ANE 1x1 linear. The ANE computed a short output tail wrongly: 2048->3088 at
+/// S=256 (LFM3's qkvg width, whose last 16 rows are the per-head gates) got rows 3072..3088 wrong, and 3080
+/// failed the same way, while widths that are multiples of 64 were exact (measured on M3 Pro, macOS 26.7).
+/// Templates are compiled at the padded width; weight rows past `out_c` are zero and output rows past `out_c`
+/// are never read.
+pub const ANE_LINEAR_ROW_ALIGN: usize = 64;
+
+/// Rows the ANE runs for a linear with `out_c` outputs: `out_c` rounded up to [`ANE_LINEAR_ROW_ALIGN`].
+pub fn ane_linear_rows(out_c: usize) -> usize {
+    out_c.next_multiple_of(ANE_LINEAR_ROW_ALIGN)
+}
+
+/// Allocates a channel-first FP16 surface for a linear weight `[rows, cols]` or output `[rows, seq]`, with room
+/// for [`ane_linear_rows`]`(rows)` rows. Rows past `rows` are zeroed, so padded weight rows contribute nothing.
+pub fn new_linear_surface(
+    rows: usize,
+    cols: usize,
+) -> Result<AneIoSurface, AneError> {
+    let surf = AneIoSurface::new_fp16_channel_first(ane_linear_rows(rows), cols)?;
+    surf.write_f16(|dst| dst[rows * cols..].fill(f16::ZERO))?;
+    Ok(surf)
+}
+
+/// Errors unless `surf` holds at least `rows x cols` FP16 values.
+fn require_fp16_capacity(
+    surf: &AneIoSurface,
+    rows: usize,
+    cols: usize,
+    what: &str,
+) -> Result<(), AneError> {
+    let bytes = rows
+        .checked_mul(cols)
+        .and_then(|e| e.checked_mul(std::mem::size_of::<f16>()))
+        .ok_or_else(|| AneError::ShapeMismatch(format!("{what} shape {rows}x{cols} overflows usize")))?;
+    if surf.byte_len() < bytes {
+        return Err(AneError::ShapeMismatch(format!(
+            "{what} surface holds {} bytes, needs {bytes} ({rows}x{cols} fp16, rows padded to {ANE_LINEAR_ROW_ALIGN}); \
+             allocate it with new_linear_surface",
+            surf.byte_len()
+        )));
+    }
+    Ok(())
+}
 
 /// Rounds `seq_len` up to the smallest Orion bucket in `{64, 256, 512}` (clamped to 512).
 pub fn choose_seq_bucket(seq_len: u32) -> u32 {
@@ -252,6 +295,9 @@ impl OrionTemplateCache {
         out_c: u32,
         seq_bucket: u32,
     ) -> Result<Arc<Mutex<AneCompiledModel>>, AneError> {
+        // Compile at the padded width (see `ANE_LINEAR_ROW_ALIGN`); widths that pad alike share one template.
+        let out_c = u32::try_from(ane_linear_rows(out_c as usize))
+            .map_err(|_| AneError::ShapeMismatch(format!("linear width {out_c} overflows when padded")))?;
         let key = OrionTemplateKey::Linear1x1 {
             in_c,
             out_c,
@@ -311,6 +357,12 @@ impl OrionTemplateCache {
         w: &AneIoSurface,
         y: &AneIoSurface,
     ) -> Result<(), AneError> {
+        // The padded template reads and writes `ane_linear_rows(out_c)` rows: refuse surfaces without that room
+        // instead of letting the ANE run past them.
+        let rows = ane_linear_rows(out_c as usize);
+        require_fp16_capacity(x, in_c as usize, seq_bucket as usize, "linear input")?;
+        require_fp16_capacity(w, rows, in_c as usize, "linear weight")?;
+        require_fp16_capacity(y, rows, seq_bucket as usize, "linear output")?;
         let model = self.get_or_compile_linear_1x1(in_c, out_c, seq_bucket)?;
         let guard = model.lock().unwrap_or_else(|e| e.into_inner());
         guard.evaluate(&[x, w], &[y])

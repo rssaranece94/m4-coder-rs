@@ -1950,13 +1950,13 @@ fn gate6c_ane_linear_1x1_microtest() {
         }
         let x_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(in_c, s).unwrap();
         x_surf.write_from_row_major_f32(&x_rm, in_c, s, s).unwrap();
-        let w_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, in_c).unwrap();
+        let w_surf = crate::backends::ane::orion_compiler::new_linear_surface(out_c, in_c).unwrap();
         w_surf.write_f16(|dst| {
             for (d, &v) in dst[..out_c * in_c].iter_mut().zip(w_rm.iter()) {
                 *d = half::f16::from_f32(v);
             }
         }).unwrap();
-        let y_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, s).unwrap();
+        let y_surf = crate::backends::ane::orion_compiler::new_linear_surface(out_c, s).unwrap();
         cache.eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf).unwrap();
         let mut y_ane = vec![0.0f32; s * out_c];
         y_surf.read_to_row_major_f32(&mut y_ane, out_c, s, s).unwrap();

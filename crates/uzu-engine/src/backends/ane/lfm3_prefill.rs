@@ -11,12 +11,12 @@ use half::{bf16, f16};
 use super::{
     ANE_PREFILL_MIN_BATCH, AneError,
     iosurface_bridge::AneIoSurface,
-    orion_compiler::{OrionTemplateCache, choose_seq_bucket},
+    orion_compiler::{OrionTemplateCache, ane_linear_rows, choose_seq_bucket, new_linear_surface},
 };
-use crate::engine::governor::{
-    GpuPriorityArbiter, MemoryGovernor, MemoryGovernorError, MemoryReservationGuard, ModelRole,
+use crate::{
+    engine::governor::{GpuPriorityArbiter, MemoryGovernor, MemoryGovernorError, MemoryReservationGuard, ModelRole},
+    safetensors_ollama::{cpu_e4m3_to_f32, cpu_e8m0_to_f32},
 };
-use crate::safetensors_ollama::{cpu_e4m3_to_f32, cpu_e8m0_to_f32};
 
 #[derive(Clone)]
 pub enum AneLfm3MixerWeights {
@@ -116,7 +116,7 @@ pub fn mxfp8_to_fp16_iosurface(
             scales.len()
         )));
     }
-    let surf = AneIoSurface::new_fp16_channel_first(rows, cols)?;
+    let surf = new_linear_surface(rows, cols)?;
     let non_finite = surf.write_f16(|dst| {
         let mut non_finite = 0usize;
         for r in 0..rows {
@@ -162,7 +162,7 @@ pub fn bf16_to_fp16_iosurface(
             weights.len()
         )));
     }
-    let surf = AneIoSurface::new_fp16_channel_first(rows, cols)?;
+    let surf = new_linear_surface(rows, cols)?;
     let non_finite = surf.write_f16(|dst| {
         let mut non_finite = 0usize;
         for (dst_elem, &src_elem) in dst[..rows * cols].iter_mut().zip(weights.iter()) {
@@ -763,7 +763,9 @@ pub(crate) fn validate_coprocessor_shapes(
     if output_norm.len() != d {
         return mismatch(format!("output_norm length {} != model_dim {d}", output_norm.len()));
     }
+    // Every weight here feeds an ANE linear with `rows` outputs, which reads `ane_linear_rows(rows)` rows.
     let need = |surf: &AneIoSurface, rows: usize, cols: usize, what: &str| -> Result<(), AneError> {
+        let rows = ane_linear_rows(rows);
         let bytes = rows
             .checked_mul(cols)
             .and_then(|e| e.checked_mul(std::mem::size_of::<f16>()))
@@ -896,7 +898,7 @@ impl AneLfm3Coprocessor {
             self.templates.get_or_compile_linear_1x1(self.hidden_dim, self.model_dim, bucket)?;
             self.templates.get_or_compile_linear_1x1(self.model_dim, 3 * self.model_dim, bucket)?;
             self.templates.get_or_compile_linear_1x1(self.model_dim, self.model_dim, bucket)?;
-            // QKVG width for LFM3: (16 + 2*4)*128 + 16 = 3088
+            // QKVG width for LFM3: (16 + 2*4)*128 + 16 = 3088 (compiled as 3136, see ane_linear_rows)
             if let Some(first_attn) = self.layers.iter().find_map(|l| match &l.mixer {
                 AneLfm3MixerWeights::Attention {
                     num_heads,
@@ -1041,12 +1043,12 @@ impl AneLfm3Coprocessor {
             .unwrap_or(3 * d);
 
         let x_surf_512 = AneIoSurface::new_fp16_channel_first(d, max_bucket)?;
-        let y_model_512 = AneIoSurface::new_fp16_channel_first(d, max_bucket)?;
-        let y_3d_512 = AneIoSurface::new_fp16_channel_first(3 * d, max_bucket)?;
-        let y_up_512 = AneIoSurface::new_fp16_channel_first(hd_mlp, max_bucket)?;
-        let y_gt_512 = AneIoSurface::new_fp16_channel_first(hd_mlp, max_bucket)?;
+        let y_model_512 = new_linear_surface(d, max_bucket)?;
+        let y_3d_512 = new_linear_surface(3 * d, max_bucket)?;
+        let y_up_512 = new_linear_surface(hd_mlp, max_bucket)?;
+        let y_gt_512 = new_linear_surface(hd_mlp, max_bucket)?;
         let y_qkvg_512 = if max_qkvg != 3 * d {
-            Some(AneIoSurface::new_fp16_channel_first(max_qkvg, max_bucket)?)
+            Some(new_linear_surface(max_qkvg, max_bucket)?)
         } else {
             None
         };
@@ -1074,12 +1076,12 @@ impl AneLfm3Coprocessor {
             } else {
                 Some((
                     AneIoSurface::new_fp16_channel_first(d, bucket_sz)?,
-                    AneIoSurface::new_fp16_channel_first(d, bucket_sz)?,
-                    AneIoSurface::new_fp16_channel_first(3 * d, bucket_sz)?,
-                    AneIoSurface::new_fp16_channel_first(hd_mlp, bucket_sz)?,
-                    AneIoSurface::new_fp16_channel_first(hd_mlp, bucket_sz)?,
+                    new_linear_surface(d, bucket_sz)?,
+                    new_linear_surface(3 * d, bucket_sz)?,
+                    new_linear_surface(hd_mlp, bucket_sz)?,
+                    new_linear_surface(hd_mlp, bucket_sz)?,
                     if max_qkvg != 3 * d {
-                        Some(AneIoSurface::new_fp16_channel_first(max_qkvg, bucket_sz)?)
+                        Some(new_linear_surface(max_qkvg, bucket_sz)?)
                     } else {
                         None
                     },
