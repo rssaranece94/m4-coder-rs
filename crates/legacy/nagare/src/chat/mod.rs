@@ -760,7 +760,34 @@ impl ChatSession {
         let cancel_token = cancel_token_to_return.inner().clone();
         let (sender, receiver) = mpsc::unbounded_channel();
         let session = self.clone();
-        let turn = async move { session.execute_turn(sender, input, config, cancel_token).await }.in_current_span();
+        let session_state = self.state.clone();
+        let session_messages = self.messages.clone();
+        let history_len = self.messages.lock().await.len();
+        let panic_sender = sender.clone();
+        let turn = async move {
+            // A panic inside generation (a backend or Metal failure) would otherwise end this task with the session
+            // stuck in Generation, so every later request fails with "Unable to perform operation in current state"
+            // until the server restarts, and the caller gets an empty reply. The token session's prefix is already
+            // marked invalid while a stream runs, so the next request resets the backend state and re-prefills.
+            // The history goes back to how it was before the turn, as for a turn that fails with an error.
+            let outcome = std::panic::AssertUnwindSafe(session.execute_turn(sender, input, config, cancel_token))
+                .catch_unwind()
+                .await;
+            if let Err(payload) = outcome {
+                let reason = payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                tracing::error!("chat turn panicked: {reason}; session returned to idle");
+                session_messages.lock().await.truncate(history_len);
+                *session_state.lock().await = ChatSessionState::Idle;
+                let _ = panic_sender.send(ChatSessionStreamChunk::Error {
+                    error: ChatSessionError::backend(format!("generation panicked: {reason}")),
+                });
+            }
+        }
+        .in_current_span();
         #[cfg(feature = "bindings-pyo3")]
         bindings_pyo3::spawn_with_current_task_locals(turn);
         #[cfg(not(feature = "bindings-pyo3"))]
@@ -1125,6 +1152,45 @@ mod tests {
         }
     }
 
+    /// Answers with text unless the input holds a message with the text "panic"; then the backend panics, as a
+    /// Metal or engine failure inside generation would.
+    struct PanicsOnPanicMessage;
+
+    impl BackendInstance for PanicsOnPanicMessage {
+        type StreamConfig = ChatReplyConfig;
+        type StreamInput = Vec<ChatMessage>;
+        type StreamOutput = BackendOutput;
+        type StreamMetrics = Option<Infallible>;
+
+        fn state(&self) -> Pin<Box<dyn Future<Output = Result<Box<dyn State>, Error>> + Send + '_>> {
+            Box::pin(async { Ok(Box::new(EmptyState) as Box<dyn State>) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            input: &'a Self::StreamInput,
+            _state: &'a mut dyn State,
+            _config: Self::StreamConfig,
+            _cancel_token: CancellationToken,
+        ) -> Pin<Box<dyn InstanceStream<Item = Result<BackendOutput, Error>, Metrics = Self::StreamMetrics> + Send + 'a>>
+        {
+            Box::pin(NoMetricsStream::new(futures::stream::once(async move {
+                if input.iter().any(|message| message.text().as_deref() == Some("panic")) {
+                    panic!("simulated backend panic");
+                }
+                Ok(BackendOutput {
+                    text: Some("Answer".to_string()),
+                    finish_reason: Some(ChatReplyFinishReason::Stop),
+                    ..Default::default()
+                })
+            })))
+        }
+
+        fn peak_memory_usage(&self) -> Option<usize> {
+            None
+        }
+    }
+
     /// Answers with text unless the input holds a message with the text "broken"; then it fails before any output.
     struct FailsOnBrokenMessage;
 
@@ -1336,6 +1402,21 @@ mod tests {
             }
         }
         result
+    }
+
+    #[tokio::test]
+    async fn a_panicking_turn_reports_an_error_and_leaves_the_session_usable() {
+        let session = clock_session(Arc::new(PanicsOnPanicMessage)).await;
+
+        let error = tokio::time::timeout(Duration::from_secs(5), finished_turn(&session, "panic"))
+            .await
+            .expect("the panicking turn must end its stream")
+            .expect_err("a panic must reach the caller as an error, not an empty reply");
+        assert!(error.to_string().contains("panicked"), "unexpected error: {error}");
+        assert_eq!(session.state().await, ChatSessionState::Idle);
+
+        let answer = tokio::time::timeout(Duration::from_secs(5), finished_turn(&session, "Hello")).await.unwrap();
+        assert_eq!(answer.unwrap().as_deref(), Some("Answer"));
     }
 
     #[tokio::test]
