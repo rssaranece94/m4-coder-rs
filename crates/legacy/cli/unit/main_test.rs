@@ -75,3 +75,21 @@ fn prompt_lookup_flag_is_unset_by_default_and_parses_bare_or_explicit() {
     assert_eq!(prompt_lookup(&["--prompt-lookup", "--port", "9000"]).unwrap(), Some(true));
     assert!(prompt_lookup(&["--prompt-lookup=maybe"]).is_err());
 }
+
+fn tool_call_recovery(args: &[&str]) -> Result<bool, clap::Error> {
+    match parse(args)?.command {
+        Some(Commands::Server {
+            tool_call_recovery,
+            ..
+        }) => Ok(tool_call_recovery),
+        _ => unreachable!("server subcommand"),
+    }
+}
+
+#[test]
+fn tool_call_recovery_flag_is_off_by_default() {
+    assert!(!tool_call_recovery(&[]).unwrap());
+    assert!(tool_call_recovery(&["--tool-call-recovery"]).unwrap());
+    assert!(tool_call_recovery(&["--tool-call-recovery", "--port", "9000"]).unwrap());
+    assert!(tool_call_recovery(&["--tool-call-recovery=true"]).is_err());
+}

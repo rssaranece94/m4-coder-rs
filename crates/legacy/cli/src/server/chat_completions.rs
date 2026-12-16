@@ -53,6 +53,7 @@ use crate::{
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
         request_info::{CacheBypass, RequestInfo},
         request_log::RequestLog,
+        tool_recovery::{ToolRecovery, candidate_texts, hold_boundary},
     },
 };
 
@@ -87,6 +88,8 @@ pub struct ChatOptions {
     pub max_body_mb: u64,
     /// Reject `n > 1` and malformed `stop` (not a string or up to 4 strings) instead of ignoring them.
     pub strict_openai_params: bool,
+    /// Keep quoted tool-call tags as text and recover drifted trailing calls.
+    pub tool_call_recovery: bool,
     /// Most coder requests allowed to wait for the session before 429; `None` is unlimited.
     pub max_queued_requests: Option<usize>,
 }
@@ -96,6 +99,7 @@ impl Default for ChatOptions {
         Self {
             max_body_mb: DEFAULT_MAX_BODY_MB,
             strict_openai_params: false,
+            tool_call_recovery: false,
             max_queued_requests: None,
         }
     }
@@ -1602,6 +1606,7 @@ async fn run_blocking(
     prefix_cache: bool,
     cache_gate: CacheGate,
     parameter_types: ToolParameterTypes,
+    recovery: Option<ToolRecovery>,
     stop: Option<StopMatcher>,
     is_sidecar: bool,
     arbiter: Option<GpuPriorityArbiter>,
@@ -1738,13 +1743,13 @@ async fn run_blocking(
     let stopped = stopped_text.is_some();
     // A stop match ends the reply there: anything the model went on to write (tool calls
     // included) is not part of the answer.
-    let tool_calls = if stopped {
+    let mut tool_calls = if stopped {
         None
     } else {
         reply_tool_calls(&reply.message, &parameter_types)
     };
     // OpenAI sets content to null (not "") on tool call replies.
-    let content = match stopped_text {
+    let mut content = match stopped_text {
         Some(truncated) => Some(truncated),
         None => reply.message.text().or_else(|| tool_calls.is_none().then(String::new)),
     };
@@ -1757,17 +1762,39 @@ async fn run_blocking(
     // OpenAI has no finish reason for this; providers signal terminal errors with
     // unrecognized reasons (pi maps them to a thrown provider error), so the turn
     // fails loudly instead of stalling on an absent or incomplete tool_calls array.
-    let has_unfinished_candidates = !stopped
+    let mut has_unfinished_candidates = !stopped
         && reply.message.content.iter().any(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. }));
+    let mut notes = Vec::new();
+    // A drifted trailing call (see `tool_recovery`) becomes a normal tool call. Only a reply that
+    // ended with `stop`, or whose tool-call group could not be parsed, is looked at.
+    if let Some(recovery) = recovery.as_ref().filter(|_| {
+        !stopped
+            && tool_calls.is_none()
+            && (finish_reason == "stop" || (finish_reason == "tool_calls" && has_unfinished_candidates))
+    }) && let Some(recovered) =
+        recovery.recover(&reply.message.text().unwrap_or_default(), &candidate_texts(&reply.message))
+    {
+        notes.push(format!("recovered {} drifted tool call(s)", recovered.calls.len()));
+        tool_calls = Some(recovered.calls.iter().map(|call| oai_tool_call(None, call)).collect());
+        content = (!recovered.text.is_empty()).then_some(recovered.text);
+        finish_reason = "tool_calls".to_string();
+        has_unfinished_candidates = false;
+    }
     if finish_reason == "tool_calls" && (tool_calls.is_none() || has_unfinished_candidates) {
         finish_reason = "malformed_tool_call".to_string();
+    }
+    if recovery.is_some()
+        && finish_reason == "stop"
+        && tool_calls.is_none()
+        && content.as_deref().is_some_and(|text| text.contains("<tool_call>") || text.contains("<function="))
+    {
+        notes.push("kept quoted tool-call tags as text".to_string());
     }
     let wrapped_arguments = if stopped {
         0
     } else {
         reply.message.tool_calls().iter().filter(|call| call.arguments.json.contains(UNPARSED_ARGUMENTS_KEY)).count()
     };
-    let mut notes = Vec::new();
     if has_unfinished_candidates {
         notes.push("model generated unfinished tool call(s)".to_string());
     }
@@ -1805,6 +1832,7 @@ async fn run_stream(
     prefix_cache: bool,
     cache_gate: CacheGate,
     parameter_types: ToolParameterTypes,
+    recovery: Option<ToolRecovery>,
     stop: Option<StopMatcher>,
     is_sidecar: bool,
     arbiter: Option<GpuPriorityArbiter>,
@@ -1876,6 +1904,7 @@ async fn run_stream(
     let mut finish_reason = "stop".to_string();
     let mut final_stats: Option<ChatReplyStats> = None;
     let mut final_had_candidates = false;
+    let mut final_candidates: Vec<String> = Vec::new();
     let mut wrapped_arguments = 0usize;
     let mut errored = false;
 
@@ -1926,7 +1955,14 @@ async fn run_stream(
                         return;
                     }
                 }
-                let text = reply.message.text().unwrap_or_default();
+                let full_text = reply.message.text().unwrap_or_default();
+                // With recovery on, text that may be the start of a drifted trailing call is held
+                // back until the reply ends: it is either recovered as a call or flushed as text.
+                let text = if recovery.is_some() {
+                    full_text[..hold_boundary(&full_text)].to_string()
+                } else {
+                    full_text.clone()
+                };
                 let start = (emitted..=text.len()).find(|&index| text.is_char_boundary(index)).unwrap_or(text.len());
                 if !withhold_stream_text(has_tools, &text) && text.len() > start {
                     emitted = text.len();
@@ -1976,11 +2012,10 @@ async fn run_stream(
                     let index = finished_count + offset;
                     // Candidates carry partial markup as a JSON string document or a JSON object.
                     let raw = serde_json::from_str::<String>(&value.json).unwrap_or_else(|_| value.json.clone());
-                    let deltas = tool_call_streamers.entry(index).or_insert_with(ToolCallStreamer::new).update(
-                        index,
-                        &raw,
-                        &parameter_types,
-                    );
+                    let deltas = tool_call_streamers
+                        .entry(index)
+                        .or_insert_with(|| ToolCallStreamer::new().with_head_gate(recovery.is_some()))
+                        .update(index, &raw, &parameter_types);
                     let deltas = match deltas {
                         Ok(deltas) => deltas,
                         Err(error) => {
@@ -2066,12 +2101,15 @@ async fn run_stream(
                     finish_reason = map_finish_reason(reason);
                 }
                 final_stats = Some(reply.stats.clone());
-                final_text = text;
+                final_text = full_text;
                 final_had_candidates = reply
                     .message
                     .content
                     .iter()
                     .any(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. }));
+                if recovery.is_some() {
+                    final_candidates = candidate_texts(&reply.message);
+                }
             },
             ChatSessionStreamChunk::ToolResults {
                 ..
@@ -2090,6 +2128,19 @@ async fn run_stream(
     }
 
     if !errored {
+        let mut notes = Vec::new();
+        // A drifted trailing call (see `tool_recovery`) becomes a normal tool call: its text is cut
+        // from what is flushed below and the call is sent after it.
+        let mut recovered_calls = Vec::new();
+        if let Some(recovery) = recovery.as_ref().filter(|_| {
+            !stopped
+                && emitted_tool_calls == 0
+                && (finish_reason == "stop" || (finish_reason == "tool_calls" && final_had_candidates))
+        }) && let Some(recovered) = recovery.recover(&final_text, &final_candidates)
+        {
+            final_text = recovered.text;
+            recovered_calls = recovered.calls;
+        }
         // Flush withheld text that survived in the final message.
         // Text that was reclassified into tool calls is gone from it and stays suppressed.
         let start =
@@ -2129,6 +2180,30 @@ async fn run_stream(
                 return;
             }
         }
+        if !recovered_calls.is_empty() {
+            notes.push(format!("recovered {} drifted tool call(s)", recovered_calls.len()));
+            for (index, call) in recovered_calls.iter().enumerate() {
+                let sent = sender.send(Event::data(chunk_json(
+                    &id,
+                    &model,
+                    created,
+                    StreamDelta {
+                        tool_calls: Some(vec![oai_tool_call(Some(index), call)]),
+                        ..StreamDelta::default()
+                    },
+                    None,
+                    None,
+                )));
+                if sent.is_err() {
+                    cancel_and_drain(&stream).await;
+                    log.fail("client disconnected");
+                    return;
+                }
+            }
+            emitted_tool_calls = recovered_calls.len();
+            finish_reason = "tool_calls".to_string();
+            final_had_candidates = false;
+        }
         if stopped {
             // A stop sequence ends the reply as a plain stop, whatever the backend reported.
             finish_reason = "stop".to_string();
@@ -2141,7 +2216,13 @@ async fn run_stream(
         if finish_reason == "tool_calls" && (emitted_tool_calls == 0 || final_had_candidates) {
             finish_reason = "malformed_tool_call".to_string();
         }
-        let mut notes = Vec::new();
+        if recovery.is_some()
+            && finish_reason == "stop"
+            && emitted_tool_calls == 0
+            && (final_text.contains("<tool_call>") || final_text.contains("<function="))
+        {
+            notes.push("kept quoted tool-call tags as text".to_string());
+        }
         if final_had_candidates {
             notes.push("model generated unfinished tool call(s)".to_string());
         }
@@ -2359,6 +2440,11 @@ pub async fn handle_chat_completions(
     // The parser keeps every argument the text the model wrote; the declared
     // schemas restore the types when replies cross back into the OpenAI wire format.
     let parameter_types = tool_parameter_types(request.tools.as_deref());
+    // Only for the tools the model was shown (`tool_choice` may hide them all).
+    let recovery = chat.options.tool_call_recovery.then(|| {
+        let active = choose_tools(request.tools.as_deref(), request.tool_choice.as_ref()).unwrap_or_default();
+        ToolRecovery::new(&active, parameter_types.clone())
+    });
 
     let id = request_info.id.as_str().to_owned();
     if is_stream {
@@ -2378,6 +2464,7 @@ pub async fn handle_chat_completions(
                     tainted: Arc::clone(&target.cache_tainted),
                 },
                 parameter_types,
+                recovery,
                 stop,
                 route.is_sidecar,
                 arbiter,
@@ -2407,6 +2494,7 @@ pub async fn handle_chat_completions(
                     tainted: Arc::clone(&target.cache_tainted),
                 },
                 parameter_types,
+                recovery,
                 stop,
                 route.is_sidecar,
                 arbiter,

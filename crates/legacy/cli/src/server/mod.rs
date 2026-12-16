@@ -12,6 +12,7 @@ pub mod models;
 pub mod request_log;
 pub mod runner;
 pub mod state;
+pub mod tool_recovery;
 
 pub use chat_completions::{ChatState, handle_chat_completions};
 pub use decisions::{DecisionState, handle_decisions, handle_system_one};

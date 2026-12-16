@@ -84,6 +84,8 @@ pub struct HardeningOptions {
     pub api_key: Option<String>,
     pub max_body_mb: u64,
     pub strict_openai_params: bool,
+    /// Keep quoted tool-call tags as text and recover drifted trailing calls (see `--tool-call-recovery`).
+    pub tool_call_recovery: bool,
     pub max_queued_requests: Option<usize>,
 }
 
@@ -93,6 +95,7 @@ impl Default for HardeningOptions {
             api_key: None,
             max_body_mb: DEFAULT_MAX_BODY_MB,
             strict_openai_params: false,
+            tool_call_recovery: false,
             max_queued_requests: None,
         }
     }
@@ -131,8 +134,14 @@ pub async fn run_server(
         api_key,
         max_body_mb,
         strict_openai_params,
+        tool_call_recovery,
         max_queued_requests,
     } = hardening;
+    // Read by the tool-call parser while it builds messages; set before any request runs.
+    hanashi::chat::hanashi::messages::streamed::set_tool_call_recovery(tool_call_recovery);
+    if tool_call_recovery {
+        tracing::info!("tool call recovery enabled");
+    }
     let file_logger = if verbose_file_logs {
         let cache_dir = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -357,6 +366,7 @@ pub async fn run_server(
             options: ChatOptions {
                 max_body_mb,
                 strict_openai_params,
+                tool_call_recovery,
                 max_queued_requests,
             },
             queued_requests: Arc::new(AtomicUsize::new(0)),

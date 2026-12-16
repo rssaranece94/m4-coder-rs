@@ -143,6 +143,34 @@ impl BackendInstance for ScriptedMessageInstance {
                 Ok(candidate("beta")),
             ])));
         }
+        // `FORCE_SCRIPT|[{"text": "...", "candidate": "...", "finish": "stop"|"tool_calls"}, ...]` replays
+        // those outputs: `text` is the whole text so far, `candidate` an unfinished tool call.
+        if let Some(script) = input
+            .iter()
+            .map(|message| message.text().unwrap_or_default())
+            .find_map(|text| text.strip_prefix("FORCE_SCRIPT|").map(str::to_string))
+        {
+            let steps: Vec<serde_json::Value> = serde_json::from_str(&script).expect("script is a JSON array");
+            let outputs: Vec<Result<Output, Error>> = steps
+                .iter()
+                .map(|step| {
+                    Ok(Output {
+                        text: step["text"].as_str().map(str::to_string),
+                        tool_calls: step["candidate"]
+                            .as_str()
+                            .map(|candidate| ToolCallState::Candidate(candidate.to_string()))
+                            .into_iter()
+                            .collect(),
+                        finish_reason: step["finish"].as_str().map(|finish| match finish {
+                            "tool_calls" => ChatReplyFinishReason::ToolCalls,
+                            _ => ChatReplyFinishReason::Stop,
+                        }),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            return Box::pin(NoMetricsStream::new(futures_util::stream::iter(outputs)));
+        }
         // `FORCE_BARE_TOOL|a|b` streams the pieces as growing text (a bare-JSON tool call), then
         // finishes the turn with that text rewritten into a finished tool call, as the session does
         // for bare-JSON formats. Checked before `FORCE_PIECES` so an earlier turn of the same
@@ -999,6 +1027,7 @@ struct SseResult {
     content: String,
     content_chunks: Vec<String>,
     finish_reason: Option<String>,
+    tool_calls: Vec<serde_json::Value>,
     raw: String,
 }
 
@@ -1006,6 +1035,7 @@ fn parse_sse(raw: String) -> SseResult {
     let mut content = String::new();
     let mut content_chunks = Vec::new();
     let mut finish_reason = None;
+    let mut tool_calls = Vec::new();
     for line in raw.lines() {
         let Some(data) = line.strip_prefix("data:") else {
             continue;
@@ -1018,6 +1048,9 @@ fn parse_sse(raw: String) -> SseResult {
             content.push_str(piece);
             content_chunks.push(piece.to_string());
         }
+        if let Some(calls) = chunk["choices"][0]["delta"]["tool_calls"].as_array() {
+            tool_calls.extend(calls.iter().cloned());
+        }
         if let Some(reason) = chunk["choices"][0]["finish_reason"].as_str() {
             finish_reason = Some(reason.to_string());
         }
@@ -1026,6 +1059,7 @@ fn parse_sse(raw: String) -> SseResult {
         content,
         content_chunks,
         finish_reason,
+        tool_calls,
         raw,
     }
 }
@@ -1261,4 +1295,217 @@ async fn queued_stream_sends_sse_keepalive_comments_while_waiting_for_the_sessio
     assert_eq!(text.trim_end().lines().last(), Some("data:[DONE]"), "{text}");
     let first_data = text.lines().find(|line| line.starts_with("data:")).unwrap();
     assert!(first_data.contains("\"role\":\"assistant\""), "{first_data}");
+}
+
+// Tool call recovery (`--tool-call-recovery`).
+
+fn write_file_tools() -> serde_json::Value {
+    serde_json::json!([{"type": "function", "function": {"name": "write_file", "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+        "required": ["path", "content"],
+        "additionalProperties": false
+    }}}])
+}
+
+const DRIFT: &str = "function_calls>\n<invoke name=\"write_file\">\n<parameter name=\"path\">a.txt</parameter>\n<parameter name=\"content\">hello</parameter>\n</invoke>\n</function_calls>";
+
+async fn recovery_client(enabled: bool) -> Client {
+    let (mut state, _, _) = test_chat_state().await;
+    state.options.tool_call_recovery = enabled;
+    client_with_state(state).await
+}
+
+/// What one scripted reply came back as, from either server path.
+struct Reply {
+    content: String,
+    finish_reason: String,
+    tool_calls: Vec<(String, serde_json::Value)>,
+}
+
+async fn script_reply(
+    client: &Client,
+    stream: bool,
+    steps: serde_json::Value,
+) -> Reply {
+    let body = serde_json::json!({
+        "model": CODER_DEFAULT_MODEL,
+        "stream": stream,
+        "tools": write_file_tools(),
+        "messages": [{"role": "user", "content": format!("FORCE_SCRIPT|{steps}")}]
+    });
+    if stream {
+        let result = stream_chat(client, body).await;
+        // Argument fragments of one streamed call are concatenated by index.
+        let mut calls: Vec<(String, String)> = Vec::new();
+        for delta in &result.tool_calls {
+            let index = delta["index"].as_u64().unwrap() as usize;
+            if calls.len() <= index {
+                calls.resize(index + 1, (String::new(), String::new()));
+            }
+            calls[index].0.push_str(delta["function"]["name"].as_str().unwrap_or_default());
+            calls[index].1.push_str(delta["function"]["arguments"].as_str().unwrap_or_default());
+        }
+        Reply {
+            content: result.content,
+            finish_reason: result.finish_reason.unwrap(),
+            tool_calls: calls
+                .into_iter()
+                .map(|(name, arguments)| (name, serde_json::from_str(&arguments).unwrap()))
+                .collect(),
+        }
+    } else {
+        let body = blocking_chat(client, body).await;
+        let choice = &body["choices"][0];
+        Reply {
+            content: choice["message"]["content"].as_str().unwrap_or_default().to_string(),
+            finish_reason: choice["finish_reason"].as_str().unwrap().to_string(),
+            tool_calls: choice["message"]["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|call| {
+                    (
+                        call["function"]["name"].as_str().unwrap().to_string(),
+                        serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+fn candidate_json(
+    raw: &str,
+    trailing: bool,
+) -> String {
+    let mut object = serde_json::json!({"arguments": {}, "raw": raw});
+    if trailing {
+        object["trailing"] = serde_json::json!(true);
+    }
+    object.to_string()
+}
+
+fn write_file_call() -> (String, serde_json::Value) {
+    ("write_file".to_string(), serde_json::json!({"path": "a.txt", "content": "hello"}))
+}
+
+#[tokio::test]
+async fn drifted_tool_call_group_is_recovered_on_both_paths_only_with_the_flag() {
+    let steps = serde_json::json!([
+        {"text": "Saving."},
+        {"text": "Saving.", "candidate": candidate_json(&format!("\n{DRIFT}\n"), false), "finish": "tool_calls"}
+    ]);
+    for stream in [false, true] {
+        let on = script_reply(&recovery_client(true).await, stream, steps.clone()).await;
+        assert_eq!(on.finish_reason, "tool_calls", "stream={stream}");
+        assert_eq!(on.tool_calls, vec![write_file_call()], "stream={stream}");
+        assert_eq!(on.content, "Saving.", "stream={stream}");
+
+        let off = script_reply(&recovery_client(false).await, stream, steps.clone()).await;
+        assert_eq!(off.finish_reason, "malformed_tool_call", "stream={stream}");
+        assert!(off.tool_calls.is_empty(), "stream={stream}");
+    }
+}
+
+#[tokio::test]
+async fn drifted_call_in_the_text_is_recovered_and_never_streamed_as_content() {
+    // The text grows in pieces that cut the marker in the middle.
+    let full = format!("Saving it.\n\n{DRIFT}");
+    let cuts = [12, 15, 20, 30, 60, full.len()];
+    let steps: Vec<serde_json::Value> = cuts
+        .iter()
+        .map(|&cut| {
+            let mut step = serde_json::json!({"text": &full[..cut]});
+            if cut == full.len() {
+                step["finish"] = serde_json::json!("stop");
+            }
+            step
+        })
+        .collect();
+    for stream in [false, true] {
+        let on = script_reply(&recovery_client(true).await, stream, serde_json::json!(steps)).await;
+        assert_eq!(on.finish_reason, "tool_calls", "stream={stream}");
+        assert_eq!(on.tool_calls, vec![write_file_call()], "stream={stream}");
+        assert_eq!(on.content.trim_end(), "Saving it.", "stream={stream}: {:?}", on.content);
+
+        // flag off: today's behaviour, the drifted call is plain text and the turn stops
+        let off = script_reply(&recovery_client(false).await, stream, serde_json::json!(steps)).await;
+        assert_eq!(off.finish_reason, "stop", "stream={stream}");
+        assert!(off.tool_calls.is_empty(), "stream={stream}");
+        assert_eq!(off.content, full, "stream={stream}");
+    }
+}
+
+#[tokio::test]
+async fn unrecoverable_drift_is_left_exactly_as_it_is_with_the_flag_on() {
+    let fenced = format!("Example:\n```\n{DRIFT}\n```\n");
+    let undeclared = DRIFT.replace("write_file", "delete_everything");
+    let schema_invalid = DRIFT.replace("<parameter name=\"content\">hello</parameter>", "");
+    let not_last = format!("{DRIFT}\n\nAll done.");
+    for text in [fenced, undeclared, schema_invalid, not_last] {
+        let steps = serde_json::json!([{"text": &text, "finish": "stop"}]);
+        for stream in [false, true] {
+            let on = script_reply(&recovery_client(true).await, stream, steps.clone()).await;
+            assert_eq!(on.finish_reason, "stop", "stream={stream}: {text:?}");
+            assert!(on.tool_calls.is_empty(), "stream={stream}: {text:?}");
+            assert_eq!(on.content, text, "stream={stream}");
+        }
+    }
+    // a drifted tool-call group that fails a check stays the malformed call it is today
+    let bad_group = |raw: &str, trailing: bool| serde_json::json!([{"candidate": candidate_json(raw, trailing), "finish": "tool_calls"}]);
+    for steps in [
+        bad_group(&DRIFT.replace("write_file", "delete_everything"), false),
+        bad_group(&DRIFT.replace("<parameter name=\"content\">hello</parameter>", ""), false),
+        bad_group(DRIFT, true),
+    ] {
+        for stream in [false, true] {
+            let on = script_reply(&recovery_client(true).await, stream, steps.clone()).await;
+            assert_eq!(on.finish_reason, "malformed_tool_call", "stream={stream}: {steps}");
+            assert!(on.tool_calls.is_empty(), "stream={stream}: {steps}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn function_header_followed_by_prose_is_never_announced_as_a_call_with_the_flag() {
+    let quoted = "Wrap it as <tool_call>\n<function=NAME>\nthen the parameters</tool_call>.";
+    // the parser first exposes the open group as markup, then (flag on) the whole text as content
+    let steps = serde_json::json!([
+        {"text": "Wrap it as ", "candidate": "\n<function=NAME>\n"},
+        {"text": "Wrap it as ", "candidate": "\n<function=NAME>\nthen the parameters"},
+        {"text": quoted, "finish": "stop"}
+    ]);
+    let on = script_reply(&recovery_client(true).await, true, steps.clone()).await;
+    assert!(on.tool_calls.is_empty(), "a quoted header must not be announced");
+    assert_eq!(on.content, quoted);
+    assert_eq!(on.finish_reason, "stop");
+
+    // flag off: the name is announced as soon as the header is complete, as it always was
+    let off_client = recovery_client(false).await;
+    let body = serde_json::json!({
+        "model": CODER_DEFAULT_MODEL,
+        "stream": true,
+        "tools": write_file_tools(),
+        "messages": [{"role": "user", "content": format!("FORCE_SCRIPT|{steps}")}]
+    });
+    let off = stream_chat(&off_client, body).await;
+    assert_eq!(off.tool_calls[0]["function"]["name"], "NAME", "{}", off.raw);
+}
+
+#[tokio::test]
+async fn real_header_is_announced_once_a_parameter_follows_with_the_flag() {
+    let steps = serde_json::json!([
+        {"candidate": "\n<function=write_file>\n"},
+        {"candidate": "\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n"},
+    ]);
+    let client = recovery_client(true).await;
+    let body = serde_json::json!({
+        "model": CODER_DEFAULT_MODEL,
+        "stream": true,
+        "tools": write_file_tools(),
+        "messages": [{"role": "user", "content": format!("FORCE_SCRIPT|{steps}")}]
+    });
+    let result = stream_chat(&client, body).await;
+    assert_eq!(result.tool_calls[0]["function"]["name"], "write_file", "{}", result.raw);
 }

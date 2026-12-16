@@ -87,6 +87,12 @@ enum Commands {
         /// instead of silently ignoring them. Valid `stop` sequences are always honoured.
         #[arg(long)]
         strict_openai_params: bool,
+        /// Keep quoted `<tool_call>` / `<function=NAME>` tags in prose as assistant text instead of a
+        /// malformed tool call, and recover a drifted trailing call (`function_calls>` + `<invoke>`,
+        /// `function=NAME>` without its `<`, a function header without its `>`) when it names a declared
+        /// tool, follows no code block and its arguments pass the tool's schema (default off).
+        #[arg(long)]
+        tool_call_recovery: bool,
         /// Answer 429 when more than N coder requests are already waiting for the session
         /// (default: unlimited queue).
         #[arg(long, value_name = "N")]
@@ -139,6 +145,7 @@ async fn run(cli: Cli) -> Result<()> {
             api_key,
             max_body_mb,
             strict_openai_params,
+            tool_call_recovery,
             max_queued_requests,
         }) => {
             let env_key = match std::env::var("M4_CODER_API_KEY") {
@@ -164,6 +171,7 @@ async fn run(cli: Cli) -> Result<()> {
                     api_key,
                     max_body_mb,
                     strict_openai_params,
+                    tool_call_recovery,
                     max_queued_requests,
                 },
             )

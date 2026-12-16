@@ -27,6 +27,9 @@ args=(
   --enable-ane-lfm3
   --host 127.0.0.1
   --port 8000
+  # Stability fix, not a speedup: quoted <tool_call>/<function=> tags stay text and drifted Qwen4 calls are
+  # recovered. Deleting this line is the kill switch.
+  --tool-call-recovery
 )
 
 # Output-identical speedups: prompt-lookup drafting (verified by the target model) and which chip runs sidecar prefill.

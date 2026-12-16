@@ -243,6 +243,7 @@ pub fn withhold_stream_text(
 pub struct ToolCallStreamer {
     id: String,
     announced: bool,
+    head_gate: bool,
     arguments: Option<ToolCallArgumentStream>,
 }
 
@@ -251,8 +252,19 @@ impl ToolCallStreamer {
         Self {
             id: Uuid::new_v4().to_string(),
             announced: false,
+            head_gate: false,
             arguments: None,
         }
+    }
+
+    /// With the gate on, a `<function=NAME>` header is announced only once a `<`, `{` or `[`
+    /// follows it, so a header quoted in prose can still be turned into text.
+    pub fn with_head_gate(
+        mut self,
+        enabled: bool,
+    ) -> Self {
+        self.head_gate = enabled;
+        self
     }
 
     pub fn update(
@@ -261,7 +273,9 @@ impl ToolCallStreamer {
         raw: &str,
         types: &ToolParameterTypes,
     ) -> Result<Vec<OaiToolCall>, ChatSessionError> {
-        let stream = self.arguments.get_or_insert_with(|| ToolCallArgumentStream::new(types.clone()));
+        let head_gate = self.head_gate;
+        let stream =
+            self.arguments.get_or_insert_with(|| ToolCallArgumentStream::new(types.clone()).with_head_gate(head_gate));
         let delta = stream.update(raw.to_string())?;
         if delta.name.is_empty() {
             return Ok(Vec::new());
