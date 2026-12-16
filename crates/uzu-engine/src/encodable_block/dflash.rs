@@ -45,6 +45,11 @@ pub struct DFlashState<B: Backend> {
     context_capacity: u32,
 }
 
+/// Maximum accepted rows one `DFlash::encode_accept` call may prepare.
+fn draft_accept_chunk_rows(capacities: impl Iterator<Item = u32>) -> usize {
+    capacities.min().unwrap_or(ATTENTION_SUFFIX_CAPACITY).max(1) as usize
+}
+
 impl<B: Backend> DFlashState<B> {
     pub fn context_length(&self) -> u32 {
         self.context_length
@@ -321,6 +326,15 @@ impl<B: Backend> DFlash<B> {
             return Ok(());
         }
 
+        // Sliding-window draft caches can prepare fewer rows than target prefill chunks.
+        let max_rows = draft_accept_chunk_rows(self.layers.iter().map(|layer| layer.mixer.prefill_chunk_capacity()));
+        if accepted_indices.len() > max_rows {
+            for rows in accepted_indices.chunks(max_rows) {
+                self.encode_accept(target_features, rows, prefill_end, state, command_buffer)?;
+            }
+            return Ok(());
+        }
+
         let command_buffer = &mut *command_buffer.debug_group("dflash accept");
 
         let num_tokens = accepted_indices.len() as u32;
@@ -498,3 +512,7 @@ impl<B: Backend> DFlash<B> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../unit/encodable_block/dflash_accept_chunk_test.rs"]
+mod accept_chunk_tests;
