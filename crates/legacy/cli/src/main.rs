@@ -104,8 +104,19 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Same runtime `#[tokio::main]` builds (multi-thread, all drivers, default worker count), built by hand so the
+    // opt-in decode-thread QoS (UZU_DECODE_QOS, off by default) can be applied to every runtime thread.
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if uzu_engine::thread_qos::decode_qos() != uzu_engine::thread_qos::DecodeQos::Off {
+        builder.on_thread_start(uzu_engine::thread_qos::apply_decode_qos_to_current_thread);
+        uzu_engine::thread_qos::apply_decode_qos_to_current_thread();
+    }
+    builder.build().expect("Failed building the Runtime").block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     if !matches!(cli.command, Some(Commands::Server { .. }))

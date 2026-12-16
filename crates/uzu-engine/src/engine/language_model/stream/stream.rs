@@ -35,6 +35,7 @@ use crate::{
         },
         prompt_lookup_config::{DeepVerifyConfig, deep_verify_config, prompt_lookup_config},
         radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
+        restore_point_config::{prompt_restore_boundary, prompt_restore_point_enabled},
         spec_depth_config::spec_depth_control_enabled,
     },
     speculators::{
@@ -687,6 +688,58 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         Ok(())
     }
 
+    /// Runs the capture planned at a prefill step boundary. C0 failures fail the request (as they always have);
+    /// a restore-point failure is logged and skipped, since the request does not depend on it.
+    fn capture_prefill_boundary(
+        coordinator: Option<&mut HybridPrefixCoordinator<B>>,
+        model_state: &LanguageModelState<B>,
+        token_boundary: usize,
+        kind: CheckpointAnchorKind,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), LanguageModelStreamError<B>> {
+        match kind {
+            CheckpointAnchorKind::PinnedAnchorC0 => {
+                Self::capture_anchor_c0(coordinator, model_state, token_boundary, command_buffer)
+            },
+            _ => {
+                if let Err(error) =
+                    Self::capture_restore_point(coordinator, model_state, token_boundary, command_buffer)
+                {
+                    eprintln!("[restore-point] capture skipped: {error}");
+                }
+                Ok(())
+            },
+        }
+    }
+
+    fn capture_restore_point(
+        coordinator: Option<&mut HybridPrefixCoordinator<B>>,
+        model_state: &LanguageModelState<B>,
+        token_boundary: usize,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), LanguageModelStreamError<B>> {
+        let state = model_state.transformer_state();
+        let actual_boundary = state.context_length() as usize;
+        if actual_boundary != token_boundary || model_state.tokens().len() < token_boundary {
+            return Err(LanguageModelStreamError::Checkpoint(format!(
+                "restore point boundary mismatch: expected {token_boundary}, state at {actual_boundary}, token history has {}",
+                model_state.tokens().len()
+            )));
+        }
+        let Some(coordinator) = coordinator else {
+            return Ok(());
+        };
+        coordinator
+            .capture_checkpoint(
+                &model_state.tokens()[..token_boundary],
+                state,
+                CheckpointAnchorKind::Frontier,
+                Some(command_buffer),
+            )
+            .map_err(|error| LanguageModelStreamError::Checkpoint(error.to_string()))?;
+        Ok(())
+    }
+
     fn capture_anchor_c0(
         coordinator: Option<&mut HybridPrefixCoordinator<B>>,
         model_state: &LanguageModelState<B>,
@@ -1090,26 +1143,57 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .filter(|_| {
                 self.prefix_coordinator.as_ref().is_some_and(|coordinator| coordinator.anchor_c0_id().is_none())
             });
+        // Opt-in prompt restore point: a Frontier checkpoint `PROMPT_RESTORE_MARGIN` tokens before the prompt end.
+        // Text-only prefills only (an image step has no token boundary to split at), and never when it would
+        // coincide with, or sit within the margin of, the C0 capture planned above or the latest checkpoint.
+        let restore_boundary = self
+            .prefix_coordinator
+            .as_ref()
+            .filter(|_| {
+                prompt_restore_point_enabled() && input.iter().all(|part| matches!(part, LanguageModelInput::Tokens(_)))
+            })
+            .and_then(|coordinator| {
+                let nearby: Vec<usize> =
+                    coordinator.latest_checkpoint_len().into_iter().chain(anchor_boundary).collect();
+                prompt_restore_boundary(
+                    initial_context,
+                    prefill_end as usize,
+                    coordinator.policy().anchor_c0_tokens,
+                    &nearby,
+                )
+            });
+        let capture_boundaries: Vec<(usize, CheckpointAnchorKind)> = anchor_boundary
+            .map(|boundary| (boundary, CheckpointAnchorKind::PinnedAnchorC0))
+            .into_iter()
+            .chain(restore_boundary.map(|boundary| (boundary, CheckpointAnchorKind::Frontier)))
+            .collect();
         let mut scheduled_steps = Vec::new();
         let mut consumed_tokens = initial_context;
         for step in prefix_steps {
             match step {
-                LanguageModelInput::Tokens(tokens) => {
-                    let split_at = anchor_boundary
-                        .filter(|&boundary| boundary > consumed_tokens && boundary < consumed_tokens + tokens.len())
-                        .map(|boundary| boundary - consumed_tokens);
-                    if let Some(split_at) = split_at {
-                        scheduled_steps.push((LanguageModelInput::Tokens(&tokens[..split_at]), true));
-                        scheduled_steps.push((LanguageModelInput::Tokens(&tokens[split_at..]), false));
-                    } else {
-                        let capture_after = anchor_boundary == Some(consumed_tokens + tokens.len());
-                        scheduled_steps.push((LanguageModelInput::Tokens(tokens), capture_after));
+                LanguageModelInput::Tokens(mut tokens) => {
+                    // Split at every capture boundary strictly inside the step; the piece ending exactly at one
+                    // carries its capture, which runs after that piece has been fully computed.
+                    while let Some(&(boundary, kind)) = capture_boundaries
+                        .iter()
+                        .filter(|(boundary, _)| {
+                            *boundary > consumed_tokens && *boundary < consumed_tokens + tokens.len()
+                        })
+                        .min_by_key(|(boundary, _)| *boundary)
+                    {
+                        let split_at = boundary - consumed_tokens;
+                        scheduled_steps.push((LanguageModelInput::Tokens(&tokens[..split_at]), Some((boundary, kind))));
+                        tokens = &tokens[split_at..];
+                        consumed_tokens = boundary;
                     }
                     consumed_tokens += tokens.len();
+                    let capture_after =
+                        capture_boundaries.iter().find(|(boundary, _)| *boundary == consumed_tokens).copied();
+                    scheduled_steps.push((LanguageModelInput::Tokens(tokens), capture_after));
                 },
                 image @ LanguageModelInput::Image {
                     ..
-                } => scheduled_steps.push((image, false)),
+                } => scheduled_steps.push((image, None)),
             }
         }
         let Some((last_step, capture_after_last)) = scheduled_steps.pop() else {
@@ -1147,11 +1231,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                         &mut command_buffer,
                         &mut pendings,
                     )?;
-                    if capture_after {
-                        Self::capture_anchor_c0(
+                    if let Some((boundary, kind)) = capture_after {
+                        Self::capture_prefill_boundary(
                             self.prefix_coordinator.as_deref_mut(),
                             self.model_state,
-                            anchor_boundary.expect("capture boundary is set"),
+                            boundary,
+                            kind,
                             &mut command_buffer,
                         )?;
                     }
@@ -1204,11 +1289,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             &mut command_buffer,
             &mut pendings,
         )?;
-        if capture_after_last {
-            Self::capture_anchor_c0(
+        if let Some((boundary, kind)) = capture_after_last {
+            Self::capture_prefill_boundary(
                 self.prefix_coordinator.as_deref_mut(),
                 self.model_state,
-                anchor_boundary.expect("capture boundary is set"),
+                boundary,
+                kind,
                 &mut command_buffer,
             )?;
         }

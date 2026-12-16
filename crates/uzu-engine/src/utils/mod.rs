@@ -8,6 +8,7 @@ pub mod maybe_owned;
 pub mod pointers;
 pub mod size_for_shape;
 pub mod strict_serde;
+pub mod thread_qos;
 pub mod timestamps;
 #[cfg_attr(target_arch = "wasm32", path = "wasm_trace.rs")]
 pub mod trace;

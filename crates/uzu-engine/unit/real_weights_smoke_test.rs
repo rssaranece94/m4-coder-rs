@@ -3025,3 +3025,99 @@ fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
         );
     });
 }
+
+/// Restores the process-global prompt-restore-point switch when dropped.
+struct PromptRestorePointRestore(bool);
+
+impl Drop for PromptRestorePointRestore {
+    fn drop(&mut self) {
+        crate::engine::restore_point_config::set_prompt_restore_point(self.0);
+    }
+}
+
+/// Runs one coordinator-backed turn (`prompt`, then `decode` greedy tokens) and returns nothing; the checkpoints
+/// it captured stay in `coordinator`.
+async fn gate5_restore_point_turn(
+    model: &crate::engine::language_model::LanguageModel<Metal>,
+    state: &mut crate::engine::language_model::state::LanguageModelState<Metal>,
+    coordinator: &mut crate::engine::radix_cache::HybridPrefixCoordinator<Metal>,
+    prompt: &[u64],
+    decode: usize,
+) {
+    let mut options = model.default_stream_options();
+    options.sampling_method = crate::encodable_block::sampling::SamplingMethod::GREEDY;
+    let mut stream = model
+        .stream_with_prefix_coordinator(
+            &[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt)],
+            state,
+            coordinator,
+            options,
+        )
+        .expect("restore-point turn stream");
+    for _ in 0..decode {
+        if stream.generate().await.expect("restore-point turn decode").is_none() {
+            break;
+        }
+    }
+    stream.close().await.expect("restore-point turn close");
+}
+
+/// `UZU_PROMPT_RESTORE_POINT`: a prefill of at least `anchor_c0_tokens` tokens captures a checkpoint at
+/// `prompt_len - 4`, so a retry whose history matches the prompt but not the reply restores exactly there. With the
+/// flag off the same flow restores at no checkpoint inside the prompt. To be run on hardware that can run the Metal
+/// kernels: `cargo test -p uzu-engine --features ane --lib gate5_prompt_restore_point`.
+#[uzu_test]
+fn gate5_prompt_restore_point_two_turn_retry() {
+    if !Path::new(LFM3_MANIFEST).exists() {
+        skip_or_fail("gate5_restore_point", "local LFM3 Ollama manifest not present");
+        return;
+    }
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = PromptRestorePointRestore(crate::engine::restore_point_config::prompt_restore_point_enabled());
+
+    use crate::engine::radix_cache::{CheckpointPolicy, HybridPrefixCoordinator, TieredCheckpointConfig};
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create shared Metal engine");
+        let model = engine.load_language_model(Path::new(LFM3_MANIFEST)).await.expect("load LFM3");
+        let policy = CheckpointPolicy::default();
+        let prompt_len = policy.anchor_c0_tokens + 96;
+        let prompt: Vec<u64> = (0..prompt_len as u64).map(|i| 1_000 + (i * 7) % 3_000).collect();
+        // Same history, different assistant reply, then a new user turn.
+        let mut retry = prompt.clone();
+        retry.extend((0..48u64).map(|i| 9_000 + i));
+        retry.extend((0..32u64).map(|i| 5_000 + i));
+
+        for (enabled, label) in [(true, "on"), (false, "off")] {
+            crate::engine::restore_point_config::set_prompt_restore_point(enabled);
+            let mut state = model.create_empty_state(Some(8_192), 42).expect("state");
+            let mut coordinator = HybridPrefixCoordinator::<Metal>::from_transformer_state(
+                state.transformer_state(),
+                policy,
+                TieredCheckpointConfig::default(),
+                engine.governor().clone(),
+                engine.context(),
+            )
+            .expect("build HybridPrefixCoordinator");
+
+            gate5_restore_point_turn(&model, &mut state, &mut coordinator, &prompt, 4).await;
+            let plan = coordinator
+                .rewind_or_match(&retry, state.transformer_state_mut(), true, engine.context())
+                .expect("rewind_or_match on the retry");
+            eprintln!(
+                "[gate5_restore_point] flag {label}: matched {} restored checkpoint at {} (prompt {prompt_len})",
+                plan.matched_tokens, plan.restored_checkpoint_len
+            );
+            if enabled {
+                assert_eq!(plan.restored_checkpoint_len, prompt_len - 4, "restore point should serve the retry");
+            } else {
+                assert!(
+                    plan.restored_checkpoint_len < prompt_len - 4,
+                    "flag off must not capture a restore point (restored at {})",
+                    plan.restored_checkpoint_len
+                );
+            }
+        }
+    });
+}

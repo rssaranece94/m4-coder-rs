@@ -15,7 +15,10 @@ pub mod backends;
 
 pub mod engine;
 
-pub use utils::version::{TOOLCHAIN_VERSION, VERSION};
+pub use utils::{
+    thread_qos,
+    version::{TOOLCHAIN_VERSION, VERSION},
+};
 
 #[cfg(test)]
 #[path = "../unit/common/mod.rs"]
