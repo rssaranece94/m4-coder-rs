@@ -93,15 +93,27 @@ impl SamplingMethod {
 
     pub fn presence_penalty(&self) -> Option<f32> {
         match self {
-            SamplingMethod::Greedy { presence_penalty, .. }
-            | SamplingMethod::Stochastic { presence_penalty, .. } => *presence_penalty,
+            SamplingMethod::Greedy {
+                presence_penalty,
+                ..
+            }
+            | SamplingMethod::Stochastic {
+                presence_penalty,
+                ..
+            } => *presence_penalty,
         }
     }
 
     pub fn frequency_penalty(&self) -> Option<f32> {
         match self {
-            SamplingMethod::Greedy { frequency_penalty, .. }
-            | SamplingMethod::Stochastic { frequency_penalty, .. } => *frequency_penalty,
+            SamplingMethod::Greedy {
+                frequency_penalty,
+                ..
+            }
+            | SamplingMethod::Stochastic {
+                frequency_penalty,
+                ..
+            } => *frequency_penalty,
         }
     }
 
@@ -117,8 +129,14 @@ impl SamplingMethod {
 
     pub fn repetition_penalty(&self) -> Option<f32> {
         match self {
-            SamplingMethod::Greedy { repetition_penalty, .. }
-            | SamplingMethod::Stochastic { repetition_penalty, .. } => *repetition_penalty,
+            SamplingMethod::Greedy {
+                repetition_penalty,
+                ..
+            }
+            | SamplingMethod::Stochastic {
+                repetition_penalty,
+                ..
+            } => *repetition_penalty,
         }
     }
 }
@@ -152,29 +170,58 @@ impl<B: Backend> Sampling<B> {
 
         let sampling_length = sampling_range.end - sampling_range.start;
 
-        let (is_stochastic, temperature, top_k, top_p, min_p, repetition_penalty, suffix_repetition_length, presence_penalty, frequency_penalty) =
-            match sampling_method {
-                SamplingMethod::Greedy {
-                    temperature,
-                    top_k,
-                    top_p,
-                    min_p,
-                    repetition_penalty,
-                    suffix_repetition_length,
-                    presence_penalty,
-                    frequency_penalty,
-                } => (false, *temperature, *top_k, *top_p, *min_p, *repetition_penalty, *suffix_repetition_length, *presence_penalty, *frequency_penalty),
-                SamplingMethod::Stochastic {
-                    temperature,
-                    top_k,
-                    top_p,
-                    min_p,
-                    repetition_penalty,
-                    suffix_repetition_length,
-                    presence_penalty,
-                    frequency_penalty,
-                } => (true, *temperature, *top_k, *top_p, *min_p, *repetition_penalty, *suffix_repetition_length, *presence_penalty, *frequency_penalty),
-            };
+        let (
+            is_stochastic,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            repetition_penalty,
+            suffix_repetition_length,
+            presence_penalty,
+            frequency_penalty,
+        ) = match sampling_method {
+            SamplingMethod::Greedy {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty,
+                suffix_repetition_length,
+                presence_penalty,
+                frequency_penalty,
+            } => (
+                false,
+                *temperature,
+                *top_k,
+                *top_p,
+                *min_p,
+                *repetition_penalty,
+                *suffix_repetition_length,
+                *presence_penalty,
+                *frequency_penalty,
+            ),
+            SamplingMethod::Stochastic {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty,
+                suffix_repetition_length,
+                presence_penalty,
+                frequency_penalty,
+            } => (
+                true,
+                *temperature,
+                *top_k,
+                *top_p,
+                *min_p,
+                *repetition_penalty,
+                *suffix_repetition_length,
+                *presence_penalty,
+                *frequency_penalty,
+            ),
+        };
 
         assert_eq!(is_stochastic, seeds.is_some(), "mismatch between sampling method type and seeds presence");
 
@@ -187,11 +234,11 @@ impl<B: Backend> Sampling<B> {
             has_min_p: min_p.is_some(),
         };
 
-        let needs_penalty_context = repetition_penalty.is_some() || presence_penalty.is_some() || frequency_penalty.is_some();
+        let needs_penalty_context =
+            repetition_penalty.is_some() || presence_penalty.is_some() || frequency_penalty.is_some();
         let penalized_logits = if needs_penalty_context {
-            let suffix_repetition_length = suffix_repetition_length.unwrap_or(
-                context_ring.as_ref().map(|_| 4096).unwrap_or(0),
-            );
+            let suffix_repetition_length =
+                suffix_repetition_length.unwrap_or(context_ring.as_ref().map(|_| 4096).unwrap_or(0));
             let trie = if batch_dim.is_flat() {
                 None
             } else {
@@ -201,32 +248,31 @@ impl<B: Backend> Sampling<B> {
             if suffix_repetition_length == 0 {
                 None
             } else if let (Some(context_ring), Some(token_ids)) = (context_ring, token_ids) {
+                let mut logits_copy = command_buffer.allocate_scratch(logits.size())?;
+                let copy_size = self.vocab_size as usize * sampling_length as usize * self.data_type.size_in_bytes();
+                command_buffer.encode_copy(logits.subrange(..copy_size), logits_copy.subrange_mut(..copy_size));
 
-            let mut logits_copy = command_buffer.allocate_scratch(logits.size())?;
-            let copy_size = self.vocab_size as usize * sampling_length as usize * self.data_type.size_in_bytes();
-            command_buffer.encode_copy(logits.subrange(..copy_size), logits_copy.subrange_mut(..copy_size));
-
-            let repetition_penalty_kernel = <B::Kernels as Kernels>::RepetitionPenaltyKernel::new(
-                command_buffer.context(),
-                self.data_type,
-                trie.is_some(),
-            )?;
-            repetition_penalty_kernel.encode(
-                logits,
-                &mut logits_copy,
-                context_ring,
-                token_ids,
-                trie,
-                repetition_penalty.unwrap_or(1.0),
-                suffix_repetition_length,
-                self.vocab_size,
-                sampling_range.start,
-                sampling_length,
-                presence_penalty.unwrap_or(0.0),
-                frequency_penalty.unwrap_or(0.0),
-                command_buffer,
-            );
-            Some(logits_copy)
+                let repetition_penalty_kernel = <B::Kernels as Kernels>::RepetitionPenaltyKernel::new(
+                    command_buffer.context(),
+                    self.data_type,
+                    trie.is_some(),
+                )?;
+                repetition_penalty_kernel.encode(
+                    logits,
+                    &mut logits_copy,
+                    context_ring,
+                    token_ids,
+                    trie,
+                    repetition_penalty.unwrap_or(1.0),
+                    suffix_repetition_length,
+                    self.vocab_size,
+                    sampling_range.start,
+                    sampling_length,
+                    presence_penalty.unwrap_or(0.0),
+                    frequency_penalty.unwrap_or(0.0),
+                    command_buffer,
+                );
+                Some(logits_copy)
             } else {
                 None
             }

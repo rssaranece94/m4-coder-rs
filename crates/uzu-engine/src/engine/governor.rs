@@ -67,7 +67,9 @@ pub(crate) fn per_engine_governor_requested() -> bool {
     let enabled = per_engine_governor_from_env_value(std::env::var(PER_ENGINE_GOVERNOR_ENV).ok().as_deref());
     if enabled {
         warn_once(&WARNED_PER_ENGINE, || {
-            format!("uzu: {PER_ENGINE_GOVERNOR_ENV} set; each Engine uses an isolated memory governor (no process-wide accounting)")
+            format!(
+                "uzu: {PER_ENGINE_GOVERNOR_ENV} set; each Engine uses an isolated memory governor (no process-wide accounting)"
+            )
         });
     }
     enabled

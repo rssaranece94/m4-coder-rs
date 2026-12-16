@@ -2,8 +2,7 @@ use std::mem;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalGpuBuffer,
-        Kernels,
+        Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalGpuBuffer, Kernels,
         gpu_types::{
             embedding::EmbeddingTableKind, quantization::QuantizationMode, quantization_method::QuantizationMethod,
         },

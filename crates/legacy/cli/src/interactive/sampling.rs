@@ -62,7 +62,16 @@ impl SamplingPreferences {
         match self.mode {
             SamplingMode::ModelDefault => SamplingPolicy::Default {},
             SamplingMode::Greedy => SamplingPolicy::Custom {
-                method: SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
+                method: SamplingMethod::Greedy {
+                    temperature: None,
+                    top_k: None,
+                    top_p: None,
+                    min_p: None,
+                    repetition_penalty: None,
+                    suffix_repetition_length: None,
+                    presence_penalty: None,
+                    frequency_penalty: None,
+                },
             },
             SamplingMode::Stochastic => SamplingPolicy::Custom {
                 method: SamplingMethod::Stochastic {

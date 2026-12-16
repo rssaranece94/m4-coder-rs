@@ -176,14 +176,9 @@ fn hot_row_lru_cache_hits_evicts_and_tracks_governor() {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let table = runtime.block_on(async {
         let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
-        let table = EmbeddingTableDisk::load(
-            NUM_ROWS,
-            ROW_SIZE,
-            &loader.tree().subtree("ngram_embedding"),
-            &mut files,
-        )
-        .await
-        .expect("load table");
+        let table = EmbeddingTableDisk::load(NUM_ROWS, ROW_SIZE, &loader.tree().subtree("ngram_embedding"), &mut files)
+            .await
+            .expect("load table");
         loader.assert_all_tensors_read().expect("claim marks tensor read");
         table
     });
@@ -240,14 +235,9 @@ fn pread_mode_matches_mmap_with_ahead_and_cache() {
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let table = runtime.block_on(async {
         let loader = ParameterLoader::<Cpu>::new(&path, &context).await.expect("parameter loader");
-        let table = EmbeddingTableDisk::load(
-            NUM_ROWS,
-            ROW_SIZE,
-            &loader.tree().subtree("ngram_embedding"),
-            &mut files,
-        )
-        .await
-        .expect("load table");
+        let table = EmbeddingTableDisk::load(NUM_ROWS, ROW_SIZE, &loader.tree().subtree("ngram_embedding"), &mut files)
+            .await
+            .expect("load table");
         loader.assert_all_tensors_read().expect("claim marks tensor read");
         table
     });

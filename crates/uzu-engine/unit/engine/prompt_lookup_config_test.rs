@@ -24,7 +24,10 @@ fn parser_accepts_flags_and_numbers() {
     }
     let (config, warnings) = parse_prompt_lookup_config(Some("1"), Some("2"), Some("16"), Some("5"), Some("7"));
     assert!(warnings.is_empty());
-    assert_eq!((config.enabled, config.min_ngram, config.max_ngram, config.min_draft_tokens, config.min_match), (true, 2, 16, 5, 7));
+    assert_eq!(
+        (config.enabled, config.min_ngram, config.max_ngram, config.min_draft_tokens, config.min_match),
+        (true, 2, 16, 5, 7)
+    );
 }
 
 #[uzu_test]

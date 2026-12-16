@@ -145,8 +145,7 @@ fn rejection_limiter_is_safe_under_concurrency() {
     let suppressed_total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let handles: Vec<_> = (0..8)
         .map(|_| {
-            let (limiter, logged, suppressed_total) =
-                (limiter.clone(), logged.clone(), suppressed_total.clone());
+            let (limiter, logged, suppressed_total) = (limiter.clone(), logged.clone(), suppressed_total.clone());
             std::thread::spawn(move || {
                 for _ in 0..1_000 {
                     // Every call is inside one window, so exactly one may log.

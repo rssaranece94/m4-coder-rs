@@ -9,25 +9,25 @@ use anyhow::{Context, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
 use rocket::{Config, config::LogLevel, routes};
 use tokio::sync::Mutex;
-use uzu_engine::engine::{
-    prompt_lookup_config::{PromptLookupConfig, prompt_lookup_config, set_prompt_lookup_config},
-    sidecar_routing::{SidecarRoutingMode, set_sidecar_routing_mode, sidecar_routing_mode},
-};
 use uzu::{
     engine::{Engine, EngineConfig},
     storage::DownloadPhase,
     types::{basic::SamplingSeed, model::ModelSpecialization, session::chat::ChatConfig},
+};
+use uzu_engine::engine::{
+    prompt_lookup_config::{PromptLookupConfig, prompt_lookup_config, set_prompt_lookup_config},
+    sidecar_routing::{SidecarRoutingMode, set_sidecar_routing_mode, sidecar_routing_mode},
 };
 
 use crate::{
     common::thinking::ThinkingSupport,
     server::{
         ChatState, DecisionState, ServerState,
-        chat_completions::{
-            CODER_DEEP_MODEL, CODER_DEFAULT_MODEL, CODER_FAST_MODEL, ChatModelSession, ChatOptions, DEFAULT_MAX_BODY_MB,
-            SIDECAR_MODEL_ALIAS,
-        },
         auth::{self, ApiKeyFairing},
+        chat_completions::{
+            CODER_DEEP_MODEL, CODER_DEFAULT_MODEL, CODER_FAST_MODEL, ChatModelSession, ChatOptions,
+            DEFAULT_MAX_BODY_MB, SIDECAR_MODEL_ALIAS,
+        },
         compactor::{CompactorConfig, EpisodeSummaryCache, ToolOutputFilterCache},
         handle_chat_completions, handle_decisions, handle_models, handle_system_one,
         log::{self, FileLogger, RequestLoggingFairing},
@@ -50,7 +50,9 @@ fn sidecar_routing_warning(
     } else if !has_sidecar {
         Some("sidecar routing is `auto` but no --sidecar-model is set; auto routing needs a separate sidecar model")
     } else if !sidecar_ane_prefill {
-        Some("sidecar routing is `auto` but the sidecar has no ANE prefill binding (not built with the `ane` feature, or ANE unavailable); auto routing has no effect")
+        Some(
+            "sidecar routing is `auto` but the sidecar has no ANE prefill binding (not built with the `ane` feature, or ANE unavailable); auto routing has no effect",
+        )
     } else {
         None
     }
@@ -72,8 +74,9 @@ fn prompt_lookup_warning(
     config: &PromptLookupConfig,
     has_drafter: bool,
 ) -> Option<&'static str> {
-    (config.enabled && !has_drafter)
-        .then_some("prompt lookup is enabled but no --drafter-model is set; it only replaces DFlash drafts and has no effect")
+    (config.enabled && !has_drafter).then_some(
+        "prompt lookup is enabled but no --drafter-model is set; it only replaces DFlash drafts and has no effect",
+    )
 }
 
 /// Opt-in hardening settings from the CLI; `Default` is the historical behaviour.
@@ -181,8 +184,15 @@ pub async fn run_server(
             spinner.enable_steady_tick(Duration::from_millis(100));
             spinner.set_message(format!("Downloading drafter: {}", resolved_d.identifier));
             while let Some(update) = downloader.next().await {
-                spinner.set_message(format!("Downloading drafter {}: {:.0}%", resolved_d.identifier, update.progress() * 100.0));
-                if let DownloadPhase::Error { message } = update.phase {
+                spinner.set_message(format!(
+                    "Downloading drafter {}: {:.0}%",
+                    resolved_d.identifier,
+                    update.progress() * 100.0
+                ));
+                if let DownloadPhase::Error {
+                    message,
+                } = update.phase
+                {
                     bail!("Failed to download drafter {}: {message}", resolved_d.identifier);
                 }
             }
@@ -362,10 +372,8 @@ pub async fn run_server(
             .as_ref()
             .map(|name| format!("🤖 Sidecar model: {name} (alias: {SIDECAR_MODEL_ALIAS})\n"))
             .unwrap_or_default();
-        let drafter_line = resolved_drafter
-            .as_ref()
-            .map(|p| format!("⚡ Speculative drafter: {}\n", p.display()))
-            .unwrap_or_default();
+        let drafter_line =
+            resolved_drafter.as_ref().map(|p| format!("⚡ Speculative drafter: {}\n", p.display())).unwrap_or_default();
         let details = format!(
             concat!(
                 "{sidecar_line}",

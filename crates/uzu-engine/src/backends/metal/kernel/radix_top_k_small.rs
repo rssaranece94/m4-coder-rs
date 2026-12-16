@@ -7,7 +7,10 @@ use crate::{
             kernel::radix_top_k_small::{MAX_K, RadixTopKSmall},
         },
         metal::{
-            Metal, command_buffer::MetalCommandBufferEncoding, context::MetalContext, error::MetalError,
+            Metal,
+            command_buffer::MetalCommandBufferEncoding,
+            context::MetalContext,
+            error::MetalError,
             kernel::{DFlashCandidateSelectMetalKernel, RadixTopKSmallMetalKernel},
         },
     },

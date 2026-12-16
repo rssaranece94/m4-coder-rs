@@ -327,8 +327,8 @@ METAL_FUNC void project_dot_rows(
                   d0 = fma(a0[u], hw0[u], d0);
                   d1 = fma(a1[u], hw1[u], d1);
                 }
-                acc[t][j] += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w))
-                           + float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
+                acc[t][j] += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w)) +
+                             float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
               }
             }
           }
@@ -384,8 +384,8 @@ METAL_FUNC void project_dot_rows(
                   d0 = fma(a0[u], hw0[u], d0);
                   d1 = fma(a1[u], hw1[u], d1);
                 }
-                acc[t][j] += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w))
-                           + float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
+                acc[t][j] += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w)) +
+                             float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
               }
             }
           }

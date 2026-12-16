@@ -17,10 +17,10 @@ use serde_json::json;
 use uzu_engine_macros::uzu_test;
 
 use super::{
-    checkpoints::TestHookPoint, parse_tier2_max_mb, CheckpointError, DEFAULT_TIER2_CHECKPOINT_MAX_BYTES,
-    CheckpointAnchorKind, CheckpointId, CheckpointLayerSpec, CheckpointPolicy, CheckpointTier, HybridPrefixCoordinator,
-    MAX_PERIODIC_CHECKPOINT_INTERVAL, MIN_PERIODIC_CHECKPOINT_INTERVAL, RadixMatch, TieredCheckpointConfig,
-    TieredCheckpointManager, UnifiedRadixCache,
+    CheckpointAnchorKind, CheckpointError, CheckpointId, CheckpointLayerSpec, CheckpointPolicy, CheckpointTier,
+    DEFAULT_TIER2_CHECKPOINT_MAX_BYTES, HybridPrefixCoordinator, MAX_PERIODIC_CHECKPOINT_INTERVAL,
+    MIN_PERIODIC_CHECKPOINT_INTERVAL, RadixMatch, TieredCheckpointConfig, TieredCheckpointManager, UnifiedRadixCache,
+    checkpoints::TestHookPoint, parse_tier2_max_mb,
 };
 use crate::{
     backends::common::{
@@ -1231,10 +1231,16 @@ fn radix_cache_promotion_window_is_visible_and_cancellable() {
         manager.set_test_hook(TestHookPoint::Promote, Some(hook));
         let promoter = {
             let m = Arc::clone(&manager);
-            thread::spawn(move || m.get_or_promote(CheckpointId(0)).map(|l| l.tier_before_access()).map_err(|e| e.to_string()))
+            thread::spawn(move || {
+                m.get_or_promote(CheckpointId(0)).map(|l| l.tier_before_access()).map_err(|e| e.to_string())
+            })
         };
         reached.recv_timeout(Duration::from_secs(10)).expect("promotion reached hook");
-        assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::ColdHost), "NotFound window during promotion");
+        assert_eq!(
+            manager.tier_of(CheckpointId(0)),
+            Some(CheckpointTier::ColdHost),
+            "NotFound window during promotion"
+        );
         assert_eq!(manager.stats().promotions_in_flight, 1);
         let capturer = {
             let m = Arc::clone(&manager);
@@ -1287,7 +1293,8 @@ fn radix_cache_encoder_panic_does_not_wedge_slot() {
         save_small(&manager, &context, 1, None).expect("save");
 
         let panicked = catch_unwind(AssertUnwindSafe(|| {
-            let _ = manager.save_checkpoint_with_encoder(CheckpointId(1), None, |_dest| panic!("injected encoder panic"));
+            let _ =
+                manager.save_checkpoint_with_encoder(CheckpointId(1), None, |_dest| panic!("injected encoder panic"));
         }));
         assert!(panicked.is_err());
         assert_eq!(manager.tier_of(CheckpointId(1)), None, "half-overwritten slot restored as valid");
@@ -1300,7 +1307,9 @@ fn radix_cache_encoder_panic_does_not_wedge_slot() {
         });
         assert_eq!(again, Ok(()));
         let m = Arc::clone(&manager);
-        let snap = run_with_timeout("capture after encoder panic", 5, move || m.capture_host_snapshot(CheckpointId(1)).map_err(|e| e.to_string()));
+        let snap = run_with_timeout("capture after encoder panic", 5, move || {
+            m.capture_host_snapshot(CheckpointId(1)).map_err(|e| e.to_string())
+        });
         assert_eq!(snap, Ok(expected_small(1)));
     });
 }
@@ -1359,7 +1368,11 @@ fn radix_cache_capture_host_snapshot_holds_lease() {
 
         // Id 0 is the LRU entry but is being read: it must not be chosen as eviction victim.
         save_small(&manager, &context, 2, None).expect("save 2 evicts something else");
-        assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::HotGpu), "read-in-progress entry was evicted");
+        assert_eq!(
+            manager.tier_of(CheckpointId(0)),
+            Some(CheckpointTier::HotGpu),
+            "read-in-progress entry was evicted"
+        );
         // In-place overwrite of a checkpoint being read must be refused, not panic.
         let overwrite = catch_unwind(AssertUnwindSafe(|| save_small(&manager, &context, 0, None).map(|_| ())));
         assert!(matches!(overwrite, Ok(Err(CheckpointError::SlotBusy(_)))), "overwrite during read must be SlotBusy");
@@ -1518,8 +1531,13 @@ impl<B: Backend> CoordFixture<B> {
             &context,
         )
         .expect("probe coordinator");
-        let slot_bytes: usize =
-            probe.checkpoints().expect("recurrent layers").layer_specs().iter().map(CheckpointLayerSpec::total_bytes).sum();
+        let slot_bytes: usize = probe
+            .checkpoints()
+            .expect("recurrent layers")
+            .layer_specs()
+            .iter()
+            .map(CheckpointLayerSpec::total_bytes)
+            .sum();
         drop(probe);
         let coordinator = HybridPrefixCoordinator::from_transformer_state(
             &state,
@@ -1688,10 +1706,7 @@ fn radix_cache_coordinator_explicit_reanchor_releases_old_c0() {
             fx.advance(&make_token_stream(100, 8));
             let old_c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("capture C0");
             fx.advance(&make_token_stream(200, 4));
-            let new_c0 = fx
-                .coordinator
-                .reanchor_c0(&fx.tokens, &fx.state, None)
-                .expect("explicit re-anchor");
+            let new_c0 = fx.coordinator.reanchor_c0(&fx.tokens, &fx.state, None).expect("explicit re-anchor");
             assert_ne!(old_c0, new_c0);
             assert_eq!(fx.coordinator.anchor_c0_id(), Some(new_c0));
             assert!(fx.coordinator.record(old_c0).is_none());
@@ -1739,7 +1754,10 @@ fn radix_cache_coordinator_token_length_mismatch_is_error() {
                 fx.coordinator.capture_checkpoint(&short, &fx.state, CheckpointAnchorKind::PeriodicBoundary, None)
             }));
             match result {
-                Ok(Err(CheckpointError::TokenLengthMismatch { tokens: 4, context_length: 8 })) => {},
+                Ok(Err(CheckpointError::TokenLengthMismatch {
+                    tokens: 4,
+                    context_length: 8,
+                })) => {},
                 Ok(_) => panic!("expected TokenLengthMismatch error"),
                 Err(_) => panic!("capture_checkpoint panicked on token length mismatch"),
             }
@@ -1943,14 +1961,16 @@ fn radix_cache_coordinator_enforces_budget_after_promotion() {
 
             let budget = fx.slot_bytes;
             fx.coordinator.set_tier2_max_bytes(budget);
-            let plan = fx
-                .coordinator
-                .rewind_or_match(&prefixes[1], &mut fx.state, true, &fx.context)
-                .expect("promote P2");
+            let plan =
+                fx.coordinator.rewind_or_match(&prefixes[1], &mut fx.state, true, &fx.context).expect("promote P2");
             assert_eq!(plan.restored_checkpoint_len, prefixes[1].len());
             fx.coordinator.flush_async_offloads();
             let stats = fx.manager_stats();
-            assert!(stats.cold_host_bytes <= budget, "Tier 2 {} > budget {budget} after promotion", stats.cold_host_bytes);
+            assert!(
+                stats.cold_host_bytes <= budget,
+                "Tier 2 {} > budget {budget} after promotion",
+                stats.cold_host_bytes
+            );
         });
     });
 }
@@ -1961,7 +1981,11 @@ fn radix_cache_tree_compaction_preserves_matching() {
     let mut tree = UnifiedRadixCache::new(16);
     let trunk = make_token_stream(9, 96);
     for (i, end) in [32usize, 64, 96].into_iter().enumerate() {
-        tree.insert_prefix(&trunk[..end], Some(CheckpointAnchorKind::PeriodicBoundary), Some(CheckpointId(i as u64 + 1)));
+        tree.insert_prefix(
+            &trunk[..end],
+            Some(CheckpointAnchorKind::PeriodicBoundary),
+            Some(CheckpointId(i as u64 + 1)),
+        );
     }
     assert_eq!(tree.stats().total_nodes, 4);
     assert!(tree.remove_checkpoint(CheckpointId(1)));

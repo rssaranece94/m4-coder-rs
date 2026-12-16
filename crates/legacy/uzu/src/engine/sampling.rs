@@ -81,7 +81,19 @@ mod tests {
 
     #[test]
     fn sampling_method_maps_all_fields() {
-        assert_eq!(sampling_method(UzuSamplingMethod::GREEDY), SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None });
+        assert_eq!(
+            sampling_method(UzuSamplingMethod::GREEDY),
+            SamplingMethod::Greedy {
+                temperature: None,
+                top_k: None,
+                top_p: None,
+                min_p: None,
+                repetition_penalty: None,
+                suffix_repetition_length: None,
+                presence_penalty: None,
+                frequency_penalty: None
+            }
+        );
         assert_eq!(
             sampling_method(UzuSamplingMethod::Stochastic {
                 temperature: Some(0.6),

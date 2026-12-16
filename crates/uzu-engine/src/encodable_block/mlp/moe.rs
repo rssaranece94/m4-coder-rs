@@ -747,7 +747,8 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
                 }
             }
             if !fused_done {
-                let mut input_for_mlp = command_buffer.allocate_scratch(input.size()).map_err(MlpEncodeError::Backend)?;
+                let mut input_for_mlp =
+                    command_buffer.allocate_scratch(input.size()).map_err(MlpEncodeError::Backend)?;
                 command_buffer.encode_copy(&input, &mut input_for_mlp);
                 let shared_out = shared_dense.mlp.encode(input_for_mlp, batch_dim, command_buffer)?;
                 let gate_logits = if let Some(gate) = &shared_dense.gate {

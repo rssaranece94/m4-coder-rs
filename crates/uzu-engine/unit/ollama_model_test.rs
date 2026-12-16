@@ -468,12 +468,25 @@ fn l9_ane_preflight_bytes_match_real_load_bytes() {
     let key = "model.layers.0.weight";
     let cases = [
         // U32 [4, 8] mxfp8: 128 code bytes, one scale byte per row (32 columns).
-        ("l9-match-mxfp8", serde_json::json!({"quant_type": "mxfp8"}), "U32", vec![4, 8], Some((vec![4usize, 1], 4)), 128),
+        (
+            "l9-match-mxfp8",
+            serde_json::json!({"quant_type": "mxfp8"}),
+            "U32",
+            vec![4, 8],
+            Some((vec![4usize, 1], 4)),
+            128,
+        ),
         ("l9-match-bf16", serde_json::json!({}), "BF16", vec![4, 8], None, 64),
     ];
     for (test, metadata, dtype, shape, scale, data_len) in cases {
-        let (root, manifest) =
-            real_weight_manifest(test, metadata, dtype, &shape, scale.as_ref().map(|(s, l)| (s.as_slice(), *l)), data_len);
+        let (root, manifest) = real_weight_manifest(
+            test,
+            metadata,
+            dtype,
+            &shape,
+            scale.as_ref().map(|(s, l)| (s.as_slice(), *l)),
+            data_len,
+        );
         let preflight = super::stacked_fp16_iosurface_bytes(&manifest, &[key]).expect("preflight");
         let (rows, cols, vals) = super::read_ollama_linear_parts_raw(&manifest, key).expect("real load");
         assert_eq!(vals.len(), rows * cols, "{test}");

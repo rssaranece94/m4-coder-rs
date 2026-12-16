@@ -51,8 +51,7 @@ impl IndexerFp8MetalKernel {
     pub fn new(
         context: &MetalContext,
         num_heads: u32,
-        #[allow(dead_code)]
-    head_dim: u32,
+        #[allow(dead_code)] head_dim: u32,
         compression_ratio: u32,
     ) -> Result<Self, MetalError> {
         assert_eq!(num_heads, 4, "FP8 indexer requires 4 query heads");
@@ -240,9 +239,8 @@ impl IndexerFp8MetalKernel {
                 );
             },
             4 => {
-                let mut partial_dots = command_buffer.allocate_scratch(
-                    4 * row_count as usize * candidates as usize * 4 * size_of::<f32>(),
-                )?;
+                let mut partial_dots = command_buffer
+                    .allocate_scratch(4 * row_count as usize * candidates as usize * 4 * size_of::<f32>())?;
                 self.scorers_split_k[row_tile_idx][trie_idx].encode(
                     query_fp8,
                     key_fp8,
@@ -397,8 +395,7 @@ impl IndexerMetalKernel {
     pub fn new(
         context: &MetalContext,
         num_heads: u32,
-        #[allow(dead_code)]
-    head_dim: u32,
+        #[allow(dead_code)] head_dim: u32,
         compression_ratio: u32,
         use_mxu: bool,
     ) -> Result<Self, MetalError> {
@@ -409,8 +406,7 @@ impl IndexerMetalKernel {
     pub fn new_with_precision(
         context: &MetalContext,
         num_heads: u32,
-        #[allow(dead_code)]
-    head_dim: u32,
+        #[allow(dead_code)] head_dim: u32,
         compression_ratio: u32,
         use_mxu: bool,
         precision: IndexerPrecision,
@@ -418,7 +414,14 @@ impl IndexerMetalKernel {
         match precision {
             IndexerPrecision::Int8 => {
                 let scorer = |is_trie| {
-                    AttentionBlockScoreMetalKernel::new(context, num_heads, head_dim, use_mxu, compression_ratio, is_trie)
+                    AttentionBlockScoreMetalKernel::new(
+                        context,
+                        num_heads,
+                        head_dim,
+                        use_mxu,
+                        compression_ratio,
+                        is_trie,
+                    )
                 };
                 Ok(Self {
                     head_dim,
@@ -469,8 +472,7 @@ impl IndexerKernel for IndexerMetalKernel {
 
     fn default_precision(
         _context: &MetalContext,
-        #[allow(dead_code)]
-    head_dim: u32,
+        #[allow(dead_code)] head_dim: u32,
     ) -> IndexerPrecision {
         if head_dim == 128 {
             IndexerPrecision::Fp8E4M3
@@ -482,8 +484,7 @@ impl IndexerKernel for IndexerMetalKernel {
     fn new(
         context: &MetalContext,
         num_heads: u32,
-        #[allow(dead_code)]
-    head_dim: u32,
+        #[allow(dead_code)] head_dim: u32,
         compression_ratio: u32,
     ) -> Result<Self, MetalError> {
         Self::new(context, num_heads, head_dim, compression_ratio, context.supports_mxu)
@@ -492,8 +493,7 @@ impl IndexerKernel for IndexerMetalKernel {
     fn new_with_precision(
         context: &MetalContext,
         num_heads: u32,
-        #[allow(dead_code)]
-    head_dim: u32,
+        #[allow(dead_code)] head_dim: u32,
         compression_ratio: u32,
         precision: IndexerPrecision,
     ) -> Result<Self, MetalError> {
@@ -502,8 +502,7 @@ impl IndexerKernel for IndexerMetalKernel {
 
     fn new_fp8_cache_updater(
         context: &MetalContext,
-        #[allow(dead_code)]
-    head_dim: u32,
+        #[allow(dead_code)] head_dim: u32,
         compression_ratio: u32,
         has_rope_coordinates: bool,
     ) -> Result<Self, MetalError> {

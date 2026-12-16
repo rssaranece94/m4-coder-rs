@@ -205,10 +205,12 @@ METAL_FUNC void accumulate_microfloat_rows_tile1(
 
       METAL_PRAGMA_UNROLL
       for (uint r = 0; r < ROWS_PER_SG; ++r) {
-        const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+        const device uint4* codes_row =
+            reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
         const device ushort* scales_row =
             reinterpret_cast<const device ushort*>(scales + size_t(weight_rows[r]) * scale_stride);
-        const uint4 w = bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
+        const uint4 w =
+            bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
         const ushort s_pair = scales_row[vec_idx];
         const half4 s_h = e4m3x4_to_half4(uint(s_pair));
 
@@ -226,8 +228,8 @@ METAL_FUNC void accumulate_microfloat_rows_tile1(
           d0 = fma(a0[j], hw0[j], d0);
           d1 = fma(a1[j], hw1[j], d1);
         }
-        acc[r] += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w))
-                + float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
+        acc[r] += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w)) +
+                  float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
       }
     } else {
       float4 a0[4];
@@ -237,10 +239,12 @@ METAL_FUNC void accumulate_microfloat_rows_tile1(
 
       METAL_PRAGMA_UNROLL
       for (uint r = 0; r < ROWS_PER_SG; ++r) {
-        const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+        const device uint4* codes_row =
+            reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
         const device ushort* scales_row =
             reinterpret_cast<const device ushort*>(scales + size_t(weight_rows[r]) * scale_stride);
-        const uint4 w = bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
+        const uint4 w =
+            bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
         const ushort s_pair = scales_row[vec_idx];
         const half4 s_h = e4m3x4_to_half4(uint(s_pair));
         const float s0 = float(s_h.x);
@@ -274,7 +278,8 @@ METAL_FUNC void accumulate_microfloat_rows_tile1(
     for (uint r = 0; r < ROWS_PER_SG; ++r) {
       const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
       const device uint8_t* scales_row = scales + size_t(weight_rows[r]) * scale_stride;
-      const uint4 w = bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
+      const uint4 w =
+          bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
       const float s = e8m0_to_float(scales_row[vec_idx]);
 
       half4 hw0[4];
@@ -299,9 +304,11 @@ METAL_FUNC void accumulate_microfloat_rows_tile1(
 
       METAL_PRAGMA_UNROLL
       for (uint r = 0; r < ROWS_PER_SG; ++r) {
-        const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+        const device uint4* codes_row =
+            reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
         const device uint8_t* scales_row = scales + size_t(weight_rows[r]) * scale_stride;
-        const uint4 w = bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
+        const uint4 w =
+            bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
         const float s = e8m0_to_float(scales_row[vec_idx >> 1]);
         half4 hw[4];
         unpack_fp8_x16(w, hw);
@@ -318,9 +325,11 @@ METAL_FUNC void accumulate_microfloat_rows_tile1(
 
       METAL_PRAGMA_UNROLL
       for (uint r = 0; r < ROWS_PER_SG; ++r) {
-        const device uint4* codes_row = reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
+        const device uint4* codes_row =
+            reinterpret_cast<const device uint4*>(codes + size_t(weight_rows[r]) * row_bytes);
         const device uint8_t* scales_row = scales + size_t(weight_rows[r]) * scale_stride;
-        const uint4 w = bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
+        const uint4 w =
+            bypass_l1_l2 ? load_cache_control<CachePolicy::BypassL1L2>(codes_row + vec_idx) : codes_row[vec_idx];
         const float s = e8m0_to_float(scales_row[vec_idx >> 1]);
         half4 hw[4];
         unpack_fp8_x16(w, hw);
@@ -651,8 +660,8 @@ KERNEL(MicrofloatGemvTinyN)(
             d0 = fma(a0[j], hw0[j], d0);
             d1 = fma(a1[j], hw1[j], d1);
           }
-          acc += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w))
-               + float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
+          acc += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w)) +
+                 float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
         } else {
           float4 a0[4];
           float4 a1[4];
@@ -1001,9 +1010,8 @@ KERNEL(GatedResidualDownInjectMxfp8)(
   if (global_row < total_rows) {
     const bool is_down = global_row < low_rank_dim;
     const uint local_row = is_down ? global_row : (global_row - low_rank_dim);
-    const device uint4* codes_row = reinterpret_cast<const device uint4*>(
-        (is_down ? down_codes : inj_codes) + size_t(local_row) * in_vec_size
-    );
+    const device uint4* codes_row =
+        reinterpret_cast<const device uint4*>((is_down ? down_codes : inj_codes) + size_t(local_row) * in_vec_size);
     const device uint8_t* scales_row = (is_down ? down_scales : inj_scales) + size_t(local_row) * scale_stride;
 
     const uint vec_start = (k_vecs * k_quarter) >> 2;
@@ -1045,8 +1053,7 @@ KERNEL(GatedResidualDownInjectMxfp8)(
     for (uint b = 0u; b < MAX_BATCH; ++b) {
       if (MAX_BATCH == 1u || b < batch_size) {
         const uint base = (b * 2u + row_in_tg) * 4u;
-        const float val =
-            tg_partial[base + 0u] + tg_partial[base + 1u] + tg_partial[base + 2u] + tg_partial[base + 3u];
+        const float val = tg_partial[base + 0u] + tg_partial[base + 1u] + tg_partial[base + 2u] + tg_partial[base + 3u];
         if (global_row < low_rank_dim) {
           const float x = val / float(stream_count);
           out_low_rank[size_t(b) * low_rank_dim + global_row] = static_cast<bfloat>(sigmoid_gate(x, x));
@@ -1128,8 +1135,7 @@ KERNEL(GatedResidualUpMixMxfp8)(
             const uint4 p1 = tg_a[b * 128u + vec_idx * 2u + 1u];
             const float dot_val = dot(float4(as_type<bfloat4>(p0.xy)), hw0) +
                                   dot(float4(as_type<bfloat4>(p0.zw)), hw1) +
-                                  dot(float4(as_type<bfloat4>(p1.xy)), hw2) +
-                                  dot(float4(as_type<bfloat4>(p1.zw)), hw3);
+                                  dot(float4(as_type<bfloat4>(p1.xy)), hw2) + dot(float4(as_type<bfloat4>(p1.zw)), hw3);
             d[b] += sc * dot_val;
           }
         }
@@ -1401,9 +1407,8 @@ KERNEL(Stack2Mxfp82Bf16)(
   if (row < end1) {
     const bool is_p0 = row < end0;
     const uint local_row = is_p0 ? row : (row - end0);
-    const device uint4* codes_row = reinterpret_cast<const device uint4*>(
-        (is_p0 ? codes0 : codes1) + size_t(local_row) * in_vec_size
-    );
+    const device uint4* codes_row =
+        reinterpret_cast<const device uint4*>((is_p0 ? codes0 : codes1) + size_t(local_row) * in_vec_size);
     const device uint8_t* scales_row = (is_p0 ? scales0 : scales1) + size_t(local_row) * scale_stride;
     for (uint vec_idx = simd_lane; vec_idx < k_vecs; vec_idx += 32u) {
       const uint4 w = codes_row[vec_idx];

@@ -118,7 +118,11 @@ fn detect_linear_spec(
         .get(blob_key)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {blob_key} in blob")))?;
     let quant_type = meta.get("quant_type").map(String::as_str);
-    let default_group_size = if quant_type == Some("nvfp4") { 16 } else { 32 };
+    let default_group_size = if quant_type == Some("nvfp4") {
+        16
+    } else {
+        32
+    };
     let group_size: u32 = meta.get("group_size").and_then(|s| s.parse().ok()).unwrap_or(default_group_size);
     if group_size == 0 {
         return Err(invalid_data(format!("group_size must be non-zero for {blob_key}")));

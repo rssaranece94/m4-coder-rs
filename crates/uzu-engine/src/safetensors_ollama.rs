@@ -13,14 +13,9 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{
-        Backend, Context, CpuBuffer, GlobalBufferCpuGpu,
-        gpu_types::microfloat::MicrofloatFormat,
-    },
+    backends::common::{Backend, Context, CpuBuffer, GlobalBufferCpuGpu, gpu_types::microfloat::MicrofloatFormat},
     data_type::DataType,
-    encodable_block::embedding_table_disk::{
-        DEFAULT_HOT_ROW_CACHE_BYTES, HotRowLruCache, PleCacheStats,
-    },
+    encodable_block::embedding_table_disk::{DEFAULT_HOT_ROW_CACHE_BYTES, HotRowLruCache, PleCacheStats},
     engine::governor::MemoryGovernor,
     utils::file::{MmapRegion, open_random_access},
 };
@@ -796,7 +791,11 @@ impl OllamaShardedPleTable {
 
 /// CPU exact reference for F8E4M3 (OCP FP8) -> f32.
 pub fn cpu_e4m3_to_f32(bits: u8) -> f32 {
-    let sign = if (bits & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let sign = if (bits & 0x80) != 0 {
+        -1.0f32
+    } else {
+        1.0f32
+    };
     let mag = bits & 0x7F;
     if mag == 127 {
         return f32::NAN;
@@ -823,7 +822,11 @@ pub fn cpu_e8m0_to_f32(bits: u8) -> f32 {
 pub fn cpu_fp4_to_f32(nibble: u8) -> f32 {
     const TABLE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     let mag = TABLE[(nibble & 0x7) as usize];
-    if (nibble & 0x8) != 0 { -mag } else { mag }
+    if (nibble & 0x8) != 0 {
+        -mag
+    } else {
+        mag
+    }
 }
 
 /// Ensures `BlobTensorMeta::dtype` converts cleanly into `uzu-engine`'s `DataType` when matching.

@@ -59,7 +59,8 @@ fn run_two_phase(
     args: &Arguments,
     trials: Vec<Trial>,
 ) -> Conclusion {
-    let (heavy, light): (Vec<Trial>, Vec<Trial>) = trials.into_iter().partition(|trial| is_heavy_test_name(trial.name()));
+    let (heavy, light): (Vec<Trial>, Vec<Trial>) =
+        trials.into_iter().partition(|trial| is_heavy_test_name(trial.name()));
     if args.list || heavy.is_empty() || light.is_empty() {
         return libtest_mimic::run(args, light.into_iter().chain(heavy).collect());
     }

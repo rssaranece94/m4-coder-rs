@@ -91,7 +91,8 @@ impl ThinkingGuard {
         tokenizer: &tokenizers::Tokenizer,
         vocab_size: usize,
     ) -> Option<Self> {
-        let guard = Self::new(max_thinking_tokens, tokenizer).filter(|guard| guard.think_end_token_id < vocab_size as u64);
+        let guard =
+            Self::new(max_thinking_tokens, tokenizer).filter(|guard| guard.think_end_token_id < vocab_size as u64);
         if guard.is_none() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
@@ -714,7 +715,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             return Ok(None);
         }
 
-        if let Err(error) = crate::backends::ane::check_prefill_len(tokens.len(), crate::backends::ane::prefill_max_tokens()) {
+        if let Err(error) =
+            crate::backends::ane::check_prefill_len(tokens.len(), crate::backends::ane::prefill_max_tokens())
+        {
             eprintln!("[ane] lfm3 prefill fallback: ANE evaluation failed ({error})");
             return Ok(None);
         }

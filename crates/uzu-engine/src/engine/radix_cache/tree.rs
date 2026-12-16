@@ -89,9 +89,7 @@ pub struct RadixNode {
 impl RadixNode {
     /// Returns `true` if this node is protected from LRU eviction.
     pub fn is_pinned(&self) -> bool {
-        self.parent.is_none()
-            || matches!(self.anchor, Some(CheckpointAnchorKind::PinnedAnchorC0))
-            || self.pin_count > 0
+        self.parent.is_none() || matches!(self.anchor, Some(CheckpointAnchorKind::PinnedAnchorC0)) || self.pin_count > 0
     }
 
     /// Returns `true` if this node currently has no children.
@@ -426,14 +424,8 @@ impl UnifiedRadixCache {
                 (common_prefix_len(&child.tokens, remaining), child.tokens.len())
             };
             if lcp < child_len {
-                let junction_id = self.split_edge(
-                    child_id,
-                    lcp,
-                    pos,
-                    Some(CheckpointAnchorKind::BranchJunction),
-                    None,
-                    now,
-                );
+                let junction_id =
+                    self.split_edge(child_id, lcp, pos, Some(CheckpointAnchorKind::BranchJunction), None, now);
                 return self.build_match(pos + lcp, junction_id);
             }
             pos += child_len;
@@ -604,9 +596,8 @@ impl UnifiedRadixCache {
         parent_id: RadixNodeId,
         child_id: RadixNodeId,
     ) {
-        let Some((grand_id, mut tokens, mut pages)) = self
-            .node(parent_id)
-            .and_then(|p| p.parent.map(|g| (g, p.tokens.clone(), p.kv_page_refs.clone())))
+        let Some((grand_id, mut tokens, mut pages)) =
+            self.node(parent_id).and_then(|p| p.parent.map(|g| (g, p.tokens.clone(), p.kv_page_refs.clone())))
         else {
             return;
         };
@@ -770,15 +761,7 @@ impl UnifiedRadixCache {
         tick: u64,
     ) -> RadixNodeId {
         let pages = self.alloc_kv_pages_for_span(start_prefix_len, start_prefix_len + tokens.len());
-        self.alloc_node_with_pages(
-            parent_id,
-            tokens.to_vec(),
-            start_prefix_len,
-            anchor,
-            checkpoint_id,
-            pages,
-            tick,
-        )
+        self.alloc_node_with_pages(parent_id, tokens.to_vec(), start_prefix_len, anchor, checkpoint_id, pages, tick)
     }
 
     /// Splits `child_id` at edge offset `split_at` (`0 < split_at < child.tokens.len()`).

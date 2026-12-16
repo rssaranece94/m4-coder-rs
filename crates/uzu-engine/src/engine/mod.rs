@@ -53,7 +53,8 @@ impl<B: Backend> Engine<B> {
             MemoryGovernor::new_process_shared(config)
         };
         let weak_context = Arc::downgrade(&context);
-        governor.attach_backend_probe(Arc::new(move || weak_context.upgrade().and_then(|ctx| ctx.current_memory_usage())));
+        governor
+            .attach_backend_probe(Arc::new(move || weak_context.upgrade().and_then(|ctx| ctx.current_memory_usage())));
 
         Ok(Arc::new(Self {
             _capture_span: capture_span,
@@ -111,8 +112,8 @@ pub enum ResolveModelTypeError {
 pub fn ollama_manifest_model_type(model_path: &Path) -> std::io::Result<String> {
     let manifest = crate::safetensors_ollama::OllamaManifest::open(model_path, None)?;
     let bytes = manifest.read_json_bytes("config.json")?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let val: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(val["model_type"].as_str().unwrap_or_default().to_string())
 }
 

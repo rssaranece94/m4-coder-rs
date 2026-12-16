@@ -339,9 +339,7 @@ fn first_missing_selector<'a>(
 
 /// Verifies every private selector this module sends. A mismatch (OS update, different ANE stack) must
 /// surface as `Unavailable` so the engine falls back to Metal instead of aborting on an unrecognized selector.
-fn verify_selectors(
-    classes: &[(&'static str, &AnyClass, bool, &[&CStr])]
-) -> Result<(), String> {
+fn verify_selectors(classes: &[(&'static str, &AnyClass, bool, &[&CStr])]) -> Result<(), String> {
     for &(label, cls, class_side, names) in classes {
         if let Some(missing) = first_missing_selector(cls, class_side, names) {
             return Err(format!(
@@ -359,9 +357,8 @@ fn verify_selectors(
 }
 
 fn resolve_classes() -> Result<&'static AneClasses, AneError> {
-    let res = ANE_CLASSES.get_or_init(|| {
-        load_classes().map_err(|reason| -> &'static str { Box::leak(reason.into_boxed_str()) })
-    });
+    let res = ANE_CLASSES
+        .get_or_init(|| load_classes().map_err(|reason| -> &'static str { Box::leak(reason.into_boxed_str()) }));
     map_class_resolution(res)
 }
 
@@ -389,12 +386,7 @@ fn load_classes() -> Result<AneClasses, String> {
         let device_info = AnyClass::get(c"_ANEDeviceInfo");
 
         let mut checks: Vec<(&'static str, &AnyClass, bool, &[&CStr])> = vec![
-            (
-                "_ANEInMemoryModelDescriptor",
-                in_memory_descriptor,
-                true,
-                &[c"modelWithMILText:weights:optionsPlist:"],
-            ),
+            ("_ANEInMemoryModelDescriptor", in_memory_descriptor, true, &[c"modelWithMILText:weights:optionsPlist:"]),
             ("_ANEInMemoryModel", in_memory_model, true, &[c"inMemoryModelWithDescriptor:"]),
             (
                 "_ANEInMemoryModel",
@@ -409,12 +401,7 @@ fn load_classes() -> Result<AneClasses, String> {
                     c"evaluateWithQoS:options:request:error:",
                 ],
             ),
-            (
-                "_ANERequest",
-                request,
-                true,
-                &[c"requestWithInputs:inputIndices:outputs:outputIndices:procedureIndex:"],
-            ),
+            ("_ANERequest", request, true, &[c"requestWithInputs:inputIndices:outputs:outputIndices:procedureIndex:"]),
             ("_ANEIOSurfaceObject", io_surface_object, true, &[c"objectWithIOSurface:"]),
         ];
         if let Some(dev) = device_info {
@@ -1065,7 +1052,10 @@ mod tests {
             Some(c"m4coderNoSuchSelector:")
         );
         // A class-side selector is not an instance-side selector (and vice versa).
-        assert_eq!(first_missing_selector(ns_string, false, &[c"stringWithUTF8String:"]), Some(c"stringWithUTF8String:"));
+        assert_eq!(
+            first_missing_selector(ns_string, false, &[c"stringWithUTF8String:"]),
+            Some(c"stringWithUTF8String:")
+        );
         let err = verify_selectors(&[("NSString", ns_string, false, &[c"UTF8String", c"bogus"])]).unwrap_err();
         assert!(err.contains("NSString") && err.contains("instance") && err.contains("bogus"), "{err}");
         assert!(verify_selectors(&[("NSString", ns_string, true, &[c"stringWithUTF8String:"])]).is_ok());

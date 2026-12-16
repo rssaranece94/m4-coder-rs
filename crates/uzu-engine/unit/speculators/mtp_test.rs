@@ -185,7 +185,13 @@ fn gate4_mtp_k3_zero_roundtrip_bit_exact_deltanet_rollback_and_bench() {
             let mut single_logit = vec![-10.0f32; vocab_size];
             single_logit[tok as usize] = 10.0;
             let logit_buf = create_buffer_with_data::<Metal, f32>(&context, &single_logit);
-            verifier.encode_draft_argmax(&logit_buf, &mut gpu_draft_tokens, vocab_size as u32, slot as u32, &mut sample_cb);
+            verifier.encode_draft_argmax(
+                &logit_buf,
+                &mut gpu_draft_tokens,
+                vocab_size as u32,
+                slot as u32,
+                &mut sample_cb,
+            );
             kept_logits.push(logit_buf);
         }
         submit_command_buffer(sample_cb);
@@ -204,7 +210,11 @@ fn gate4_mtp_k3_zero_roundtrip_bit_exact_deltanet_rollback_and_bench() {
             };
             expected_winners[r] = tok;
             for v in 0..vocab_size {
-                verify_logits[r * vocab_size + v] = if v == tok as usize { 8.0 } else { rng.random_range(-2.0..2.0) };
+                verify_logits[r * vocab_size + v] = if v == tok as usize {
+                    8.0
+                } else {
+                    rng.random_range(-2.0..2.0)
+                };
             }
         }
 

@@ -129,11 +129,7 @@ fn validate_shape_bounds(
                 weaver_max_depth.ok_or("weaver tree construction requires a speculator with weaver weights")?;
             // `max_depth` counts the root; the weaver's `max_depth` counts edges.
             if shape.max_tree_depth < 2 || shape.max_tree_depth > weaver_max_depth + 1 {
-                return Err(format!(
-                    "tree max_depth {} is outside 2..={}",
-                    shape.max_tree_depth,
-                    weaver_max_depth + 1
-                ));
+                return Err(format!("tree max_depth {} is outside 2..={}", shape.max_tree_depth, weaver_max_depth + 1));
             }
             if shape.max_tree_depth > dflash_depth {
                 return Err(format!(
@@ -338,7 +334,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
 
         let weight_loader = ParameterLoader::new(model_path.join("model.safetensors"), &*context).await?;
         let speculator_tree = weight_loader.tree();
-        let speculator = Self::load_from_tree(config, shape, &speculator_tree, target_embedding, context.clone()).await?;
+        let speculator =
+            Self::load_from_tree(config, shape, &speculator_tree, target_embedding, context.clone()).await?;
         weight_loader.assert_all_tensors_read()?;
         Ok(speculator)
     }
@@ -415,8 +412,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     sel_tree.read_buffer("predecessor_codebook", &[sel.vocab_size, sel.rank], data_type).await?;
                 let successor_codebook =
                     sel_tree.read_buffer("successor_codebook", &[sel.vocab_size, sel.rank], data_type).await?;
-                let top_k_kernel =
-                    <B::Kernels as Kernels>::RadixTopKSmall::new(&*context).map_err(DFlashSpeculatorLoadError::Backend)?;
+                let top_k_kernel = <B::Kernels as Kernels>::RadixTopKSmall::new(&*context)
+                    .map_err(DFlashSpeculatorLoadError::Backend)?;
                 Some(DFlashCandidateSelector {
                     hidden_projection,
                     predecessor_codebook,
@@ -729,8 +726,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 expand_width,
                 prune_sigma,
             } => {
-                let weaver =
-                    self.weaver.as_ref().ok_or_else(|| {
+                let weaver = self.weaver.as_ref().ok_or_else(|| {
                     DFlashTreeError::InvalidTreeShape(
                         "weaver tree construction requires a speculator with weaver weights".to_string(),
                     )
@@ -739,7 +735,9 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     .map(|depth| prng.derive(*root_position as u64 + depth as u64))
                     .collect::<Box<[u64]>>();
                 let (head, prune_sigma) = match sampling_method {
-                    SamplingMethod::Greedy { .. } => (None, None),
+                    SamplingMethod::Greedy {
+                        ..
+                    } => (None, None),
                     SamplingMethod::Stochastic {
                         ..
                     } => match &self.confidence_head {

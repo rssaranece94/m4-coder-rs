@@ -112,7 +112,10 @@ impl PageBlockedHeadMajorLayout {
     /// Bytes of K scales per token.
     pub const fn k_scale_bytes_per_token(&self) -> usize {
         match self.format {
-            KVQuantFormat::Int8Wht | KVQuantFormat::AsymmetricWht { .. } => size_of::<bf16>(),
+            KVQuantFormat::Int8Wht
+            | KVQuantFormat::AsymmetricWht {
+                ..
+            } => size_of::<bf16>(),
             KVQuantFormat::Nvfp4 => self.head_dim as usize / 16,
         }
     }
@@ -140,7 +143,9 @@ impl PageBlockedHeadMajorLayout {
         match self.format {
             KVQuantFormat::Int8Wht => size_of::<bf16>(),
             KVQuantFormat::Nvfp4 => self.head_dim as usize / 16,
-            KVQuantFormat::AsymmetricWht { .. } => 2 * size_of::<bf16>(),
+            KVQuantFormat::AsymmetricWht {
+                ..
+            } => 2 * size_of::<bf16>(),
         }
     }
 
@@ -319,4 +324,3 @@ pub struct PagedAttentionConfig {
     pub scale: Option<f32>,
     pub has_sinks: bool,
 }
-

@@ -91,7 +91,10 @@ fn lookup_summary(speculator: &ChatReplySpeculatorStats) -> Option<String> {
     } else {
         "-".to_string()
     };
-    Some(format!("lookup {} passes, {accepted}/{proposed} draft tokens accepted ({rate})", speculator.num_lookup_passes))
+    Some(format!(
+        "lookup {} passes, {accepted}/{proposed} draft tokens accepted ({rate})",
+        speculator.num_lookup_passes
+    ))
 }
 
 #[cfg(test)]

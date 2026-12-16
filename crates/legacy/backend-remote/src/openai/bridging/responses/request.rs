@@ -42,7 +42,9 @@ pub fn build(
         SamplingPolicy::Custom {
             method,
         } => match method {
-            SamplingMethod::Greedy { .. } => (None, None),
+            SamplingMethod::Greedy {
+                ..
+            } => (None, None),
             SamplingMethod::Stochastic {
                 temperature,
                 top_k: _,

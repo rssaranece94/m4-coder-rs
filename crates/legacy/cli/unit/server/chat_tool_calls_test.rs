@@ -3,11 +3,8 @@ use crate::{
     common::thinking::ThinkingSupport,
     server::chat_completions::{ChatCompletionRequest, build_messages, build_reply_config},
 };
+use hanashi::chat::hanashi::{config::HanashiConfig, renderer::Renderer};
 use uzu::types::basic::Grammar;
-use hanashi::chat::hanashi::{
-    config::HanashiConfig,
-    renderer::Renderer,
-};
 
 fn request(json: &str) -> ChatCompletionRequest {
     serde_json::from_str(json).expect("valid request json")
@@ -119,9 +116,7 @@ fn qwen4_developer_tool_namespace_renders_cleanly() {
             },
         }],
     }]);
-    let rendered = renderer
-        .render(&[message], false, None, None, None)
-        .expect("developer ToolNamespace should render");
+    let rendered = renderer.render(&[message], false, None, None, None).expect("developer ToolNamespace should render");
     assert!(rendered.contains("search"));
     assert!(rendered.contains("Search docs"));
 }
@@ -138,7 +133,8 @@ fn oai_tool_preserves_type_and_strict_metadata() {
 }
 
 const STRICT_SEARCH: &str = r#"{"type":"function","function":{"name":"search","strict":true,"parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}"#;
-const STRICT_OTHER: &str = r#"{"type":"function","function":{"name":"other","strict":true,"parameters":{"type":"object"}}}"#;
+const STRICT_OTHER: &str =
+    r#"{"type":"function","function":{"name":"other","strict":true,"parameters":{"type":"object"}}}"#;
 const PLAIN_SEARCH: &str = r#"{"type":"function","function":{"name":"search","parameters":{"type":"object"}}}"#;
 
 fn grammar_for(
@@ -174,10 +170,7 @@ fn strict_tool_forced_by_name_attaches_schema_grammar() {
 #[test]
 fn strict_tool_required_alone_attaches_schema_grammar_but_not_among_several() {
     assert!(matches!(grammar_for(&[STRICT_SEARCH], Some(r#""required""#)), Some(Grammar::JsonSchema { .. })));
-    assert!(matches!(
-        grammar_for(&[STRICT_SEARCH, STRICT_OTHER], Some(r#""required""#)),
-        Some(Grammar::Regex { .. })
-    ));
+    assert!(matches!(grammar_for(&[STRICT_SEARCH, STRICT_OTHER], Some(r#""required""#)), Some(Grammar::Regex { .. })));
 }
 
 #[test]

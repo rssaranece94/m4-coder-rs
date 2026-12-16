@@ -276,16 +276,9 @@ fn check_empty_context_penalties() -> Result<(), TestCaseError> {
         frequency_penalty: Some(0.5),
     };
     for_each_context!(contextes, |context: C| {
-        let result = do_sampling_backend::<<C as Context>::Backend, f32>(
-            context,
-            &logits,
-            None,
-            None,
-            logits.len(),
-            &method,
-            1,
-        )
-        .unwrap();
+        let result =
+            do_sampling_backend::<<C as Context>::Backend, f32>(context, &logits, None, None, logits.len(), &method, 1)
+                .unwrap();
         assert_eq!(result.0, [0]);
         Ok::<_, TestCaseError>(result)
     })
@@ -311,7 +304,13 @@ fn check_default_stochastic_sampling_selects_a_clear_peak_logit() -> Result<(), 
 
     for_each_context!(contextes, |context: C| {
         let result = do_sampling_backend::<<C as Context>::Backend, f32>(
-            context, &logits, Some(&seeds), None, logits.len(), &method, 1,
+            context,
+            &logits,
+            Some(&seeds),
+            None,
+            logits.len(),
+            &method,
+            1,
         )
         .unwrap_or_else(|error| panic!("sampling failed: {error}"));
         assert_eq!(result.0, [1], "expected clear peak token 1");

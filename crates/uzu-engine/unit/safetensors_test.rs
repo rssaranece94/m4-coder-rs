@@ -36,7 +36,9 @@ fn assert_io_invalid_data<T>(result: Result<T, ParameterLoaderError<Cpu>>) {
 
 fn assert_invalid_representation<T>(result: Result<T, ParameterLoaderError<Cpu>>) {
     match result {
-        Err(ParameterLoaderError::InvalidTensorRepresentation { .. }) => {},
+        Err(ParameterLoaderError::InvalidTensorRepresentation {
+            ..
+        }) => {},
         Err(other) => panic!("expected InvalidTensorRepresentation, got {other}"),
         Ok(_) => panic!("expected InvalidTensorRepresentation, got Ok"),
     }
@@ -79,7 +81,9 @@ fn l1_loader_header_length_past_end_of_file_is_error() {
 #[uzu_test]
 fn l1_loader_file_shorter_than_length_prefix_is_error() {
     let root = temp_root("l1-short");
-    assert!(matches!(load(&root, &[1, 2, 3]), Err(ParameterLoaderError::IO(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    assert!(
+        matches!(load(&root, &[1, 2, 3]), Err(ParameterLoaderError::IO(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

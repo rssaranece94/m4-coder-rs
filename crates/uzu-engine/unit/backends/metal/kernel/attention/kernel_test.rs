@@ -51,13 +51,13 @@ fn attention_selects_paged_kv_by_head_dimension() {
     };
     assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), Some(KVQuantFormat::Nvfp4));
     config.head_dim = 128;
-    assert_eq!(
-        AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(),
-        Some(KVQuantFormat::Int8Wht)
-    );
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), Some(KVQuantFormat::Int8Wht));
     assert_eq!(
         AttentionMetalKernel::select_paged_format_for(&config, "paged").unwrap(),
-        Some(KVQuantFormat::AsymmetricWht { k_bits: 8, v_bits: 4 })
+        Some(KVQuantFormat::AsymmetricWht {
+            k_bits: 8,
+            v_bits: 4
+        })
     );
     assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "int8_wht").unwrap(), None);
 

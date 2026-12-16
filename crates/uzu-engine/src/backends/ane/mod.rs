@@ -75,7 +75,9 @@ pub fn check_prefill_len(
     max: u32,
 ) -> Result<(), AneError> {
     if tokens > max as usize {
-        return Err(AneError::PromptTooLong(format!("prompt has {tokens} tokens, above the ANE prefill limit of {max}")));
+        return Err(AneError::PromptTooLong(format!(
+            "prompt has {tokens} tokens, above the ANE prefill limit of {max}"
+        )));
     }
     Ok(())
 }
@@ -162,7 +164,9 @@ mod compile_budget_tests {
 
     #[uzu_engine_macros::uzu_test]
     fn prefill_limit_check_rejects_only_above_max() {
-        assert!(super::check_prefill_len(super::ANE_PREFILL_MAX_TOKENS as usize, super::ANE_PREFILL_MAX_TOKENS).is_ok());
+        assert!(
+            super::check_prefill_len(super::ANE_PREFILL_MAX_TOKENS as usize, super::ANE_PREFILL_MAX_TOKENS).is_ok()
+        );
         assert!(super::check_prefill_len(0, 4096).is_ok());
         assert!(super::check_prefill_len(4096, super::ANE_PREFILL_MAX_TOKENS).is_ok(), "4096 is inclusive");
         let err = super::check_prefill_len(4097, super::ANE_PREFILL_MAX_TOKENS).unwrap_err().to_string();

@@ -1306,7 +1306,11 @@ fn gate6b_min_toks(
             _ => panic!("UZU_GATE6B_MIN_TOKS must be a finite number (tok/s), got {raw:?}"),
         };
     }
-    if on_ac.unwrap_or(true) { Some(75.0) } else { None }
+    if on_ac.unwrap_or(true) {
+        Some(75.0)
+    } else {
+        None
+    }
 }
 
 /// Reads the power source from `pmset -g batt`; `None` if the command fails or the output is unrecognised.
@@ -1839,18 +1843,29 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
         }
         let mut speeds = [Vec::new(), Vec::new()];
         for (enabled, run) in &copy_runs {
-            speeds[usize::from(*enabled)].push(gate7_report(if *enabled { "copy greedy on " } else { "copy greedy off" }, run));
+            speeds[usize::from(*enabled)].push(gate7_report(
+                if *enabled {
+                    "copy greedy on "
+                } else {
+                    "copy greedy off"
+                },
+                run,
+            ));
         }
         let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
         let (copy_off_tps, copy_on_tps) = (mean(&speeds[0]), mean(&speeds[1]));
-        eprintln!("[gate7] copy greedy mean tok/s: off={copy_off_tps:.2} on={copy_on_tps:.2} ({:.2}x)", copy_on_tps / copy_off_tps);
+        eprintln!(
+            "[gate7] copy greedy mean tok/s: off={copy_off_tps:.2} on={copy_on_tps:.2} ({:.2}x)",
+            copy_on_tps / copy_off_tps
+        );
 
         let reference = &copy_runs[0].1;
         assert_eq!(reference.1.num_lookup_passes, 0, "lookup must not run when disabled");
         for (enabled, run) in &copy_runs {
             let matched = reference.0.iter().zip(&run.0).take_while(|(a, b)| a == b).count();
             assert_eq!(
-                run.0, reference.0,
+                run.0,
+                reference.0,
                 "prompt lookup (enabled={enabled}) changed greedy output (first {matched} of {} tokens match)",
                 reference.0.len()
             );
@@ -1875,18 +1890,37 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
         for enabled in [false, true, true, false] {
             gate7_set_lookup(enabled);
             let run = gate7_decode(&model, &coding_ids, MAX_TOKENS, greedy()).await;
-            coding[usize::from(enabled)].push((gate7_report(if enabled { "coding greedy on " } else { "coding greedy off" }, &run), run.0));
+            coding[usize::from(enabled)].push((
+                gate7_report(
+                    if enabled {
+                        "coding greedy on "
+                    } else {
+                        "coding greedy off"
+                    },
+                    &run,
+                ),
+                run.0,
+            ));
         }
         let coding_off_tps = mean(&coding[0].iter().map(|(tps, _)| *tps).collect::<Vec<_>>());
         let coding_on_tps = mean(&coding[1].iter().map(|(tps, _)| *tps).collect::<Vec<_>>());
-        eprintln!("[gate7] coding greedy mean tok/s: off={coding_off_tps:.2} on={coding_on_tps:.2} ({:.2}x)", coding_on_tps / coding_off_tps);
+        eprintln!(
+            "[gate7] coding greedy mean tok/s: off={coding_off_tps:.2} on={coding_on_tps:.2} ({:.2}x)",
+            coding_on_tps / coding_off_tps
+        );
         for (_, tokens) in coding.iter().flatten() {
             assert_eq!(tokens, &coding[0][0].1, "prompt lookup changed greedy output on the coding prompt");
         }
 
         if require_speedup {
-            assert!(copy_on_tps >= copy_off_tps * 0.95, "lookup slower on the copy task: {copy_on_tps:.2} vs {copy_off_tps:.2}");
-            assert!(coding_on_tps >= coding_off_tps * 0.95, "lookup slower on the coding prompt: {coding_on_tps:.2} vs {coding_off_tps:.2}");
+            assert!(
+                copy_on_tps >= copy_off_tps * 0.95,
+                "lookup slower on the copy task: {copy_on_tps:.2} vs {copy_off_tps:.2}"
+            );
+            assert!(
+                coding_on_tps >= coding_off_tps * 0.95,
+                "lookup slower on the coding prompt: {coding_on_tps:.2} vs {coding_off_tps:.2}"
+            );
         }
     });
 }
@@ -1951,11 +1985,13 @@ fn gate6c_ane_linear_1x1_microtest() {
         let x_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(in_c, s).unwrap();
         x_surf.write_from_row_major_f32(&x_rm, in_c, s, s).unwrap();
         let w_surf = crate::backends::ane::orion_compiler::new_linear_surface(out_c, in_c).unwrap();
-        w_surf.write_f16(|dst| {
-            for (d, &v) in dst[..out_c * in_c].iter_mut().zip(w_rm.iter()) {
-                *d = half::f16::from_f32(v);
-            }
-        }).unwrap();
+        w_surf
+            .write_f16(|dst| {
+                for (d, &v) in dst[..out_c * in_c].iter_mut().zip(w_rm.iter()) {
+                    *d = half::f16::from_f32(v);
+                }
+            })
+            .unwrap();
         let y_surf = crate::backends::ane::orion_compiler::new_linear_surface(out_c, s).unwrap();
         cache.eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf).unwrap();
         let mut y_ane = vec![0.0f32; s * out_c];
@@ -1988,11 +2024,13 @@ fn gate6c_ane_linear_1x1_microtest() {
         let x_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(in_c, s).unwrap();
         x_surf.write_from_row_major_f32(&x_rm, in_c, s, s).unwrap();
         let w_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, in_c).unwrap();
-        w_surf.write_f16(|dst| {
-            for (d, &v) in dst[..out_c * in_c].iter_mut().zip(w_rm.iter()) {
-                *d = half::f16::from_f32(v);
-            }
-        }).unwrap();
+        w_surf
+            .write_f16(|dst| {
+                for (d, &v) in dst[..out_c * in_c].iter_mut().zip(w_rm.iter()) {
+                    *d = half::f16::from_f32(v);
+                }
+            })
+            .unwrap();
         let y_surf = crate::backends::ane::iosurface_bridge::AneIoSurface::new_fp16_channel_first(out_c, s).unwrap();
         cache.eval_linear_1x1(in_c as u32, out_c as u32, s as u32, &x_surf, &w_surf, &y_surf).unwrap();
         let mut y_ane = vec![0.0f32; s * out_c];
@@ -2015,7 +2053,9 @@ fn gate6c_ane_linear_1x1_microtest() {
 #[uzu_test]
 fn gate6c_ane_lfm3_parity_and_leak_test() {
     // Assert ANE use regardless of a developer-exported UZU_SIDECAR_ROUTING.
-    crate::engine::sidecar_routing::set_sidecar_routing_mode(crate::engine::sidecar_routing::SidecarRoutingMode::Static);
+    crate::engine::sidecar_routing::set_sidecar_routing_mode(
+        crate::engine::sidecar_routing::SidecarRoutingMode::Static,
+    );
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Path::new(LFM3_MANIFEST).exists() {
         skip_or_fail("gate6c", "lfm3 manifest not present");
@@ -2166,7 +2206,9 @@ fn gate6c_ane_lfm3_parity_and_leak_test() {
 #[uzu_test]
 fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
     // Assert ANE use regardless of a developer-exported UZU_SIDECAR_ROUTING.
-    crate::engine::sidecar_routing::set_sidecar_routing_mode(crate::engine::sidecar_routing::SidecarRoutingMode::Static);
+    crate::engine::sidecar_routing::set_sidecar_routing_mode(
+        crate::engine::sidecar_routing::SidecarRoutingMode::Static,
+    );
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Path::new(LFM3_MANIFEST).exists() {
         skip_or_fail("gate6c_stream", "LFM3 manifest not present");
@@ -2661,7 +2703,9 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
 #[uzu_test]
 fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
     // Assert ANE use regardless of a developer-exported UZU_SIDECAR_ROUTING.
-    crate::engine::sidecar_routing::set_sidecar_routing_mode(crate::engine::sidecar_routing::SidecarRoutingMode::Static);
+    crate::engine::sidecar_routing::set_sidecar_routing_mode(
+        crate::engine::sidecar_routing::SidecarRoutingMode::Static,
+    );
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !have_local_ollama_models() {
         skip_or_fail("gate6c_concurrent", "Qwen4 or LFM3 manifest missing");

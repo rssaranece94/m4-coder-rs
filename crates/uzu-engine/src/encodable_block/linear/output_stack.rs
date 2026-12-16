@@ -610,7 +610,8 @@ impl<B: Backend> OutputStack<B> {
                     p2.matrix.bf16_weights(),
                     p3.matrix.bf16_weights(),
                     p4.matrix.bf16_weights(),
-                ) else {
+                )
+                else {
                     return Ok(None);
                 };
                 if in1 != in0 || in2 != in0 || in3 != in0 || in4 != in0 || !in0.is_multiple_of(16) {

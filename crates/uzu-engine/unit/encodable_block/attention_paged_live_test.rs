@@ -24,10 +24,7 @@ use crate::{
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
-        mixer::{
-            Mixer, MixerState,
-            attention::AttentionState,
-        },
+        mixer::{Mixer, MixerState, attention::AttentionState},
         residual::SublayerInput,
     },
     safetensors::ParameterLoader,
@@ -223,9 +220,8 @@ fn append_test_kv_rows(
     let head_dim = fixture.config.head_dim;
     let kv_heads = fixture.config.num_groups;
     let row_stride = 2 * kv_heads * head_dim;
-    let kv: Vec<bf16> = (0..rows * row_stride)
-        .map(|index| bf16::from_f32(((index + offset) as f32 * 0.023).sin() * 0.8))
-        .collect();
+    let kv: Vec<bf16> =
+        (0..rows * row_stride).map(|index| bf16::from_f32(((index + offset) as f32 * 0.023).sin() * 0.8)).collect();
     let prefix = state.cache().prefix_len();
     state.prepare(prefix, rows).expect("map paged K/V pages");
     let mut command = context.create_command_buffer(None, None).expect("append K/V command buffer");
@@ -380,8 +376,7 @@ fn live_paged_ane_import_packs_sliding_and_sliced_full_attention() {
         .unwrap();
         assert!(imported);
         assert_eq!(state.cache().prefix_len(), sequence_length);
-        if let Some(sparse) = (state.kv.k_codes.as_ref() as &dyn Any)
-            .downcast_ref::<<Metal as Backend>::SparseBuffer>()
+        if let Some(sparse) = (state.kv.k_codes.as_ref() as &dyn Any).downcast_ref::<<Metal as Backend>::SparseBuffer>()
         {
             let mapped = sparse.mapped_page_count();
             assert!(mapped > 0, "ANE import must map paged KV storage");

@@ -86,7 +86,11 @@ impl PagedKVPrepareMetal {
         )?;
         Ok(Self {
             config,
-            num_q_heads: if kv_only_input { 0 } else { config.num_q_heads },
+            num_q_heads: if kv_only_input {
+                0
+            } else {
+                config.num_q_heads
+            },
             kernel,
         })
     }

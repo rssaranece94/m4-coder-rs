@@ -1,8 +1,8 @@
 use uzu_engine_macros::uzu_test;
 
 use super::{
-    PrefillDevice, SidecarRoutingMode, choose_sidecar_prefill_device, parse_sidecar_routing,
-    set_sidecar_routing_mode, sidecar_routing_mode,
+    PrefillDevice, SidecarRoutingMode, choose_sidecar_prefill_device, parse_sidecar_routing, set_sidecar_routing_mode,
+    sidecar_routing_mode,
 };
 
 #[uzu_test]

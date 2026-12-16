@@ -755,7 +755,10 @@ mod tests {
             ..Default::default()
         };
         let stats = speculator_stats(&metrics).unwrap();
-        assert_eq!((stats.num_lookup_passes, stats.num_lookup_tokens_proposed, stats.num_lookup_tokens_accepted), (2, 14, 9));
+        assert_eq!(
+            (stats.num_lookup_passes, stats.num_lookup_tokens_proposed, stats.num_lookup_tokens_accepted),
+            (2, 14, 9)
+        );
     }
 
     #[test]

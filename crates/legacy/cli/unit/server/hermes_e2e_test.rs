@@ -182,9 +182,9 @@ impl BackendInstance for ScriptedMessageInstance {
         // generation to be stopped early hangs if the server never cancels.
         if let Some(script) = input.iter().find_map(|message| {
             let text = message.text().unwrap_or_default();
-            text.starts_with("FORCE_PIECES|").then(|| (false, text.clone())).or_else(|| {
-                text.starts_with("FORCE_HANG_PIECES|").then(|| (true, text.clone()))
-            })
+            text.starts_with("FORCE_PIECES|")
+                .then(|| (false, text.clone()))
+                .or_else(|| text.starts_with("FORCE_HANG_PIECES|").then(|| (true, text.clone())))
         }) {
             let (hang, text) = script;
             // Backend outputs carry the whole text so far, not a delta.
@@ -706,7 +706,8 @@ async fn body_larger_than_max_body_mb_is_rejected() {
 #[tokio::test]
 async fn strict_openai_params_rejects_n_and_malformed_stop_only_when_enabled() {
     let request = |extra: serde_json::Value| {
-        let mut body = serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "hi"}]});
+        let mut body =
+            serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "hi"}]});
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         body
     };
@@ -900,7 +901,8 @@ async fn invalid_request_gets_400_not_429_when_queue_is_full() {
         serde_json::json!({"tool_choice": "sometimes"}),
         serde_json::json!({"model": "no-such-model"}),
     ] {
-        let mut body = serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "bad"}]});
+        let mut body =
+            serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": [{"role": "user", "content": "bad"}]});
         body.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
         let (status, _) = post_chat_raw(&client, body).await;
         assert_eq!(status, Status::BadRequest, "{invalid}");
@@ -1020,11 +1022,9 @@ async fn blocking_stop_array_uses_earliest_match_and_ignores_empty_strings() {
 #[tokio::test]
 async fn blocking_stop_not_found_leaves_reply_unchanged() {
     let (client, _, _) = client().await;
-    let body = blocking_chat(
-        &client,
-        stop_request("FORCE_PIECES", &["abc EN", "x"], serde_json::json!(["END", ""]), false),
-    )
-    .await;
+    let body =
+        blocking_chat(&client, stop_request("FORCE_PIECES", &["abc EN", "x"], serde_json::json!(["END", ""]), false))
+            .await;
     assert_eq!(body["choices"][0]["message"]["content"], "abc ENx");
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
 }
@@ -1032,11 +1032,9 @@ async fn blocking_stop_not_found_leaves_reply_unchanged() {
 #[tokio::test]
 async fn blocking_stop_at_start_yields_empty_content() {
     let (client, _, _) = client().await;
-    let body = blocking_chat(
-        &client,
-        stop_request("FORCE_HANG_PIECES", &["END of it"], serde_json::json!(["END"]), false),
-    )
-    .await;
+    let body =
+        blocking_chat(&client, stop_request("FORCE_HANG_PIECES", &["END of it"], serde_json::json!(["END"]), false))
+            .await;
     assert_eq!(body["choices"][0]["message"]["content"], "");
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
 }
@@ -1084,12 +1082,7 @@ async fn streaming_stop_array_matches_any_and_ignores_empty() {
     let (client, _, _) = client().await;
     let result = stream_chat(
         &client,
-        stop_request(
-            "FORCE_HANG_PIECES",
-            &["fn main() {", "}\n```", "\nmore"],
-            serde_json::json!(["", "```"]),
-            true,
-        ),
+        stop_request("FORCE_HANG_PIECES", &["fn main() {", "}\n```", "\nmore"], serde_json::json!(["", "```"]), true),
     )
     .await;
     assert_eq!(result.content, "fn main() {}\n");
@@ -1101,11 +1094,9 @@ async fn stop_is_honoured_in_strict_mode_and_n_greater_than_one_still_rejected()
     let (mut state, _, _) = test_chat_state().await;
     state.options.strict_openai_params = true;
     let client = client_with_state(state).await;
-    let body = blocking_chat(
-        &client,
-        stop_request("FORCE_HANG_PIECES", &["abc END def"], serde_json::json!(["END"]), false),
-    )
-    .await;
+    let body =
+        blocking_chat(&client, stop_request("FORCE_HANG_PIECES", &["abc END def"], serde_json::json!(["END"]), false))
+            .await;
     assert_eq!(body["choices"][0]["message"]["content"], "abc ");
     let (status, _) = post_chat_raw(
         &client,

@@ -14,8 +14,8 @@ use crate::{
     engine::{
         governor::MemoryGovernor,
         radix_cache::{
-            CheckpointAnchorKind, CheckpointError, CheckpointId, CheckpointLayerSpec, CheckpointPolicy,
-            CheckpointTier, TieredCheckpointConfig, TieredCheckpointManager, UnifiedRadixCache,
+            CheckpointAnchorKind, CheckpointError, CheckpointId, CheckpointLayerSpec, CheckpointPolicy, CheckpointTier,
+            TieredCheckpointConfig, TieredCheckpointManager, UnifiedRadixCache,
         },
     },
 };

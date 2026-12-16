@@ -892,32 +892,161 @@ fn test_delta_net_prefill_f32_raw_in_matches_update() {
     let mut raw_out_f32 = create_buffer::<Metal, f32>(&context, suffix_len * value_dim);
     let mut out_a = create_buffer::<Metal, bf16>(&context, suffix_len * value_dim);
 
-    let pack_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvPackKernel::new(&context, DataType::BF16, kernel_size as u32).unwrap();
-    let scan_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvScanKernel::new(&context, DataType::BF16, kernel_size as u32, false).unwrap();
-    let prep_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(&context, DataType::BF16, DataType::F32, head_k_dim as u32, false).unwrap();
-    let prefill_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(&context, DataType::BF16, DataType::F32, head_k_dim as u32).unwrap();
-    let norm_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetNormGateKernel::new(&context, DataType::BF16, ActivationType::SILU, true).unwrap();
+    let pack_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvPackKernel::new(
+        &context,
+        DataType::BF16,
+        kernel_size as u32,
+    )
+    .unwrap();
+    let scan_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvScanKernel::new(
+        &context,
+        DataType::BF16,
+        kernel_size as u32,
+        false,
+    )
+    .unwrap();
+    let prep_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillPrepKernel::new(
+        &context,
+        DataType::BF16,
+        DataType::F32,
+        head_k_dim as u32,
+        false,
+    )
+    .unwrap();
+    let prefill_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetPrefillKernel::new(
+        &context,
+        DataType::BF16,
+        DataType::F32,
+        head_k_dim as u32,
+    )
+    .unwrap();
+    let norm_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetNormGateKernel::new(
+        &context,
+        DataType::BF16,
+        ActivationType::SILU,
+        true,
+    )
+    .unwrap();
 
     let mut cb = context.create_command_buffer(None, None).expect("command buffer");
-    pack_k.encode(&conv_state_a, &in_proj_a_mut, &mut packed_buf, suffix_len as u32, conv_tile_tokens as u32, total_proj_dim as u32, conv_dim as u32, &mut cb);
-    scan_k.encode(&packed_buf, &conv_w_buf, None::<&<Metal as Backend>::GlobalGpuBuffer>, &mut in_proj_a_mut, &mut conv_state_a, suffix_len as u32, conv_tile_tokens as u32, conv_dim as u32, total_proj_dim as u32, &mut cb);
-    prep_k.encode(&in_proj_a_mut, &a_log_buf, &dt_bias_buf, &mut q_norm_buf, &mut k_norm_buf, &mut beta_buf, &mut decay_buf, num_v_heads as u32, num_k_heads as u32, key_dim as u32, value_dim as u32, suffix_len as u32, &mut cb);
-    prefill_k.encode(&q_norm_buf, &k_norm_buf, &beta_buf, &decay_buf, &in_proj_a_mut, &mut ssm_state_a, &mut raw_out_f32, num_v_heads as u32, num_k_heads as u32, head_v_dim as u32, key_dim as u32, value_dim as u32, suffix_len as u32, num_dv_groups, &mut cb);
-    norm_k.encode(Some(&raw_out_f32), &mut out_a, &in_proj_a_mut, &norm_w_buf, num_v_heads as u32, head_v_dim as u32, value_dim as u32, conv_dim as u32, total_proj_dim as u32, 1e-6f32, 1.0, suffix_len as u32, &mut cb);
+    pack_k.encode(
+        &conv_state_a,
+        &in_proj_a_mut,
+        &mut packed_buf,
+        suffix_len as u32,
+        conv_tile_tokens as u32,
+        total_proj_dim as u32,
+        conv_dim as u32,
+        &mut cb,
+    );
+    scan_k.encode(
+        &packed_buf,
+        &conv_w_buf,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        &mut in_proj_a_mut,
+        &mut conv_state_a,
+        suffix_len as u32,
+        conv_tile_tokens as u32,
+        conv_dim as u32,
+        total_proj_dim as u32,
+        &mut cb,
+    );
+    prep_k.encode(
+        &in_proj_a_mut,
+        &a_log_buf,
+        &dt_bias_buf,
+        &mut q_norm_buf,
+        &mut k_norm_buf,
+        &mut beta_buf,
+        &mut decay_buf,
+        num_v_heads as u32,
+        num_k_heads as u32,
+        key_dim as u32,
+        value_dim as u32,
+        suffix_len as u32,
+        &mut cb,
+    );
+    prefill_k.encode(
+        &q_norm_buf,
+        &k_norm_buf,
+        &beta_buf,
+        &decay_buf,
+        &in_proj_a_mut,
+        &mut ssm_state_a,
+        &mut raw_out_f32,
+        num_v_heads as u32,
+        num_k_heads as u32,
+        head_v_dim as u32,
+        key_dim as u32,
+        value_dim as u32,
+        suffix_len as u32,
+        num_dv_groups,
+        &mut cb,
+    );
+    norm_k.encode(
+        Some(&raw_out_f32),
+        &mut out_a,
+        &in_proj_a_mut,
+        &norm_w_buf,
+        num_v_heads as u32,
+        head_v_dim as u32,
+        value_dim as u32,
+        conv_dim as u32,
+        total_proj_dim as u32,
+        1e-6f32,
+        1.0,
+        suffix_len as u32,
+        &mut cb,
+    );
     block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
 
     // Path B: 1-by-1 ConvUpdate + DeltaNetUpdate
-    let conv_upd_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvUpdateKernel::new(&context, DataType::BF16, false).unwrap();
-    let upd_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetUpdateKernel::new(&context, DataType::BF16, head_k_dim as u32, ActivationType::SILU).unwrap();
+    let conv_upd_k =
+        <<Metal as Backend>::Kernels as Kernels>::DeltaNetConvUpdateKernel::new(&context, DataType::BF16, false)
+            .unwrap();
+    let upd_k = <<Metal as Backend>::Kernels as Kernels>::DeltaNetUpdateKernel::new(
+        &context,
+        DataType::BF16,
+        head_k_dim as u32,
+        ActivationType::SILU,
+    )
+    .unwrap();
     let mut conv_state_b = create_buffer_with_data::<Metal, f32>(&context, &init_conv_state);
     let mut ssm_state_b = create_buffer_with_data::<Metal, f32>(&context, &init_ssm_state);
     let mut out_b_host = Vec::with_capacity(suffix_len * value_dim);
     for t in 0..suffix_len {
-        let mut tok_in = create_buffer_with_data::<Metal, bf16>(&context, &in_proj_host[t * total_proj_dim..(t + 1) * total_proj_dim]);
+        let mut tok_in = create_buffer_with_data::<Metal, bf16>(
+            &context,
+            &in_proj_host[t * total_proj_dim..(t + 1) * total_proj_dim],
+        );
         let mut tok_out = create_buffer::<Metal, bf16>(&context, value_dim);
         let mut cb_b = context.create_command_buffer(None, None).expect("command buffer");
-        conv_upd_k.encode(&conv_w_buf, None::<&<Metal as Backend>::GlobalGpuBuffer>, &mut tok_in, &mut conv_state_b, kernel_size as u32, conv_dim as u32, (kernel_size - 1) as u32, &mut cb_b);
-        upd_k.encode(&tok_in, &a_log_buf, &dt_bias_buf, &norm_w_buf, &mut ssm_state_b, &mut tok_out, num_v_heads as u32, num_k_heads as u32, head_v_dim as u32, key_dim as u32, value_dim as u32, 1e-6f32, 1.0, &mut cb_b);
+        conv_upd_k.encode(
+            &conv_w_buf,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            &mut tok_in,
+            &mut conv_state_b,
+            kernel_size as u32,
+            conv_dim as u32,
+            (kernel_size - 1) as u32,
+            &mut cb_b,
+        );
+        upd_k.encode(
+            &tok_in,
+            &a_log_buf,
+            &dt_bias_buf,
+            &norm_w_buf,
+            &mut ssm_state_b,
+            &mut tok_out,
+            num_v_heads as u32,
+            num_k_heads as u32,
+            head_v_dim as u32,
+            key_dim as u32,
+            value_dim as u32,
+            1e-6f32,
+            1.0,
+            &mut cb_b,
+        );
         block_on(cb_b.end_encoding().submit().wait_until_completed()).unwrap();
         let tok_vec: Vec<bf16> = buffer_to_vec(&*context, &tok_out);
         out_b_host.extend(tok_vec);
@@ -929,8 +1058,11 @@ fn test_delta_net_prefill_f32_raw_in_matches_update() {
     let out_a_f32: Vec<f32> = out_a_host.iter().map(|v| v.to_f32()).collect();
     let out_b_f32: Vec<f32> = out_b_host.iter().map(|v| v.to_f32()).collect();
     let max_out_diff = out_a_f32.iter().zip(out_b_f32.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    let max_state_diff = state_a_host.iter().zip(state_b_host.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    eprintln!("[delta_net F32 raw_in vs 1-by-1 (B=49)] max_out_diff={max_out_diff:.6} max_state_diff={max_state_diff:.6}");
+    let max_state_diff =
+        state_a_host.iter().zip(state_b_host.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    eprintln!(
+        "[delta_net F32 raw_in vs 1-by-1 (B=49)] max_out_diff={max_out_diff:.6} max_state_diff={max_state_diff:.6}"
+    );
     assert_close(&out_b_f32, &out_a_f32, 1e-3, 1e-2, "Prefill F32 raw_in vs 1-by-1 output");
     assert_close(&state_b_host, &state_a_host, 1e-4, 1e-3, "Prefill F32 raw_in vs 1-by-1 state");
 }

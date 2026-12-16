@@ -221,10 +221,7 @@ impl<B: Backend> LinearMatmul<B> {
     }
 
     pub(super) fn mxfp8_part(&self) -> Option<Mxfp8LinearPart<'_, B>> {
-        if self.biases.is_some()
-            || self.output_hadamard_factors.is_some()
-            || self.output_data_type != DataType::BF16
-        {
+        if self.biases.is_some() || self.output_hadamard_factors.is_some() || self.output_data_type != DataType::BF16 {
             return None;
         }
         match self.matmul_b() {
@@ -246,10 +243,7 @@ impl<B: Backend> LinearMatmul<B> {
     }
 
     pub(super) fn bf16_weights(&self) -> Option<(&B::GlobalGpuBuffer, u32, u32)> {
-        if self.biases.is_some()
-            || self.output_hadamard_factors.is_some()
-            || self.output_data_type != DataType::BF16
-        {
+        if self.biases.is_some() || self.output_hadamard_factors.is_some() || self.output_data_type != DataType::BF16 {
             return None;
         }
         match self.matmul_b() {

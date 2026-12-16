@@ -140,14 +140,8 @@ fn mmap_random_access_unaligned_and_pcore_qos() {
         (ReadTarget::Mmap(region.clone()), 4093, vec![0u8; 257]),
     ];
     let bufs = start_read_targets_at(reads).wait().expect("mmap target read");
-    assert_eq!(
-        bufs[0],
-        (offset as usize..offset as usize + 64).map(|i| byte(9, i)).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        bufs[1],
-        (offset as usize + 4093..offset as usize + 4093 + 257).map(|i| byte(9, i)).collect::<Vec<_>>()
-    );
+    assert_eq!(bufs[0], (offset as usize..offset as usize + 64).map(|i| byte(9, i)).collect::<Vec<_>>());
+    assert_eq!(bufs[1], (offset as usize + 4093..offset as usize + 4093 + 257).map(|i| byte(9, i)).collect::<Vec<_>>());
 
     let oob = MmapRegion::map_random_access(&f, LEN as u64 - 10, 20);
     assert!(matches!(oob, Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof));

@@ -26,7 +26,9 @@ fn max_body_mb_defaults_to_64_and_is_bounded() {
     assert!(max_body_mb(&["--max-body-mb", "-1"]).is_err());
 }
 
-fn sidecar_routing(args: &[&str]) -> Result<Option<uzu_engine::engine::sidecar_routing::SidecarRoutingMode>, clap::Error> {
+fn sidecar_routing(
+    args: &[&str]
+) -> Result<Option<uzu_engine::engine::sidecar_routing::SidecarRoutingMode>, clap::Error> {
     match parse(args)?.command {
         Some(Commands::Server {
             sidecar_routing,

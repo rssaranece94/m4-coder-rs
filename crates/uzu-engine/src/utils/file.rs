@@ -101,14 +101,7 @@ impl MmapRegion {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mmap offset out of off_t range"))?;
 
         let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                libc_offset,
-            )
+            libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), libc_offset)
         };
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
@@ -140,9 +133,7 @@ impl MmapRegion {
         rel_offset: usize,
         dst: &mut [u8],
     ) -> io::Result<()> {
-        let end = rel_offset
-            .checked_add(dst.len())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        let end = rel_offset.checked_add(dst.len()).ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         let slice = self.as_slice();
         if end > slice.len() {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
@@ -391,8 +382,8 @@ impl ReadJob {
                 ReadSource::File(file) => read_one(unsafe { &**file }, read.offset, buffer),
                 #[cfg(unix)]
                 ReadSource::Mmap(region) => {
-                    let rel_offset = usize::try_from(read.offset)
-                        .map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof));
+                    let rel_offset =
+                        usize::try_from(read.offset).map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof));
                     rel_offset.and_then(|off| region.read_slice(off, buffer))
                 },
             };

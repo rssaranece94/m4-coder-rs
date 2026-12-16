@@ -1,3 +1,4 @@
+use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     collections::HashMap,
@@ -7,12 +8,13 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use std::io;
 
 #[cfg(not(target_arch = "wasm32"))]
 use parking_lot::Mutex;
 use thiserror::Error;
 
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+use crate::utils::file::MmapRegion;
 use crate::{
     backends::Backend,
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -24,8 +26,6 @@ use crate::{
     safetensors_ollama::OllamaShardedPleTable,
     utils::file::{self, ReadTarget, open_random_access},
 };
-#[cfg(all(not(target_arch = "wasm32"), unix))]
-use crate::utils::file::MmapRegion;
 
 /// Default DRAM capacity for the PLE / N-gram hot-row LRU cache (256 MiB).
 pub const DEFAULT_HOT_ROW_CACHE_BYTES: usize = 256 * 1024 * 1024;

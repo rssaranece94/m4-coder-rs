@@ -347,8 +347,7 @@ KERNEL(PagedKVPrepare)(
     return;
   }
   const bool is_key = !is_query && head_idx < num_q_heads + num_kv_heads;
-  const uint32_t kv_head =
-      is_query ? 0u : (is_key ? head_idx - num_q_heads : head_idx - num_q_heads - num_kv_heads);
+  const uint32_t kv_head = is_query ? 0u : (is_key ? head_idx - num_q_heads : head_idx - num_q_heads - num_kv_heads);
 
   const device ElementT* head = qkvg + size_t(token_idx) * input_row_stride + size_t(head_idx) * HEAD_DIM;
   const uint norm_index = is_query ? 0u : is_key ? 1u : 2u;
@@ -357,8 +356,10 @@ KERNEL(PagedKVPrepare)(
   const bool norm_full_layer = norm_params.full_layer[norm_index] != 0u;
   const float norm_scale_offset = norm_params.scale_offset[norm_index];
   const bool has_scales = is_query ? has_query_norm_scales : is_key ? has_key_norm_scales : has_value_norm_scales;
-  const device float* norm_scales =
-      has_scales ? (is_query ? query_norm_scales : is_key ? key_norm_scales : value_norm_scales) : nullptr;
+  const device float* norm_scales = has_scales ? (is_query ? query_norm_scales
+                                                  : is_key ? key_norm_scales
+                                                           : value_norm_scales)
+                                               : nullptr;
 
   float row_scale = 1.0f;
   if (norm_enabled) {
@@ -482,8 +483,7 @@ KERNEL(PagedKVPrepare)(
     }
   } else if (is_key) {
     constexpr size_t CODE_BYTES = HEAD_DIM;
-    device int8_t* dst_codes =
-        reinterpret_cast<device int8_t*>(k_pages + page_base + size_t(tok_in_page) * CODE_BYTES);
+    device int8_t* dst_codes = reinterpret_cast<device int8_t*>(k_pages + page_base + size_t(tok_in_page) * CODE_BYTES);
     device bfloat* dst_scale = reinterpret_cast<device bfloat*>(
         k_pages + page_base + size_t(tokens_per_page) * CODE_BYTES + size_t(tok_in_page) * sizeof(bfloat)
     );
@@ -505,8 +505,7 @@ KERNEL(PagedKVPrepare)(
     }
   } else if constexpr (KV_MODE == 3) {
     constexpr size_t CODE_BYTES = HEAD_DIM;
-    device int8_t* dst_codes =
-        reinterpret_cast<device int8_t*>(v_pages + page_base + size_t(tok_in_page) * CODE_BYTES);
+    device int8_t* dst_codes = reinterpret_cast<device int8_t*>(v_pages + page_base + size_t(tok_in_page) * CODE_BYTES);
     device bfloat* dst_scale = reinterpret_cast<device bfloat*>(
         v_pages + page_base + size_t(tokens_per_page) * CODE_BYTES + size_t(tok_in_page) * sizeof(bfloat)
     );
@@ -740,12 +739,7 @@ KERNEL(PagedSplitKAttention)(
 
     if (split + 1u == num_splits && tail_count > 0u) {
       const uint4 tok_ids(tail_start, tail_start + 1u, tail_start + 2u, tail_start + 3u);
-      const bool4 valid_mask(
-          0u < tail_count,
-          1u < tail_count,
-          2u < tail_count,
-          3u < tail_count
-      );
+      const bool4 valid_mask(0u < tail_count, 1u < tail_count, 2u < tail_count, 3u < tail_count);
       attend_quad(tok_ids, valid_mask);
     }
   } else {

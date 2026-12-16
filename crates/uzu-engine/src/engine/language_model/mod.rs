@@ -64,7 +64,8 @@ impl AneLfm3RuntimeBinding {
         use crate::backends::ane::AneError;
 
         crate::backends::ane::check_prefill_len(token_ids.len(), crate::backends::ane::prefill_max_tokens())?;
-        let row_bytes = self.model_dim.checked_mul(2).ok_or_else(|| AneError::ShapeMismatch("model_dim overflow".into()))?;
+        let row_bytes =
+            self.model_dim.checked_mul(2).ok_or_else(|| AneError::ShapeMismatch("model_dim overflow".into()))?;
         let total = token_ids
             .len()
             .checked_mul(self.model_dim)
@@ -223,14 +224,13 @@ impl<B: Backend> Engine<B> {
         let data_type = DataType::BF16;
 
         // Holds the peak transient MoE repack bytes until the decoder is built (released on error too).
-        let moe_load_transient =
-            crate::engine::moe_load_transient::MoeLoadTransientReservation::reserve_for_decoder(
-                &self.governor,
-                &model_path.display().to_string(),
-                &config.decoder_config,
-                self.context.repacks_moe_experts(),
-            )
-            .map_err(|e| EngineLoadLanguageModelError::IO(io::Error::other(e.to_string())))?;
+        let moe_load_transient = crate::engine::moe_load_transient::MoeLoadTransientReservation::reserve_for_decoder(
+            &self.governor,
+            &model_path.display().to_string(),
+            &config.decoder_config,
+            self.context.repacks_moe_experts(),
+        )
+        .map_err(|e| EngineLoadLanguageModelError::IO(io::Error::other(e.to_string())))?;
         let decoder = Decoder::new(
             data_type,
             &config.decoder_config,
@@ -422,7 +422,10 @@ mod ane_binding_tests {
         assert!(AneLfm3RuntimeBinding::check_token_ids(&[0, 1, 99], 100).is_ok());
         assert!(AneLfm3RuntimeBinding::check_token_ids(&[], 0).is_ok());
         let err = AneLfm3RuntimeBinding::check_token_ids(&[3, 100, 5], 100).unwrap_err();
-        assert!(matches!(&err, AneError::ShapeMismatch(m) if m.contains("token id 100") && m.contains("position 1")), "{err}");
+        assert!(
+            matches!(&err, AneError::ShapeMismatch(m) if m.contains("token id 100") && m.contains("position 1")),
+            "{err}"
+        );
         assert!(AneLfm3RuntimeBinding::check_token_ids(&[u32::MAX], 100).is_err());
     }
 }

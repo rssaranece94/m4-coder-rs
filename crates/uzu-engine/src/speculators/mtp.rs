@@ -22,11 +22,7 @@ pub fn mtp_verify_greedy_cpu(
 ) -> MtpVerifyResult {
     let draft_count = draft_tokens.len();
     assert!(vocab_size > 0, "vocab_size must be non-zero");
-    assert_eq!(
-        verify_logits.len(),
-        (draft_count + 1) * vocab_size,
-        "verify_logits length mismatch"
-    );
+    assert_eq!(verify_logits.len(), (draft_count + 1) * vocab_size, "verify_logits length mismatch");
 
     let mut accepted_tokens = Vec::with_capacity(draft_count + 1);
     let mut accepted_indices = Vec::with_capacity(draft_count + 1);
@@ -198,8 +194,7 @@ pub mod metal_mtp {
             metal::{
                 Metal,
                 kernel::{
-                    MtpArgmaxTokenMetalKernel, MtpVerifyGreedyAcceptMetalKernel,
-                    StateAdvanceIndirectMetalKernel,
+                    MtpArgmaxTokenMetalKernel, MtpVerifyGreedyAcceptMetalKernel, StateAdvanceIndirectMetalKernel,
                 },
             },
         },

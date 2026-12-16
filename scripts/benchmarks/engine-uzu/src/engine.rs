@@ -267,7 +267,16 @@ fn get_config(
 
 fn get_sampling(sampling: &BenchSampling) -> anyhow::Result<SamplingMethod> {
     Ok(match sampling {
-        BenchSampling::Greedy(_) => SamplingMethod::Greedy { temperature: None, top_k: None, top_p: None, min_p: None, repetition_penalty: None, suffix_repetition_length: None, presence_penalty: None, frequency_penalty: None },
+        BenchSampling::Greedy(_) => SamplingMethod::Greedy {
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            min_p: None,
+            repetition_penalty: None,
+            suffix_repetition_length: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+        },
         BenchSampling::Stochastic(sampling) => {
             ensure!(sampling.temp != Some(0.0), "sampling.temp cannot be 0; use sampling.greedy: true");
             ensure!(

@@ -11,9 +11,7 @@ use uzu_engine_macros::uzu_test;
 
 use crate::{
     backends::{
-        common::{
-            Backend, BufferRef, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
-        },
+        common::{Backend, BufferRef, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context},
         cpu::Cpu,
     },
     config::{
@@ -220,9 +218,7 @@ fn synthetic_activations(
     model_dim: u32,
     offset: f32,
 ) -> Vec<bf16> {
-    (0..rows as usize * model_dim as usize)
-        .map(|i| bf16::from_f32(0.5 * ((i as f32 * 0.19 + offset).sin())))
-        .collect()
+    (0..rows as usize * model_dim as usize).map(|i| bf16::from_f32(0.5 * ((i as f32 * 0.19 + offset).sin()))).collect()
 }
 
 fn run_prefill_and_decode<B: Backend>(
@@ -235,9 +231,10 @@ fn run_prefill_and_decode<B: Backend>(
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let transformer = runtime.block_on(async {
         let loader = ParameterLoader::<B>::new(weights_path, &context).await.expect("load synthetic safetensors");
-        let transformer = Transformer::new(DataType::BF16, DataType::BF16, None, config, None, &loader.tree(), &context)
-            .await
-            .unwrap_or_else(|e| panic!("construct Transformer failed: {e}"));
+        let transformer =
+            Transformer::new(DataType::BF16, DataType::BF16, None, config, None, &loader.tree(), &context)
+                .await
+                .unwrap_or_else(|e| panic!("construct Transformer failed: {e}"));
         loader.assert_all_tensors_read().expect("every synthetic tensor read");
         transformer
     });
@@ -256,11 +253,16 @@ fn run_prefill_and_decode<B: Backend>(
 
         let batch = BatchTopology::flat(seq_len);
         let output = transformer
-            .encode(scratch, None::<&B::ScratchBuffer>, &batch, Some((0..seq_len).into()), Some(&mut state), &mut command_buffer)
+            .encode(
+                scratch,
+                None::<&B::ScratchBuffer>,
+                &batch,
+                Some((0..seq_len).into()),
+                Some(&mut state),
+                &mut command_buffer,
+            )
             .unwrap_or_else(|e| panic!("encode Transformer failed: {e}"));
-        state
-            .encode_accept(&batch, &(0..seq_len).collect::<Box<[u32]>>(), &mut command_buffer)
-            .expect("encode_accept");
+        state.encode_accept(&batch, &(0..seq_len).collect::<Box<[u32]>>(), &mut command_buffer).expect("encode_accept");
 
         let out_buf = output.output.expect("transformer output");
         let mut readback = context.create_buffer_gpu(input_bytes).expect("allocate readback buffer");
@@ -291,7 +293,8 @@ fn assert_block_parity(
     assert!(cpu_decode.iter().all(|v| v.to_f32().is_finite()), "{name} CPU decode produced non-finite output");
 
     for_each_non_cpu_backend!(|B| {
-        let (gpu_prefill, gpu_decode) = run_prefill_and_decode::<B>(config, weights_path, &prefill_input, &decode_input);
+        let (gpu_prefill, gpu_decode) =
+            run_prefill_and_decode::<B>(config, weights_path, &prefill_input, &decode_input);
         let prefill_cos = cosine_similarity(&cpu_prefill, &gpu_prefill);
         let decode_cos = cosine_similarity(&cpu_decode, &gpu_decode);
         assert!(
@@ -426,16 +429,36 @@ fn lfm3_block_prefill_decode_parity() {
         let attn_out_in = num_heads * head_dim;
         builder.add_f32_scales(&format!("layers.{layer_idx}.mixer.pre_norm.scales"), &[model_dim], 1.0, 0.08);
         builder.add_f32_scales(&format!("layers.{layer_idx}.mixer.post_norm.scales"), &[model_dim], 1.0, 0.08);
-        builder.add_bf16_linear(&format!("layers.{layer_idx}.mixer.body.qkvg_projection"), qkv_out, model_dim, linear_scale);
-        builder.add_bf16_linear(&format!("layers.{layer_idx}.mixer.body.out_projection"), model_dim, attn_out_in, linear_scale);
+        builder.add_bf16_linear(
+            &format!("layers.{layer_idx}.mixer.body.qkvg_projection"),
+            qkv_out,
+            model_dim,
+            linear_scale,
+        );
+        builder.add_bf16_linear(
+            &format!("layers.{layer_idx}.mixer.body.out_projection"),
+            model_dim,
+            attn_out_in,
+            linear_scale,
+        );
     }
 
     // SwiGLU MLP + Sandwich norms for all 3 layers
     for layer_idx in 0..3 {
         builder.add_f32_scales(&format!("layers.{layer_idx}.mlp.pre_norm.scales"), &[model_dim], 1.0, 0.08);
         builder.add_f32_scales(&format!("layers.{layer_idx}.mlp.post_norm.scales"), &[model_dim], 1.0, 0.08);
-        builder.add_bf16_linear(&format!("layers.{layer_idx}.mlp.body.up_projection"), 2 * hidden_dim, model_dim, linear_scale);
-        builder.add_bf16_linear(&format!("layers.{layer_idx}.mlp.body.down_projection"), model_dim, hidden_dim, linear_scale);
+        builder.add_bf16_linear(
+            &format!("layers.{layer_idx}.mlp.body.up_projection"),
+            2 * hidden_dim,
+            model_dim,
+            linear_scale,
+        );
+        builder.add_bf16_linear(
+            &format!("layers.{layer_idx}.mlp.body.down_projection"),
+            model_dim,
+            hidden_dim,
+            linear_scale,
+        );
     }
 
     builder.add_f32_scales("output_norm.scales", &[model_dim], 1.0, 0.08);
@@ -594,8 +617,18 @@ fn qwen4_block_prefill_decode_parity() {
     // MLPs + connections
     for layer_idx in 0..2 {
         add_gated_connection(&mut builder, &format!("layers.{layer_idx}.mlp.connection"));
-        builder.add_bf16_linear(&format!("layers.{layer_idx}.mlp.body.up_projection"), 2 * hidden_dim, model_dim, linear_scale);
-        builder.add_bf16_linear(&format!("layers.{layer_idx}.mlp.body.down_projection"), model_dim, hidden_dim, linear_scale);
+        builder.add_bf16_linear(
+            &format!("layers.{layer_idx}.mlp.body.up_projection"),
+            2 * hidden_dim,
+            model_dim,
+            linear_scale,
+        );
+        builder.add_bf16_linear(
+            &format!("layers.{layer_idx}.mlp.body.down_projection"),
+            model_dim,
+            hidden_dim,
+            linear_scale,
+        );
     }
 
     // Residual head + output norm

@@ -116,12 +116,7 @@ fn run_prefill<B: Backend>(
             suffix_len as u32,
             &mut command_buffer,
         );
-        <B::Kernels as Kernels>::DeltaNetPrefillKernel::new(
-            context,
-            DataType::BF16,
-            DataType::BF16,
-            HEAD_K_DIM as u32,
-        )
+        <B::Kernels as Kernels>::DeltaNetPrefillKernel::new(context, DataType::BF16, DataType::BF16, HEAD_K_DIM as u32)
             .expect("prefill")
             .encode(
                 &q,

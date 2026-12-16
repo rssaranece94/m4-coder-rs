@@ -42,7 +42,8 @@ use crate::{
         chat_tool_calls::{
             OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, backfill_tool_result_names, choose_tools,
             coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
-            to_tool_call, tool_call_result_block, tool_choice_forces_function, tool_choice_is_required, tool_parameter_types, withhold_stream_text,
+            to_tool_call, tool_call_result_block, tool_choice_forces_function, tool_choice_is_required,
+            tool_parameter_types, withhold_stream_text,
         },
         compactor::{
             CompactionOutcome, CompactorConfig, EpisodeSummaryCache, ToolOutputFilterCache, maybe_compact_episodes,
@@ -788,10 +789,9 @@ fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static st
     {
         return Err(("top_k", format!("top_k must be at least 1, got {top_k}")));
     }
-    for (name, value) in [
-        ("presence_penalty", request.presence_penalty),
-        ("frequency_penalty", request.frequency_penalty),
-    ] {
+    for (name, value) in
+        [("presence_penalty", request.presence_penalty), ("frequency_penalty", request.frequency_penalty)]
+    {
         if let Some(value) = value
             && (!value.is_finite() || !(-2.0..=2.0).contains(&value))
         {
@@ -804,7 +804,8 @@ fn validate_sampling(request: &ChatCompletionRequest) -> Result<(), (&'static st
 /// Zero output tokens cannot produce a reply: the backend stops on its first token check and
 /// answers an empty `length` completion, which clients misread as a model failure.
 fn validate_token_limits(request: &ChatCompletionRequest) -> Result<(), (&'static str, String)> {
-    for (name, value) in [("max_tokens", request.max_tokens), ("max_completion_tokens", request.max_completion_tokens)] {
+    for (name, value) in [("max_tokens", request.max_tokens), ("max_completion_tokens", request.max_completion_tokens)]
+    {
         if value == Some(0) {
             return Err((name, format!("{name} must be at least 1, got 0")));
         }
@@ -855,10 +856,7 @@ fn parse_stop_sequences(value: Option<&serde_json::Value>) -> Result<Vec<String>
         return Err(format!("stop accepts at most {MAX_STOP_SEQUENCES} sequences, got {}", entries.len()));
     }
     if let Some(entry) = entries.iter().find(|entry| entry.len() > MAX_STOP_SEQUENCE_BYTES) {
-        return Err(format!(
-            "stop strings must be at most {MAX_STOP_SEQUENCE_BYTES} bytes, got {}",
-            entry.len()
-        ));
+        return Err(format!("stop strings must be at most {MAX_STOP_SEQUENCE_BYTES} bytes, got {}", entry.len()));
     }
     let mut stops: Vec<String> = Vec::new();
     for entry in entries.into_iter().filter(|entry| !entry.is_empty()) {
@@ -1711,7 +1709,11 @@ async fn run_blocking(
     let stopped = stopped_text.is_some();
     // A stop match ends the reply there: anything the model went on to write (tool calls
     // included) is not part of the answer.
-    let tool_calls = if stopped { None } else { reply_tool_calls(&reply.message, &parameter_types) };
+    let tool_calls = if stopped {
+        None
+    } else {
+        reply_tool_calls(&reply.message, &parameter_types)
+    };
     // OpenAI sets content to null (not "") on tool call replies.
     let content = match stopped_text {
         Some(truncated) => Some(truncated),

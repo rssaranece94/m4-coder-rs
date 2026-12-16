@@ -134,10 +134,7 @@ impl<B: Backend> StreamOpStates<B> {
             ngram_state.restore_cpu(ngram_snapshot)?;
             restored = true;
         }
-        assert!(
-            restored || snapshot.is_none(),
-            "unexpected NGramSnapshot for layer without NGramInjectionState"
-        );
+        assert!(restored || snapshot.is_none(), "unexpected NGramSnapshot for layer without NGramInjectionState");
         Ok(())
     }
 }

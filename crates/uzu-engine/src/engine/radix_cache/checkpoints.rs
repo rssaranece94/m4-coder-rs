@@ -194,10 +194,7 @@ struct Tier2Snapshot {
 
 impl Tier2Snapshot {
     fn byte_len(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|(pri, sec)| pri.len().saturating_add(sec.as_ref().map_or(0, Vec::len)))
-            .sum()
+        self.layers.iter().map(|(pri, sec)| pri.len().saturating_add(sec.as_ref().map_or(0, Vec::len))).sum()
     }
 }
 
@@ -512,9 +509,7 @@ impl<B: Backend> TieredCheckpointManager<B> {
             return Err(CheckpointError::InvalidConfig("staging_ring_slots must be >= 1"));
         }
         if layer_specs.is_empty() || layer_specs.iter().any(|s| s.primary_bytes == 0) {
-            return Err(CheckpointError::InvalidConfig(
-                "layer_specs must be non-empty with non-zero primary_bytes",
-            ));
+            return Err(CheckpointError::InvalidConfig("layer_specs must be non-empty with non-zero primary_bytes"));
         }
 
         let slot_bytes: usize = layer_specs
@@ -753,18 +748,15 @@ impl<B: Backend> TieredCheckpointManager<B> {
                 }
 
                 // Tier 1 full: select LRU unpinned, unleased slot and pair it with a free staging slot.
-                let victim_id = find_lru_evictable(&state.tier1_entries)
-                    .ok_or(CheckpointError::AllHotSlotsPinned {
-                        hot_slots: self.inner.hot_gpu_slots,
-                    })?;
+                let victim_id = find_lru_evictable(&state.tier1_entries).ok_or(CheckpointError::AllHotSlotsPinned {
+                    hot_slots: self.inner.hot_gpu_slots,
+                })?;
 
                 let Some(stg_idx) = state.free_staging_slots.pop_front() else {
                     self.inner.staging_cv.wait(&mut state);
                     continue;
                 };
-                let stg_bufs = state.staging_slots[stg_idx]
-                    .take()
-                    .expect("free staging slot must hold buffers");
+                let stg_bufs = state.staging_slots[stg_idx].take().expect("free staging slot must hold buffers");
                 let victim = state.tier1_entries.remove(&victim_id).expect("victim present");
                 let victim_arc = victim.buffers.expect("victim buffers present");
                 state.pending_offloads.insert(victim_id);
@@ -893,17 +885,14 @@ impl<B: Backend> TieredCheckpointManager<B> {
                     };
                 }
 
-                let victim_id = find_lru_evictable(&state.tier1_entries)
-                    .ok_or(CheckpointError::AllHotSlotsPinned {
-                        hot_slots: self.inner.hot_gpu_slots,
-                    })?;
+                let victim_id = find_lru_evictable(&state.tier1_entries).ok_or(CheckpointError::AllHotSlotsPinned {
+                    hot_slots: self.inner.hot_gpu_slots,
+                })?;
                 let Some(stg_idx) = state.free_staging_slots.pop_front() else {
                     self.inner.staging_cv.wait(&mut state);
                     continue;
                 };
-                let stg_bufs = state.staging_slots[stg_idx]
-                    .take()
-                    .expect("free staging slot must hold buffers");
+                let stg_bufs = state.staging_slots[stg_idx].take().expect("free staging slot must hold buffers");
                 let victim = state.tier1_entries.remove(&victim_id).expect("victim present");
                 let victim_arc = victim.buffers.expect("victim buffers present");
                 state.pending_offloads.insert(victim_id);
@@ -1105,11 +1094,8 @@ impl<B: Backend> TieredCheckpointManager<B> {
             if pri.len() != spec.primary_bytes {
                 return Err(CheckpointError::LayerSpecMismatch);
             }
-            let mut pri_cpu_gpu = self
-                .inner
-                .context
-                .create_buffer_cpu_gpu(spec.primary_bytes)
-                .map_err(CheckpointError::Backend)?;
+            let mut pri_cpu_gpu =
+                self.inner.context.create_buffer_cpu_gpu(spec.primary_bytes).map_err(CheckpointError::Backend)?;
             pri_cpu_gpu.copyin(pri);
             let pri_gpu = pri_cpu_gpu.handoff().map_err(CheckpointError::Backend)?;
 
@@ -1118,11 +1104,8 @@ impl<B: Backend> TieredCheckpointManager<B> {
                     if bytes.len() != expected {
                         return Err(CheckpointError::LayerSpecMismatch);
                     }
-                    let mut sec_cpu_gpu = self
-                        .inner
-                        .context
-                        .create_buffer_cpu_gpu(expected)
-                        .map_err(CheckpointError::Backend)?;
+                    let mut sec_cpu_gpu =
+                        self.inner.context.create_buffer_cpu_gpu(expected).map_err(CheckpointError::Backend)?;
                     sec_cpu_gpu.copyin(bytes);
                     Some(sec_cpu_gpu.handoff().map_err(CheckpointError::Backend)?)
                 },
@@ -1350,19 +1333,15 @@ impl<B: Backend> Drop for TieredCheckpointManager<B> {
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
-        self.governor
-            .release(&self.governor_model_id, ModelRole::DeltaNetCheckpoints, self.reserved_bytes);
+        self.governor.release(&self.governor_model_id, ModelRole::DeltaNetCheckpoints, self.reserved_bytes);
     }
 }
 
 /// Converts owned GPU buffer pairs into borrowed references suitable for [`TieredCheckpointManager::save_checkpoint`].
 pub fn buffers_as_refs<B: Backend>(
-    buffers: &CheckpointGpuBuffers<B>,
+    buffers: &CheckpointGpuBuffers<B>
 ) -> Vec<(&B::GlobalGpuBuffer, Option<&B::GlobalGpuBuffer>)> {
-    buffers
-        .iter()
-        .map(|(pri, sec)| (pri, sec.as_ref()))
-        .collect()
+    buffers.iter().map(|(pri, sec)| (pri, sec.as_ref())).collect()
 }
 
 fn offload_worker_loop<B: Backend>(
@@ -1452,9 +1431,7 @@ fn allocate_staging_slot<B: Backend>(
 ) -> Result<CheckpointGpuBuffers<B>, CheckpointError<B>> {
     let mut bufs = Vec::with_capacity(specs.len());
     for spec in specs {
-        let pri_cpu_gpu = context
-            .create_buffer_cpu_gpu(spec.primary_bytes)
-            .map_err(CheckpointError::Backend)?;
+        let pri_cpu_gpu = context.create_buffer_cpu_gpu(spec.primary_bytes).map_err(CheckpointError::Backend)?;
         let pri = pri_cpu_gpu.handoff().map_err(CheckpointError::Backend)?;
         let sec = spec
             .secondary_bytes
@@ -1517,18 +1494,14 @@ fn upload_host_layers<B: Backend>(
     }
     let mut staged = Vec::with_capacity(layers.len());
     for (pri_bytes, sec_bytes) in layers {
-        let mut pri_cpu_gpu = context
-            .create_buffer_cpu_gpu(pri_bytes.len())
-            .map_err(CheckpointError::Backend)?;
+        let mut pri_cpu_gpu = context.create_buffer_cpu_gpu(pri_bytes.len()).map_err(CheckpointError::Backend)?;
         pri_cpu_gpu.copyin(pri_bytes);
         let pri_gpu = pri_cpu_gpu.handoff().map_err(CheckpointError::Backend)?;
 
         let sec_gpu = sec_bytes
             .as_ref()
             .map(|bytes| {
-                let mut sec_cpu_gpu = context
-                    .create_buffer_cpu_gpu(bytes.len())
-                    .map_err(CheckpointError::Backend)?;
+                let mut sec_cpu_gpu = context.create_buffer_cpu_gpu(bytes.len()).map_err(CheckpointError::Backend)?;
                 sec_cpu_gpu.copyin(bytes);
                 sec_cpu_gpu.handoff().map_err(CheckpointError::Backend)
             })

@@ -100,7 +100,7 @@ impl<B: Backend> DenseMlp<B> {
     }
 
     pub(super) fn mxfp8_b1_parts(
-        &self,
+        &self
     ) -> Option<(u32, u32, Mxfp8LinearPart<'_, B>, Mxfp8LinearPart<'_, B>, Mxfp8LinearPart<'_, B>)> {
         if self.data_type != DataType::BF16
             || !self.gate.is_plain_silu()

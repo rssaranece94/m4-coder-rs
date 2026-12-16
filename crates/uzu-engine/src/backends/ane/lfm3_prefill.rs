@@ -546,10 +546,8 @@ impl AttnParams<'_> {
             let row = &self.proj[t * self.total_qkvg..(t + 1) * self.total_qkvg];
             let gate_row = &row[q_dim + 2 * kv_dim..q_dim + 2 * kv_dim + nh];
             let q_pos = self.prev_len + t;
-            let k_begin = self
-                .sliding_window
-                .map(|w| q_pos.saturating_sub((w as usize).saturating_sub(1)))
-                .unwrap_or(0);
+            let k_begin =
+                self.sliding_window.map(|w| q_pos.saturating_sub((w as usize).saturating_sub(1))).unwrap_or(0);
             let k_end = q_pos + 1;
             let win_len = k_end - k_begin;
             scores.resize(win_len, 0.0);
@@ -824,7 +822,9 @@ pub(crate) fn validate_coprocessor_shapes(
                 let (nh, nkv, hd, rope) =
                     (*num_heads as usize, *num_kv_heads as usize, *head_dim as usize, *rope_dim as usize);
                 if nh == 0 || nkv == 0 || hd == 0 || nh % nkv != 0 {
-                    return mismatch(format!("layer {i} invalid heads: num_heads {nh}, num_kv_heads {nkv}, head_dim {hd}"));
+                    return mismatch(format!(
+                        "layer {i} invalid heads: num_heads {nh}, num_kv_heads {nkv}, head_dim {hd}"
+                    ));
                 }
                 if nh * hd != d {
                     return mismatch(format!(

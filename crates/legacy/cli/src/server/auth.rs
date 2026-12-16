@@ -4,8 +4,9 @@ use std::{
 };
 
 use rocket::{
-    Data, Request, get,
+    Data, Request,
     fairing::{Fairing, Info, Kind},
+    get,
     http::{Method, Status, uri::Origin},
     response::status,
     serde::json::Json,

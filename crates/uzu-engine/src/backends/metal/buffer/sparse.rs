@@ -111,12 +111,7 @@ impl SparseBuffer for MetalSparseBuffer {
         }
         let page_bytes = self.context.heaps.page_size().in_bytes();
         let max_bytes = self.capacity.next_multiple_of(page_bytes);
-        assert!(
-            byte_range.end <= max_bytes,
-            "sparse map_range {:?} exceeds capacity {}",
-            byte_range,
-            max_bytes,
-        );
+        assert!(byte_range.end <= max_bytes, "sparse map_range {:?} exceeds capacity {}", byte_range, max_bytes,);
 
         let first_page = byte_range.start / page_bytes;
         let end_page = byte_range.end.div_ceil(page_bytes);

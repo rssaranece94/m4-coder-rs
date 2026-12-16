@@ -173,9 +173,8 @@ fn tokenizer_key_covers_full_vocab_and_stop_ids() {
 #[uzu_test]
 fn concurrent_identical_requests_compile_once() {
     use std::sync::{
-        Arc,
+        Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
-        Barrier,
     };
 
     use parking_lot::Mutex;
@@ -186,14 +185,20 @@ fn concurrent_identical_requests_compile_once() {
     let barrier = Arc::new(Barrier::new(8));
     let handles: Vec<_> = (0..8)
         .map(|_| {
-            let (cache, compiles, computed, barrier) = (cache.clone(), compiles.clone(), computed.clone(), barrier.clone());
+            let (cache, compiles, computed, barrier) =
+                (cache.clone(), compiles.clone(), computed.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                let (value, lookup) = super::get_or_compute(&cache, &7, |e| *e, || {
-                    compiles.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    Ok::<_, &'static str>(42)
-                })
+                let (value, lookup) = super::get_or_compute(
+                    &cache,
+                    &7,
+                    |e| *e,
+                    || {
+                        compiles.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        Ok::<_, &'static str>(42)
+                    },
+                )
                 .unwrap();
                 assert_eq!(value, 42);
                 if lookup == super::Lookup::Computed {
@@ -232,11 +237,16 @@ fn spawn_waiters(
             let (cache, compiles, barrier, leader) = (cache.clone(), compiles.clone(), barrier.clone(), leader.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                super::get_or_compute(&cache, &1, |e: &String| e.clone(), || {
-                    compiles.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(std::time::Duration::from_millis(150));
-                    leader()
-                })
+                super::get_or_compute(
+                    &cache,
+                    &1,
+                    |e: &String| e.clone(),
+                    || {
+                        compiles.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        leader()
+                    },
+                )
                 .map(|(value, _)| value)
             })
         })
@@ -245,7 +255,10 @@ fn spawn_waiters(
 
 #[uzu_test]
 fn concurrent_failures_share_the_leaders_error_without_recompiling() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     let cache = Arc::new(parking_lot::Mutex::new(super::SingleFlightLru::<u32, u32, String>::new(4)));
     let compiles = Arc::new(AtomicUsize::new(0));
     let handles = spawn_waiters(&cache, 8, &compiles, || Err("bad schema".to_string()));
@@ -261,7 +274,10 @@ fn concurrent_failures_share_the_leaders_error_without_recompiling() {
 
 #[uzu_test]
 fn leader_panic_wakes_waiters_and_one_recomputes() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     let cache = Arc::new(parking_lot::Mutex::new(super::SingleFlightLru::<u32, u32, String>::new(4)));
     let compiles = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));

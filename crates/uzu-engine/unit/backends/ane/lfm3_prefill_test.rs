@@ -8,7 +8,10 @@ fn lcg(seed: &mut u64) -> f32 {
     (((*seed >> 33) as u32) as f32 / u32::MAX as f32 * 2.0 - 1.0) * 2.0
 }
 
-fn rand_vec(n: usize, seed: &mut u64) -> Vec<f32> {
+fn rand_vec(
+    n: usize,
+    seed: &mut u64,
+) -> Vec<f32> {
     (0..n).map(|_| lcg(seed)).collect()
 }
 
@@ -28,7 +31,12 @@ fn surf(
 #[uzu_test]
 fn row_max_abs_rejects_nan_and_inf() {
     assert_eq!(row_max_abs(&[1.0, -3.5, 2.0], "t").unwrap(), 3.5);
-    assert!(matches!(row_max_abs(&[1.0, f32::NAN, 2.0], "t"), Err(AneError::NonFinite { stage: "t" })));
+    assert!(matches!(
+        row_max_abs(&[1.0, f32::NAN, 2.0], "t"),
+        Err(AneError::NonFinite {
+            stage: "t"
+        })
+    ));
     assert!(matches!(row_max_abs(&[f32::NEG_INFINITY], "t"), Err(AneError::NonFinite { .. })));
 }
 
@@ -166,7 +174,11 @@ fn pooled_attention_is_bit_identical_to_single_threaded() {
     }
 }
 
-fn swiglu_inputs(hd_mlp: usize, bucket: usize, seed: &mut u64) -> (Vec<f16>, Vec<f16>) {
+fn swiglu_inputs(
+    hd_mlp: usize,
+    bucket: usize,
+    seed: &mut u64,
+) -> (Vec<f16>, Vec<f16>) {
     let g = rand_vec(hd_mlp * bucket, seed).into_iter().map(f16::from_f32).collect();
     let u = rand_vec(hd_mlp * bucket, seed).into_iter().map(f16::from_f32).collect();
     (g, u)
@@ -223,7 +235,13 @@ fn swiglu_rejects_non_finite_ane_output() {
 
 // ---- shape validation ------------------------------------------------------------------------------
 
-fn attn_layer(d: usize, hid: usize, nh: u32, nkv: u32, hd: u32) -> AneLfm3LayerWeights {
+fn attn_layer(
+    d: usize,
+    hid: usize,
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+) -> AneLfm3LayerWeights {
     let width = ((nh + 2 * nkv) * hd + nh) as usize;
     AneLfm3LayerWeights {
         mixer_norm: vec![1.0; d].into(),

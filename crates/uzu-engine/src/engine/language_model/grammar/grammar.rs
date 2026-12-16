@@ -183,7 +183,8 @@ fn get_or_compute<K: Hash + Eq + Clone, V: Clone, E>(
 }
 
 static COMPILER_CACHE: OnceLock<Mutex<GrammarCompileCacheCompilers>> = OnceLock::new();
-static GRAMMAR_CACHE: OnceLock<Mutex<SingleFlightLru<GrammarCacheKey, CachedGrammarEntry, GrammarError>>> = OnceLock::new();
+static GRAMMAR_CACHE: OnceLock<Mutex<SingleFlightLru<GrammarCacheKey, CachedGrammarEntry, GrammarError>>> =
+    OnceLock::new();
 static GRAMMAR_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static GRAMMAR_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -291,9 +292,7 @@ fn get_or_create_compiler(
     if let Some(existing) = cache.compilers.get(tokenizer_key) {
         return Ok(existing.clone());
     }
-    if cache.compilers.len() >= MAX_CACHED_COMPILERS
-        && !cache.compiler_order.is_empty()
-    {
+    if cache.compilers.len() >= MAX_CACHED_COMPILERS && !cache.compiler_order.is_empty() {
         let evict = cache.compiler_order.remove(0);
         cache.compilers.remove(&evict);
     }

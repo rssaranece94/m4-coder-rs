@@ -28,8 +28,8 @@ use crate::{
     tests::{
         assert::assert_parity,
         helpers::{
-            buffer_readback, buffer_to_vec, create_buffer, create_buffer_with_data, create_context,
-            for_each_backend, for_each_non_cpu_backend, submit_command_buffer,
+            buffer_readback, buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_backend,
+            for_each_non_cpu_backend, submit_command_buffer,
         },
     },
 };
@@ -119,7 +119,9 @@ impl<AT: DataTypeRepr + Float, BT: DataTypeRepr + Float> MicrofloatInput<AT, BT>
             MicrofloatFormat::Mxfp8 => k,
         };
         let codes: Vec<u8> = match format {
-            MicrofloatFormat::Nvfp4 | MicrofloatFormat::Mxfp4 => (0..weight_rows * row_bytes).map(|_| rng.random()).collect(),
+            MicrofloatFormat::Nvfp4 | MicrofloatFormat::Mxfp4 => {
+                (0..weight_rows * row_bytes).map(|_| rng.random()).collect()
+            },
             MicrofloatFormat::Mxfp8 => (0..weight_rows * row_bytes)
                 .map(|_| {
                     let sign = u8::from(rng.random::<bool>()) << 7;
@@ -177,7 +179,17 @@ impl<AT: DataTypeRepr + Float, BT: DataTypeRepr + Float> MicrofloatInput<AT, BT>
                 Some((0..self.n).map(|_| BT::from(rng.random_range(-0.5f32..0.5f32)).unwrap()).collect());
         }
         if with_rht {
-            self.rht_factors = Some((0..self.n).map(|_| if rng.random::<bool>() { 1 } else { -1 }).collect());
+            self.rht_factors = Some(
+                (0..self.n)
+                    .map(|_| {
+                        if rng.random::<bool>() {
+                            1
+                        } else {
+                            -1
+                        }
+                    })
+                    .collect(),
+            );
         }
         self.soft_cap = soft_cap;
         self
@@ -212,12 +224,20 @@ impl<AT: DataTypeRepr + Float, BT: DataTypeRepr + Float> MicrofloatInput<AT, BT>
                     let w_val = match self.format {
                         MicrofloatFormat::Nvfp4 => {
                             let b = self.codes[b_row * row_bytes + inner / 2];
-                            let nib = if inner % 2 == 0 { b & 0x0F } else { b >> 4 };
+                            let nib = if inner % 2 == 0 {
+                                b & 0x0F
+                            } else {
+                                b >> 4
+                            };
                             fp4_decode(nib) * e4m3_decode(s_byte)
                         },
                         MicrofloatFormat::Mxfp4 => {
                             let b = self.codes[b_row * row_bytes + inner / 2];
-                            let nib = if inner % 2 == 0 { b & 0x0F } else { b >> 4 };
+                            let nib = if inner % 2 == 0 {
+                                b & 0x0F
+                            } else {
+                                b >> 4
+                            };
                             fp4_decode(nib) * e8m0_decode(s_byte)
                         },
                         MicrofloatFormat::Mxfp8 => {
@@ -400,7 +420,13 @@ fn microfloat_matmul_f32_and_mixed(
         let context = create_context::<B>();
         let actual_f32 = run_microfloat_kernel::<B, f32, f32, f32>(&context, &input_f32);
         let (rel_tol, abs_tol) = microfloat_tolerance(DataType::F32, k);
-        assert_parity(&format!("{} f32 {format} m={m}", std::any::type_name::<B>()), &cpu_f32, &actual_f32, rel_tol, abs_tol);
+        assert_parity(
+            &format!("{} f32 {format} m={m}", std::any::type_name::<B>()),
+            &cpu_f32,
+            &actual_f32,
+            rel_tol,
+            abs_tol,
+        );
 
         let actual_mixed = run_microfloat_kernel::<B, bf16, f32, f32>(&context, &input_mixed);
         assert_parity(
@@ -422,8 +448,13 @@ fn microfloat_matmul_d_ops_and_tails(
     let cpu_ctx = create_context::<Cpu>();
 
     // SCALE + BIAS + SOFT_CAP on unaligned N=37 and K=256.
-    let dops_input =
-        MicrofloatInput::<bf16, bf16>::new(format, m, 37, 256, 0xD095_0001).with_d_ops(0.35, true, false, Some(2.5), 42);
+    let dops_input = MicrofloatInput::<bf16, bf16>::new(format, m, 37, 256, 0xD095_0001).with_d_ops(
+        0.35,
+        true,
+        false,
+        Some(2.5),
+        42,
+    );
     let cpu_dops = run_microfloat_kernel::<Cpu, bf16, bf16, bf16>(&cpu_ctx, &dops_input);
 
     // SCALE + BIAS + RHT on N=64, K=256.
@@ -432,7 +463,11 @@ fn microfloat_matmul_d_ops_and_tails(
     let cpu_rht = run_microfloat_kernel::<Cpu, bf16, bf16, bf16>(&cpu_ctx, &rht_input);
 
     // Scalar tail fallback (K=48 for Nvfp4, K=32 with odd N=37 for all).
-    let tail_k = if format == MicrofloatFormat::Nvfp4 { 48 } else { 32 };
+    let tail_k = if format == MicrofloatFormat::Nvfp4 {
+        48
+    } else {
+        32
+    };
     let tail_input = MicrofloatInput::<f32, f32>::new(format, m, 37, tail_k, 0xD095_0003);
     let cpu_tail = run_microfloat_kernel::<Cpu, f32, f32, f32>(&cpu_ctx, &tail_input);
 
@@ -441,20 +476,38 @@ fn microfloat_matmul_d_ops_and_tails(
         let (rel_bf16, abs_bf16) = microfloat_tolerance(DataType::BF16, 256);
 
         let actual_dops = run_microfloat_kernel::<B, bf16, bf16, bf16>(&context, &dops_input);
-        assert_parity(&format!("{} dops {format} m={m}", std::any::type_name::<B>()), &cpu_dops, &actual_dops, rel_bf16, abs_bf16);
+        assert_parity(
+            &format!("{} dops {format} m={m}", std::any::type_name::<B>()),
+            &cpu_dops,
+            &actual_dops,
+            rel_bf16,
+            abs_bf16,
+        );
 
         let actual_rht = run_microfloat_kernel::<B, bf16, bf16, bf16>(&context, &rht_input);
-        assert_parity(&format!("{} rht {format} m={m}", std::any::type_name::<B>()), &cpu_rht, &actual_rht, rel_bf16, abs_bf16);
+        assert_parity(
+            &format!("{} rht {format} m={m}", std::any::type_name::<B>()),
+            &cpu_rht,
+            &actual_rht,
+            rel_bf16,
+            abs_bf16,
+        );
 
         let actual_tail = run_microfloat_kernel::<B, f32, f32, f32>(&context, &tail_input);
-        assert_parity(&format!("{} tail {format} m={m}", std::any::type_name::<B>()), &cpu_tail, &actual_tail, 1e-4, 1e-4);
+        assert_parity(
+            &format!("{} tail {format} m={m}", std::any::type_name::<B>()),
+            &cpu_tail,
+            &actual_tail,
+            1e-4,
+            1e-4,
+        );
     });
 }
 
 #[rstest]
 #[test_attr(uzu_test)]
 fn microfloat_matmul_gather(
-    #[values(MicrofloatFormat::Nvfp4, MicrofloatFormat::Mxfp4, MicrofloatFormat::Mxfp8)] format: MicrofloatFormat,
+    #[values(MicrofloatFormat::Nvfp4, MicrofloatFormat::Mxfp4, MicrofloatFormat::Mxfp8)] format: MicrofloatFormat
 ) {
     let (m, n, k) = (4u32, 37u32, 256u32);
     let first_row = 12u32;
@@ -479,14 +532,20 @@ fn microfloat_matmul_gather(
         let context = create_context::<B>();
         let actual = run_microfloat_kernel::<B, bf16, bf16, bf16>(&context, &input);
         let (rel_tol, abs_tol) = microfloat_tolerance(DataType::BF16, k);
-        assert_parity(&format!("{} gather {format}", std::any::type_name::<B>()), &cpu_actual, &actual, rel_tol, abs_tol);
+        assert_parity(
+            &format!("{} gather {format}", std::any::type_name::<B>()),
+            &cpu_actual,
+            &actual,
+            rel_tol,
+            abs_tol,
+        );
     });
 }
 
 #[rstest]
 #[test_attr(uzu_test)]
 fn microfloat_weight_matrix_and_linear_load(
-    #[values(MicrofloatFormat::Nvfp4, MicrofloatFormat::Mxfp4, MicrofloatFormat::Mxfp8)] format: MicrofloatFormat,
+    #[values(MicrofloatFormat::Nvfp4, MicrofloatFormat::Mxfp4, MicrofloatFormat::Mxfp8)] format: MicrofloatFormat
 ) {
     let (m, n, k) = (4u32, 64u32, 256u32);
     let input = MicrofloatInput::<bf16, bf16>::new(format, m, n, k, 0x10AD_0000 ^ (format as u64))
@@ -579,17 +638,18 @@ fn microfloat_weight_matrix_and_linear_load(
         let x_buf = create_buffer_with_data::<B, bf16>(&context, &input.a);
         let mut cb = context.create_command_buffer(None, None).unwrap();
         let x_scratch = cb.allocate_scratch_for_shape(&[m, k], DataType::BF16).unwrap();
-        let out_scratch = linear.encode(
-            {
-                // Copy input into scratch buffer for Linear::encode.
-                let mut tmp = x_scratch;
-                cb.encode_copy(&x_buf, &mut tmp);
-                tmp
-            },
-            m,
-            &mut cb,
-        )
-        .unwrap();
+        let out_scratch = linear
+            .encode(
+                {
+                    // Copy input into scratch buffer for Linear::encode.
+                    let mut tmp = x_scratch;
+                    cb.encode_copy(&x_buf, &mut tmp);
+                    tmp
+                },
+                m,
+                &mut cb,
+            )
+            .unwrap();
         let out_gpu = create_buffer::<B, bf16>(&context, (m * n) as usize);
         let mut out_gpu_mut = out_gpu;
         cb.encode_copy(&out_scratch, &mut out_gpu_mut);

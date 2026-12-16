@@ -1071,7 +1071,8 @@ fn stats_with_speculator(speculator: Option<uzu::types::session::chat::ChatReply
 fn usage_without_speculator_has_no_spec_fields() {
     let usage = serde_json::to_value(usage_from_stats(&stats_with_speculator(None), false)).unwrap();
     let object = usage.as_object().unwrap();
-    for key in ["spec_verify_ct", "spec_tokens_per_pass", "spec_lookup_passes", "spec_lookup_accepted", "spec_lookup_proposed"]
+    for key in
+        ["spec_verify_ct", "spec_tokens_per_pass", "spec_lookup_passes", "spec_lookup_accepted", "spec_lookup_proposed"]
     {
         assert!(!object.contains_key(key), "{key} must be absent: {usage}");
     }
@@ -1255,7 +1256,10 @@ fn lenient_stop_keeps_first_four_non_empty_and_skips_over_long_strings() {
     let max = "y".repeat(256);
     assert_eq!(lenient(&format!(r#"{{"messages":[],"stop":"{max}"}}"#)), vec![max]);
     // Duplicates do not use up the budget; an over-long entry does not either.
-    assert_eq!(lenient(&format!(r#"{{"messages":[],"stop":["a","a","{long}","b","c","d","e"]}}"#)), strings(&["a", "b", "c", "d"]));
+    assert_eq!(
+        lenient(&format!(r#"{{"messages":[],"stop":["a","a","{long}","b","c","d","e"]}}"#)),
+        strings(&["a", "b", "c", "d"])
+    );
 }
 
 #[test]

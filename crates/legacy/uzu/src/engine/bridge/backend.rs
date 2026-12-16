@@ -55,9 +55,7 @@ pub(crate) fn record_ane_lfm3_binding(
 
 pub(crate) fn drafter_for_model(model_path: &Path) -> Option<PathBuf> {
     let map = DRAFTER_OVERRIDES.get()?.lock();
-    map.get(model_path).cloned().or_else(|| {
-        model_path.canonicalize().ok().and_then(|canon| map.get(&canon).cloned())
-    })
+    map.get(model_path).cloned().or_else(|| model_path.canonicalize().ok().and_then(|canon| map.get(&canon).cloned()))
 }
 
 pub(crate) fn ane_lfm3_for_model(model_path: &Path) -> bool {
@@ -108,12 +106,8 @@ impl UzuLlmBackend {
 pub async fn shared_engine<B: Backend>() -> Result<Arc<Engine<B>>, BackendError> {
     let cell = {
         let mut map = SHARED_ENGINES.get_or_init(|| Mutex::new(HashMap::new())).lock();
-        let entry = map
-            .entry(TypeId::of::<B>())
-            .or_insert_with(|| Arc::new(OnceCell::<Arc<Engine<B>>>::new()));
-        Arc::clone(entry)
-            .downcast::<OnceCell<Arc<Engine<B>>>>()
-            .expect("shared engine cell type must match Backend")
+        let entry = map.entry(TypeId::of::<B>()).or_insert_with(|| Arc::new(OnceCell::<Arc<Engine<B>>>::new()));
+        Arc::clone(entry).downcast::<OnceCell<Arc<Engine<B>>>>().expect("shared engine cell type must match Backend")
     };
 
     let engine = cell

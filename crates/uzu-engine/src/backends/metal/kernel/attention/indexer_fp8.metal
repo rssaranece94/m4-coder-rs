@@ -203,20 +203,16 @@ KERNEL(IndexerPrepareFp8)(
 
   const bool has_rope = rope_kind != RoPEKind::None;
   uint32_t rope_position = !has_rope ? 0
-                           : is_key
-                               ? max(prefix_tokens + token_height + 1, compression_ratio) - compression_ratio
-                               : rope_position_offset + token_height;
+                           : is_key  ? max(prefix_tokens + token_height + 1, compression_ratio) - compression_ratio
+                                     : rope_position_offset + token_height;
   uint32_t grid_row = 0;
   uint32_t grid_column = 0;
   if (has_mrope) {
     const bool is_cached_block_start = is_key && rope_position < prefix_tokens;
-    const uint3 coordinates = is_cached_block_start
-                                  ? uint3(raw_rope_coordinates[0], raw_rope_coordinates[1], raw_rope_coordinates[2])
-                                  : mrope_coordinates(
-                                        rope_grid,
-                                        rope_position_offset,
-                                        is_key ? rope_position - prefix_tokens : token_height
-                                    );
+    const uint3 coordinates =
+        is_cached_block_start
+            ? uint3(raw_rope_coordinates[0], raw_rope_coordinates[1], raw_rope_coordinates[2])
+            : mrope_coordinates(rope_grid, rope_position_offset, is_key ? rope_position - prefix_tokens : token_height);
     rope_position = coordinates.x;
     grid_column = coordinates.y;
     grid_row = coordinates.z;
@@ -487,7 +483,7 @@ KERNEL(IndexerCacheUpdateFp8)(
     const uint head_dim SPECIALIZE,
     const uint compression_ratio SPECIALIZE,
     const bool has_rope_coordinates SPECIALIZE,
-    const uint element AXIS(accepted_count * head_dim, 256)
+    const uint element AXIS(accepted_count* head_dim, 256)
 ) {
   const uint accepted_index = element / head_dim;
   const uint channel = element % head_dim;

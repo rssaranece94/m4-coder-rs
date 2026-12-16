@@ -269,8 +269,9 @@ impl MicrofloatKernel {
         }
         let kernel = match &self.stack_5bf16[bucket_idx] {
             Some(k) => k,
-            None => self.stack_5bf16[bucket_idx]
-                .insert(Stack5Bf16MetalKernel::new(command_buffer.context(), max_batch)?),
+            None => {
+                self.stack_5bf16[bucket_idx].insert(Stack5Bf16MetalKernel::new(command_buffer.context(), max_batch)?)
+            },
         };
         kernel.encode(
             input,
@@ -302,7 +303,8 @@ impl MicrofloatKernel {
         gathered: bool,
         use_half_dot: bool,
     ) -> Result<&MicrofloatGemvMetalKernel, MetalError> {
-        match self.gemv_pipelines.entry((format, input_row_tile, rows_per_sg, output_transform, gathered, use_half_dot)) {
+        match self.gemv_pipelines.entry((format, input_row_tile, rows_per_sg, output_transform, gathered, use_half_dot))
+        {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 let kernel = MicrofloatGemvMetalKernel::new(
@@ -332,12 +334,7 @@ impl MicrofloatKernel {
         match self.tiny_n_pipelines.entry((format, output_transform, use_half_dot)) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let kernel = MicrofloatGemvTinyNMetalKernel::new(
-                    context,
-                    format,
-                    output_transform,
-                    use_half_dot,
-                )?;
+                let kernel = MicrofloatGemvTinyNMetalKernel::new(context, format, output_transform, use_half_dot)?;
                 Ok(entry.insert(kernel))
             },
         }
@@ -458,9 +455,7 @@ impl MicrofloatKernel {
                 m.max(1).min(4)
             };
             let bf16_io = self.input_data_type == DataType::BF16 && self.output_data_type == DataType::BF16;
-            let use_half_dot = bf16_io
-                && input_row_tile == 1
-                && matches!(microfloat.format, MicrofloatFormat::Nvfp4);
+            let use_half_dot = bf16_io && input_row_tile == 1 && matches!(microfloat.format, MicrofloatFormat::Nvfp4);
             if bf16_io
                 && m == 1
                 && !gathered
@@ -468,12 +463,7 @@ impl MicrofloatKernel {
                 && n <= 16
                 && microfloat.format != MicrofloatFormat::Mxfp4
             {
-                let pipeline = self.get_or_create_tiny_n(
-                    context,
-                    microfloat.format,
-                    output_transform,
-                    use_half_dot,
-                )?;
+                let pipeline = self.get_or_create_tiny_n(context, microfloat.format, output_transform, use_half_dot)?;
                 pipeline.encode(
                     microfloat.codes,
                     microfloat.scales,
@@ -488,15 +478,12 @@ impl MicrofloatKernel {
                     command_buffer,
                 );
             } else {
-                let rows_per_sg = if bf16_io
-                    && !gathered
-                    && !output_transform.contains(GemmDTransform::RHT)
-                    && n <= 8192
-                {
-                    1
-                } else {
-                    4
-                };
+                let rows_per_sg =
+                    if bf16_io && !gathered && !output_transform.contains(GemmDTransform::RHT) && n <= 8192 {
+                        1
+                    } else {
+                        4
+                    };
                 let pipeline = self.get_or_create_gemv(
                     context,
                     microfloat.format,
