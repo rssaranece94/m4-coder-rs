@@ -9,7 +9,7 @@
 #
 # Environment:
 #   M4_CODER_API_KEY          forwarded to the server and used as a Bearer token only when set (never printed)
-#   VERIFY_LOG_DIR            where per-step logs go (default: a fresh mktemp dir, printed at start)
+#   VERIFY_LOG_DIR            where per-step logs go (default: ~/Code/m4-coder-rs-logs)
 #   VERIFY_SERVER_TIMEOUT     seconds to wait for the server to load models (default 900)
 #   VERIFY_CODER_MODEL        coder alias for chat requests (default qwen4-coder-fast)
 #   VERIFY_GATE7_SPEEDUP=0    run gate7 without UZU_GATE7_REQUIRE_SPEEDUP=1 (parity only)
@@ -19,7 +19,7 @@
 #   UZU_GOVERNOR_PER_ENGINE=1 kill switch: isolated per-engine governor (do not set when verifying the governor)
 set -euo pipefail
 
-REPO_ROOT="(cd"(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LAUNCHER="$REPO_ROOT/scripts/run-m4-coder-server.sh"
 CLI_BIN="$REPO_ROOT/target/release/cli"
 
@@ -52,19 +52,22 @@ describe_step() {
 
 SKIP_RC=77
 RES_NAMES=(); RES_STATUS=(); RES_NOTE=()
-LOG_DIR="${VERIFY_LOG_DIR:-}"
+LOG_DIR="${VERIFY_LOG_DIR:-$HOME/Code/m4-coder-rs-logs}"
 SERVER_PID=""
 
 say() { printf '%s\n' "$*"; }
 note() { printf '  - %s\n' "$*"; }
-skip() { note "SKIP: *";return"SKIP_RC"; }
+skip() { note "SKIP: $*"; return "$SKIP_RC"; }
 
 cleanup() {
-  if [[ -n "SERVERPID"]]&&kill-0"SERVER_PID" 2>/dev/null; then
-    kill -INT "$SERVER_PID" 2>/dev/null || true
+  local pid="$SERVER_PID"
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -INT "$pid" 2>/dev/null || true
     sleep 5
-    kill -0 "SERVERPID"2>/dev/null&&kill-KILL"SERVER_PID" 2>/dev/null || true
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
   fi
+  SERVER_PID=""
   rm -f "${LOG_DIR:-/nonexistent}/.contention-run" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -74,10 +77,12 @@ usage() { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 # ---------------------------------------------------------------- helpers
 
 need_models() { # args: path...
-  local missing=() p
-  for p in "@";do[[-e"p" ]] || missing+=("$p"); done
-  if ((${#missing[@]})); then
-    skip "model files not found (nothing is downloaded): ${missing[*]}"
+  local missing="" p
+  for p in "$@"; do
+    [[ -e "$p" ]] || missing="${missing:+$missing }$p"
+  done
+  if [[ -n "$missing" ]]; then
+    skip "model files not found (nothing is downloaded): $missing"
     return "$SKIP_RC"
   fi
 }
@@ -93,13 +98,13 @@ need_python() {
 run_logged() { # run_logged <logfile> cmd... ; output goes to the file only
   local logfile="$1"; shift
   note "\$ $*"
-  ( cd "REPOROOT"&&"@" ) >"$logfile" 2>&1
+  ( cd "$REPO_ROOT" && "$@" ) >"$logfile" 2>&1
 }
 
 # curl against the local server; the Bearer token (if any) goes through a curl config on an fd, not argv/ps.
 api() {
   if [[ -n "${M4_CODER_API_KEY:-}" ]]; then
-    curl -sS -K <(printf 'header = "Authorization: Bearer %s"\n' "M4CODERAPIKEY")"@"
+    curl -sS -K <(printf 'header = "Authorization: Bearer %s"\n' "$M4_CODER_API_KEY") "$@"
   else
     curl -sS "$@"
   fi
@@ -112,7 +117,7 @@ try:
     v=eval(sys.argv[2])
     print("" if v is None else v)
 except Exception:
-    print("")' "1""2"
+    print("")' "$1" "$2"
 }
 
 port_free() { ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
@@ -120,24 +125,34 @@ port_free() { ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
 # start_server <logfile> [env K=V ...] -- [extra cli args]
 start_server() {
   local logfile="$1"; shift
-  local envs=()
-  while [[ #-gt0&&"1" != "--" ]]; do envs+=("$1"); shift; done
+  local envs=() has_envs=0
+  while [[ $# -gt 0 && "$1" != "--" ]]; do envs+=("$1"); has_envs=1; shift; done
   [[ "${1:-}" == "--" ]] && shift
   : >"$logfile"
   note "starting server: ${envs[*]:-} scripts/run-m4-coder-server.sh $* (log: $logfile)"
   # env + launcher both exec, so $! is the cli process itself.
-  env ${envs[@]+"${envs[@]}"} "LAUNCHER""@" >"$logfile" 2>&1 &
+  if ((has_envs)); then
+    env "${envs[@]}" "$LAUNCHER" "$@" >"$logfile" 2>&1 &
+  else
+    "$LAUNCHER" "$@" >"$logfile" 2>&1 &
+  fi
   SERVER_PID=$!
 }
 
 wait_ready() { # wait until /v1/models answers 200 or the process dies
-  local logfile="$1" waited=0 code
+  local logfile="$1" waited=0 code state
   while ((waited < SERVER_TIMEOUT)); do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then
       note "server exited while loading; last log lines:"; tail -n 15 "$logfile" | sed 's/^/      /'
       SERVER_PID=""; return 1
     fi
-    code="(api-o/dev/null-w'%httpcode'--max-time3"BASE_URL/v1/models" 2>/dev/null || true)"
+    state="$(ps -o stat= -p "$SERVER_PID" 2>/dev/null || true)"
+    if [[ -z "$state" || "$state" == Z* ]]; then
+      note "server exited while loading; last log lines:"; tail -n 15 "$logfile" | sed 's/^/      /'
+      wait "$SERVER_PID" 2>/dev/null || true
+      SERVER_PID=""; return 1
+    fi
+    code="$(api -o /dev/null -w '%{http_code}' --max-time 3 "$BASE_URL/v1/models" 2>/dev/null || true)"
     [[ "$code" == "200" ]] && { note "server ready after ${waited}s"; return 0; }
     sleep 3; waited=$((waited + 3))
   done
@@ -148,17 +163,25 @@ rss_gib() { ps -o rss= -p "$1" 2>/dev/null | awk '{printf "%.2f", $1/1048576}'; 
 
 # stop_server <logfile>: SIGINT, wait, report. Returns 0 on a clean exit with the shutdown log lines present.
 stop_server() {
-  local logfile="$1" waited=0 rc=0
+  local logfile="$1" waited=0 rc=0 state
   [[ -n "$SERVER_PID" ]] || return 0
-  local pid="SERVERPID"rss;rss="(rss_gib "$pid")"
+  local pid="$SERVER_PID" rss
+  rss="$(rss_gib "$pid")"
   note "server RSS before shutdown: ${rss:-?} GiB"
   kill -INT "$pid" 2>/dev/null || true
-  while kill -0 "pid"2>/dev/null&&((waited<120));dosleep1;waited=((waited + 1)); done
-  if kill -0 "$pid" 2>/dev/null; then
-    note "FAIL: process still alive 120s after SIGINT (RSS (rssgib"pid") GiB); sending SIGKILL"
-    kill -KILL "$pid" 2>/dev/null || true; SERVER_PID=""; return 1
+  while ((waited < 120)); do
+    state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+    [[ -z "$state" || "$state" == Z* ]] && break
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if [[ -n "$state" && "$state" != Z* ]]; then
+    note "FAIL: process still alive 120s after SIGINT (RSS $(rss_gib "$pid") GiB); sending SIGKILL"
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    SERVER_PID=""; return 1
   fi
-  wait "pid"2>/dev/null||rc=?
+  wait "$pid" 2>/dev/null || rc=$?
   SERVER_PID=""
   note "process exited ${waited}s after SIGINT (exit code $rc); memory is returned to the OS on exit"
   local ok=0
@@ -179,9 +202,9 @@ print(json.dumps(b))' "$@"
 }
 
 post_chat() { # post_chat <bodyfile> <outfile> [extra curl args]; prints "http_code time_total"
-  local body="1"out="2"; shift 2
+  local body="$1" out="$2"; shift 2
   api -o "$out" -w '%{http_code} %{time_total}\n' --max-time 600 \
-    -H 'Content-Type: application/json' --data @"body""BASE_URL/v1/chat/completions" "$@"
+    -H 'Content-Type: application/json' --data @"$body" "$BASE_URL/v1/chat/completions" "$@"
 }
 
 # ---------------------------------------------------------------- steps
@@ -193,7 +216,7 @@ step_metal_build() {
   fi
   command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
   local icb
-  icb="(find"REPO_ROOT/crates" -path '*backends/metal/kernel/moe/icb.rs' 2>/dev/null | head -n1)"
+  icb="$(find "$REPO_ROOT/crates" -path '*backends/metal/kernel/moe/icb.rs' 2>/dev/null | head -n1)"
   if [[ -n "$icb" ]]; then note "FAIL: $icb still exists (expected deleted)"; return 1; fi
   note "backends/metal/kernel/moe/icb.rs is absent (expected)"
   run_logged "$LOG_DIR/metal-build.cli.log" cargo build --release -p cli --features ane || {
@@ -216,15 +239,15 @@ run_filters() { # run_filters <logprefix> <filter>...
   local prefix="$1"; shift
   local f rc=0
   for f in "$@"; do
-    if run_logged "LOGDIR/prefix.f.log"cargotest-puzu-engine--lib--"f" --test-threads=1 --nocapture; then
+    if run_logged "$LOG_DIR/${prefix}.${f}.log" cargo test -p uzu-engine --lib -- "$f" --test-threads=1 --nocapture; then
       note "filter '$f': PASS"
     else
-      note "filter '$f': FAIL (log: LOGDIR/prefix.$f.log)"
-      grep -E "panicked|FAILED|failed|expected" "LOGDIR/prefix.$f.log" | head -n 8 | sed 's/^/      /'
+      note "filter '$f': FAIL (log: $LOG_DIR/${prefix}.${f}.log)"
+      grep -E "panicked|FAILED|failed|expected" "$LOG_DIR/${prefix}.${f}.log" | head -n 8 | sed 's/^/      /'
       rc=1
     fi
-    grep -E "^\[(gate|realweights|qwen4|lfm3|gate6c)[]]*\]|tok/s" "LOGDIR/prefix.$f.log" | head -n 12 | sed 's/^/      /' || true
-    if grep -q "skipped:" "LOGDIR/prefix.$f.log"; then
+    grep -E "^\[(gate|realweights|qwen4|lfm3|gate6c)[^]]*\]|tok/s" "$LOG_DIR/${prefix}.${f}.log" | head -n 12 | sed 's/^/      /' || true
+    if grep -q "skipped:" "$LOG_DIR/${prefix}.${f}.log"; then
       note "WARNING: a test reported 'skipped' for filter '$f' (should not happen with UZU_REQUIRE_REAL_WEIGHTS=1)"
       rc=1
     fi
@@ -234,7 +257,7 @@ run_filters() { # run_filters <logprefix> <filter>...
 
 step_real_weights() {
   need_macos || return "$SKIP_RC"
-  need_models "QWEN4MANIFEST""QWEN4_DFLASH2_MANIFEST" "LFM3MANIFEST"||return"SKIP_RC"
+  need_models "$QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST" "$LFM3_MANIFEST" || return "$SKIP_RC"
   command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
   export UZU_REQUIRE_REAL_WEIGHTS=1
   run_filters real-weights real_weights gate5 gate6 gate7
@@ -242,7 +265,7 @@ step_real_weights() {
 
 step_gate7_lookup() {
   need_macos || return "$SKIP_RC"
-  need_models "QWEN4MANIFEST""QWEN4_DFLASH2_MANIFEST" || return "$SKIP_RC"
+  need_models "$QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST" || return "$SKIP_RC"
   command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
   export UZU_REQUIRE_REAL_WEIGHTS=1
   if [[ "${VERIFY_GATE7_SPEEDUP:-1}" != "0" ]]; then
@@ -250,29 +273,29 @@ step_gate7_lookup() {
     note "UZU_GATE7_REQUIRE_SPEEDUP=1 (speedup is asserted); set VERIFY_GATE7_SPEEDUP=0 for parity only"
   fi
   # All gate7* tests (greedy parity+speed, stochastic parity) match the 'gate7' filter.
-  run_filters gate7 gate7
-  local rc=$?
+  local rc=0
+  run_filters gate7 gate7 || rc=$?
   grep -h "\[gate7\]" "$LOG_DIR"/gate7.gate7.log 2>/dev/null | sed 's/^/      /' || true
   return "$rc"
 }
 
 # Builds a sidecar prompt body with N filler words and a unique nonce (defeats prefix-cache reuse).
 sidecar_prompt_tokens() { # sidecar_prompt_tokens <words> <logfile> -> echoes "<http> <prompt_tokens>"
-  local words="1"logfile="2" body="LOGDIR/ane-body.json"out="LOG_DIR/ane-out.json" res
+  local words="$1" logfile="$2" body="$LOG_DIR/ane-body.json" out="$LOG_DIR/ane-out.json" res
   python3 -I -c 'import json,sys,uuid
 n=int(sys.argv[1])
 print(json.dumps({"model":sys.argv[2],"max_tokens":8,"temperature":0,"stream":False,
  "messages":[{"role":"user","content":"nonce "+uuid.uuid4().hex+" "+"alpha "*n+"\nReply with OK."}]}))' \
-    "words""SIDECAR_MODEL" >"$body"
-  res="(postchat"body" "$out" || true)"
-  echo "${res%% *} (jsonget"out" 'd["usage"]["prompt_tokens"]')"
+    "$words" "$SIDECAR_MODEL" >"$body"
+  res="$(post_chat "$body" "$out" || true)"
+  echo "${res%% *} $(json_get "$out" 'd["usage"]["prompt_tokens"]')"
 }
 
 # Finds a word count whose request has exactly <target> prompt tokens (linear in the filler word count).
 words_for_target() { # words_for_target <target> <logfile> -> echoes "<words> <tokens>"
-  local target="1"logfile="2" w=$((target - 20)) i tok
+  local target="$1" logfile="$2" w=$((target - 20)) i tok
   for i in 1 2 3 4 5 6; do
-    tok="(sidecarprompttokens"w" "$logfile" | awk '{print $2}')"
+    tok="$(sidecar_prompt_tokens "$w" "$logfile" | awk '{print $2}')"
     [[ -n "$tok" ]] || { echo "$w "; return; }
     ((tok == target)) && { echo "$w $tok"; return; }
     w=$((w + target - tok))
@@ -292,8 +315,14 @@ step_ane_cap() {
   fi
   # Part 2 (models): end-to-end through the sidecar. Static routing so ANE is used whenever eligible
   # (auto routing sends sidecar prefill to Metal while the GPU is idle).
-  need_models "LFM3MANIFEST""QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST" || { [[ rc==0]]&&return"SKIP_RC"; return "$rc"; }
-  need_python || return "$rc"
+  if ! need_models "$LFM3_MANIFEST" "$QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST"; then
+    [[ "$rc" -eq 0 ]] && return "$SKIP_RC"
+    return "$rc"
+  fi
+  need_python || {
+    [[ "$rc" -eq 0 ]] && return "$SKIP_RC"
+    return "$rc"
+  }
   [[ -x "$CLI_BIN" ]] || { note "FAIL: $CLI_BIN missing; run the metal-build step first"; return 1; }
   port_free "$PORT" || { note "FAIL: port $PORT busy"; return 1; }
   local log="$LOG_DIR/ane-cap.server.log"
@@ -302,17 +331,19 @@ step_ane_cap() {
 
   local target label want_fallback words tok before after
   for target in 4096 4097 4920; do
-    read -r words tok <<<"(wordsfortarget"target" "$log")"
-    before="(grep-c"lfm3prefillfallback""log" || true)"
+    read -r words tok <<<"$(words_for_target "$target" "$log")"
+    before="$(grep -cF 'lfm3 prefill fallback' "$log" || true)"
     local res http ptok
-    res="(sidecarprompttokens"words" "log")";http="{res%% *}"; ptok="${res##* }"
+    res="$(sidecar_prompt_tokens "$words" "$log")"
+    http="${res%% *}"
+    ptok="${res##* }"
     sleep 1
-    after="(grep-c"lfm3prefillfallback""log" || true)"
+    after="$(grep -cF 'lfm3 prefill fallback' "$log" || true)"
     want_fallback=$([[ $target -gt 4096 ]] && echo yes || echo no)
-    note "target=targetwords=words prompt_tokens=ptokhttp=http new-fallback-log-lines=$((after - before)) (expect fallback: $want_fallback)"
-    [[ "$http" == "200" ]] || { note "FAIL: HTTP httpfor~target tokens"; rc=1; }
+    note "target=$target words=$words prompt_tokens=$ptok http=$http new-fallback-log-lines=$((after - before)) (expect fallback: $want_fallback)"
+    [[ "$http" == "200" ]] || { note "FAIL: HTTP $http for ~$target tokens"; rc=1; }
     kill -0 "$SERVER_PID" 2>/dev/null || { note "FAIL: server crashed at ~$target tokens"; rc=1; break; }
-    [[ "ptok"=="target" ]] || note "WARN: could not hit exactly $target tokens (got $ptok); boundary conclusion is approximate"
+    [[ "$ptok" == "$target" ]] || note "WARN: could not hit exactly $target tokens (got $ptok); boundary conclusion is approximate"
     if [[ "$want_fallback" == yes && $((after - before)) -lt 1 ]]; then note "FAIL: no ANE fallback message for $ptok tokens"; rc=1; fi
     if [[ "$want_fallback" == no && $((after - before)) -gt 0 ]]; then note "FAIL: unexpected ANE fallback for $ptok tokens"; rc=1; fi
   done
@@ -323,11 +354,11 @@ step_ane_cap() {
 
 step_server_smoke() {
   need_macos || return "$SKIP_RC"
-  need_models "QWEN4MANIFEST""QWEN4_DFLASH2_MANIFEST" "LFM3MANIFEST"||return"SKIP_RC"
+  need_models "$QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST" "$LFM3_MANIFEST" || return "$SKIP_RC"
   need_python || return "$SKIP_RC"
   command -v curl >/dev/null 2>&1 || { skip "curl not found"; return "$SKIP_RC"; }
   [[ -x "$CLI_BIN" ]] || { skip "$CLI_BIN not built (run the metal-build step first)"; return "$SKIP_RC"; }
-  port_free "$PORT" || { skip "port PORTalreadyinuse";return"SKIP_RC"; }
+  port_free "$PORT" || { skip "port $PORT already in use"; return "$SKIP_RC"; }
 
   local log="$LOG_DIR/server-smoke.server.log" rc=0 body out res http
   start_server "$log" --
@@ -335,40 +366,42 @@ step_server_smoke() {
   [[ -n "${M4_CODER_API_KEY:-}" ]] && note "auth: using M4_CODER_API_KEY from the environment (value not shown)"
 
   note "checks on startup log:"
-  grep -q 'sidecar prefill routing' "log"&&grep'sidecarprefillrouting'"log" | grep -q 'auto' \
+  grep -q 'sidecar prefill routing' "$log" && grep 'sidecar prefill routing' "$log" | grep -q 'auto' \
     && note "  log: 'sidecar prefill routing' mode=auto present" || { note "  FAIL: 'sidecar prefill routing' mode=auto not in log"; rc=1; }
   grep -qi 'prompt.lookup' "$log" && note "  log: prompt-lookup config line present" || note "  WARN: no prompt-lookup line in log"
   grep -q 'ANE LFM3 enabled for sidecar model' "$log" && note "  log: 'ANE LFM3 enabled for sidecar model' present" || note "  WARN: ANE LFM3 not enabled for the sidecar (check the [ane] lines in the log)"
 
-  body="LOGDIR/smoke.body.json";out="LOG_DIR/smoke.out.json"
+  body="$LOG_DIR/smoke.body.json"; out="$LOG_DIR/smoke.out.json"
   # 1. blocking
-  chat_body "CODERMODEL"false64"WriteaRustfunctionthatreversesastring.">"body"
-  res="(postchat"body" "out"||true)";http="{res%% *}"
-  if [[ "http"=="200"&&-n"(json_get "$out" 'd["choices"][0]["message"]["content"]')" ]]; then
-    note "blocking: PASS (HTTP 200, res##*s,completiontokens=(json_get "$out" 'd["usage"]["completion_tokens"]'))"
+  chat_body "$CODER_MODEL" false 64 "Write a Rust function that reverses a string." >"$body"
+  res="$(post_chat "$body" "$out" || true)"; http="${res%% *}"
+  if [[ "$http" == "200" && -n "$(json_get "$out" 'd["choices"][0]["message"]["content"]')" ]]; then
+    note "blocking: PASS (HTTP 200, ${res##* }s, completion tokens=$(json_get "$out" 'd["usage"]["completion_tokens"]'))"
   else note "blocking: FAIL (HTTP $http)"; rc=1; fi
-  local spt; spt="(jsonget"out" 'd["usage"].get("spec_tokens_per_pass")')"
-  if [[ -n "spt"]];thennote"usage.spectokensperpass=spt: PASS"; else note "usage.spec_tokens_per_pass missing: FAIL"; rc=1; fi
-  note "usage: (jsonget"out" 'json.dumps(d["usage"])')"
+  local spt; spt="$(json_get "$out" 'd["usage"].get("spec_tokens_per_pass")')"
+  if [[ -n "$spt" ]]; then note "usage.spec_tokens_per_pass=$spt: PASS"; else note "usage.spec_tokens_per_pass missing: FAIL"; rc=1; fi
+  note "usage: $(json_get "$out" 'json.dumps(d["usage"])')"
 
   # 2. streaming (SSE ends with [DONE]; keep-alive comments are ': keep-alive')
-  chat_body "CODERMODEL"true64"WriteaRustfunctionthatreversesastring.">"body"
-  res="(postchat"body" "LOGDIR/smoke.stream.txt"-N||true)";http="{res%% *}"
+  chat_body "$CODER_MODEL" true 64 "Write a Rust function that reverses a string." >"$body"
+  res="$(post_chat "$body" "$LOG_DIR/smoke.stream.txt" -N || true)"; http="${res%% *}"
   if [[ "$http" == "200" ]] && grep -q '^data: \[DONE\]' "$LOG_DIR/smoke.stream.txt" && grep -q '^data: {' "$LOG_DIR/smoke.stream.txt"; then
-    note "streaming: PASS (HTTP 200, [DONE] seen, $(grep -c '^data: {' "$LOG_DIR/smoke.stream.txt") chunks, keep-alive comments: (grep-c'keep-alive'"LOG_DIR/smoke.stream.txt"))"
+    note "streaming: PASS (HTTP 200, [DONE] seen, $(grep -c '^data: {' "$LOG_DIR/smoke.stream.txt") chunks, keep-alive comments: $(grep -c 'keep-alive' "$LOG_DIR/smoke.stream.txt"))"
   else note "streaming: FAIL (HTTP $http)"; rc=1; fi
 
   # 3. stop sequence: output must end before "10" and finish_reason must be "stop"
-  chat_body "CODERMODEL"false128"Countfrom1to20asdigitsseparatedbycommas.Outputonlythenumbers."'["10"]'>"body"
-  res="(postchat"body" "out"||true)";http="{res%% *}"
-  local content finish; content="(jsonget"out" 'd["choices"][0]["message"]["content"]')"; finish="(jsonget"out" 'd["choices"][0]["finish_reason"]')"
-  if [[ "http"=="200"&&"finish" == "stop" && "content"!=*"10"*&&"content" == *"9"* ]]; then
+  chat_body "$CODER_MODEL" false 128 "Count from 1 to 20 as digits separated by commas. Output only the numbers." '["10"]' >"$body"
+  res="$(post_chat "$body" "$out" || true)"; http="${res%% *}"
+  local content finish; content="$(json_get "$out" 'd["choices"][0]["message"]["content"]')"; finish="$(json_get "$out" 'd["choices"][0]["finish_reason"]')"
+  if [[ "$http" == "200" && "$finish" == "stop" && "$content" != *"10"* && "$content" == *"9"* ]]; then
     note "stop sequence: PASS (finish_reason=stop, output truncated before '10': '${content:0:60}')"
-  else note "stop sequence: FAIL (HTTP httpfinishreason='finish' content='${content:0:80}')"; rc=1; fi
+  else note "stop sequence: FAIL (HTTP $http finish_reason='$finish' content='${content:0:80}')"; rc=1; fi
 
   # 4. sidecar request while the GPU is idle -> auto routing sends prefill to Metal
-  chat_body "$SIDECAR_MODEL" false 16 "Summarize in one line: (python3-I-c'print("thequickbrownfoxjumpsoverthelazydog"*20)')">"body"
-  res="(postchat"body" "out"||true)";http="{res%% *}"
+  local sidecar_prompt
+  sidecar_prompt="$(python3 -I -c 'print("the quick brown fox jumps over the lazy dog " * 20, end="")')"
+  chat_body "$SIDECAR_MODEL" false 16 "Summarize in one line: $sidecar_prompt" >"$body"
+  res="$(post_chat "$body" "$out" || true)"; http="${res%% *}"
   [[ "$http" == "200" ]] && note "sidecar request: PASS (HTTP 200)" || { note "sidecar request: FAIL (HTTP $http)"; rc=1; }
   sleep 1
   if grep -q 'lfm3 prefill routed to Metal: GPU idle (auto routing)' "$log"; then
@@ -385,9 +418,9 @@ step_governor_double_load() {
   local rc=0 f
   [[ -z "${UZU_GOVERNOR_PER_ENGINE:-}" ]] || note "WARN: UZU_GOVERNOR_PER_ENGINE is set in your shell; it disables process-wide accounting"
   for f in process_shared_governors_see_each_others_reservations dropping_process_shared_governor_returns_orphaned_reservations per_engine_env_value_parsing; do
-    if run_logged "LOGDIR/governor.f.log" cargo test -p uzu-engine --lib -- "$f" --test-threads=1; then
+    if run_logged "$LOG_DIR/governor.${f}.log" cargo test -p uzu-engine --lib -- "$f" --test-threads=1; then
       note "unit $f: PASS"
-    else note "unit $f: FAIL (log: LOGDIR/governor.f.log)"; rc=1; fi
+    else note "unit $f: FAIL (log: $LOG_DIR/governor.${f}.log)"; rc=1; fi
   done
   if [[ "${VERIFY_DOUBLE_SERVER:-0}" != "1" ]]; then
     note "second-server check not run (opt-in: VERIFY_DOUBLE_SERVER=1; it tries to load a second 40 GB model set)."
@@ -397,30 +430,47 @@ step_governor_double_load() {
     note "        Kill switch for comparison: UZU_GOVERNOR_PER_ENGINE=1 restores isolated per-engine accounting."
     return "$rc"
   fi
-  need_macos || return "$rc"
-  need_models "QWEN4MANIFEST""QWEN4_DFLASH2_MANIFEST" "$LFM3_MANIFEST" || { [[ rc==0]]&&return"SKIP_RC"; return "$rc"; }
+  need_macos || {
+    [[ "$rc" -eq 0 ]] && return "$SKIP_RC"
+    return "$rc"
+  }
+  need_models "$QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST" "$LFM3_MANIFEST" || {
+    [[ "$rc" -eq 0 ]] && return "$SKIP_RC"
+    return "$rc"
+  }
   [[ -x "$CLI_BIN" ]] || { note "FAIL: $CLI_BIN missing"; return 1; }
   port_free "$PORT" || { note "FAIL: port $PORT busy"; return 1; }
-  local log="LOGDIR/governor.server-a.log"logb="LOG_DIR/governor.server-b.log"
+  port_free 8001 || { note "FAIL: port 8001 busy"; return 1; }
+  local log="$LOG_DIR/governor.server-a.log" logb="$LOG_DIR/governor.server-b.log"
   start_server "$log" --
   wait_ready "$log" || { stop_server "$log" || true; return 1; }
-  local cmd; cmd="(M4CODERDRYRUN=1"LAUNCHER" | sed "s/--port $PORT/--port 8001/")"
   note "starting second server on :8001"
-  # shellcheck disable=SC2086 # the dry-run output is a %q-quoted command line
-  eval "cmd">"logb" 2>&1 &
-  local bpid=$! waited=0
+  "$LAUNCHER" --port 8001 >"$logb" 2>&1 &
+  local bpid=$! waited=0 b_exited=0
   while kill -0 "$bpid" 2>/dev/null && ((waited < SERVER_TIMEOUT)); do
-    sleep 3; waited=$((waited + 3))
-    api -o /dev/null --max-time 3 "http://127.0.0.1:8001/v1/models" >/dev/null 2>&1 && break
-  done
-  if kill -0 "$bpid" 2>/dev/null; then
     if api -o /dev/null --max-time 3 "http://127.0.0.1:8001/v1/models" >/dev/null 2>&1; then
-      note "FAIL: second server came up and serves requests; it was not refused (RSS A=(rssgib"SERVER_PID") B=(rssgib"bpid") GiB)"; rc=1
+      break
+    fi
+    local bstate
+    bstate="$(ps -o stat= -p "$bpid" 2>/dev/null || true)"
+    if [[ "$bstate" == Z* ]]; then
+      b_exited=1
+      break
+    fi
+    sleep 3; waited=$((waited + 3))
+  done
+  if kill -0 "$bpid" 2>/dev/null && [[ "$b_exited" -eq 0 ]]; then
+    if api -o /dev/null --max-time 3 "http://127.0.0.1:8001/v1/models" >/dev/null 2>&1; then
+      note "FAIL: second server came up and serves requests; it was not refused (RSS A=$(rss_gib "$SERVER_PID") B=$(rss_gib "$bpid") GiB)"; rc=1
     else note "second server neither ready nor exited after ${waited}s (inspect $logb)"; rc=1; fi
-    kill -INT "bpid"2>/dev/null||true;sleep10;kill-KILL"bpid" 2>/dev/null || true
+    kill -INT "$bpid" 2>/dev/null || true
+    sleep 10
+    kill -KILL "$bpid" 2>/dev/null || true
+    wait "$bpid" 2>/dev/null || true
   else
     note "PASS: second server exited (refused); reason lines:"
     grep -iE "refus|governor|memory reservation|wired|exceed" "$logb" | head -n 5 | sed 's/^/      /' || true
+    wait "$bpid" 2>/dev/null || true
   fi
   api -o /dev/null --max-time 5 "$BASE_URL/v1/models" && note "first server still healthy: PASS" || { note "FAIL: first server unhealthy"; rc=1; }
   stop_server "$log" || rc=1
@@ -429,90 +479,104 @@ step_governor_double_load() {
 
 # coder_toks <label> -> echoes tok/s from a blocking 256-token greedy request (includes a tiny prefill)
 coder_toks() {
-  local body="LOGDIR/contention.body.json"out="LOG_DIR/contention.out.json" res n t
-  chat_body "CODERMODEL"false256"Writealong,welldocumentedRustimplementationofabinarysearchtreewithinsert,deleteanditerators.">"body"
-  res="(postchat"body" "$out" || true)"
-  n="(jsonget"out" 'd["usage"]["completion_tokens"]')"; t="${res##* }"
-  [[ -n "n"&&"{res%% *}" == "200" ]] || { echo ""; return; }
-  awk -v n="n"-vt="t" 'BEGIN{printf "%.2f", n/t}'
+  local body="$LOG_DIR/contention.body.json" out="$LOG_DIR/contention.out.json" res n t
+  chat_body "$CODER_MODEL" false 256 "Write a long, well-documented Rust implementation of a binary search tree with insert, delete and iterators." >"$body"
+  res="$(post_chat "$body" "$out" || true)"
+  n="$(json_get "$out" 'd["usage"]["completion_tokens"]')"; t="${res##* }"
+  [[ -n "$n" && "${res%% *}" == "200" ]] || { echo ""; return; }
+  awk -v n="$n" -v t="$t" 'BEGIN{if (t > 0) printf "%.2f", n/t}'
 }
 
 step_compactor_contention() {
   need_macos || return "$SKIP_RC"
-  need_models "QWEN4MANIFEST""QWEN4_DFLASH2_MANIFEST" "LFM3MANIFEST"||return"SKIP_RC"
+  need_models "$QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST" "$LFM3_MANIFEST" || return "$SKIP_RC"
   need_python || return "$SKIP_RC"
   [[ -x "$CLI_BIN" ]] || { skip "$CLI_BIN not built (run the metal-build step first)"; return "$SKIP_RC"; }
-  port_free "$PORT" || { skip "port PORTalreadyinuse";return"SKIP_RC"; }
+  port_free "$PORT" || { skip "port $PORT already in use"; return "$SKIP_RC"; }
   local log="$LOG_DIR/contention.server.log" rc=0 i solo conc s1=0 c1=0 n=3 v
   start_server "$log" --
   wait_ready "$log" || { stop_server "$log" || true; return 1; }
   coder_toks warmup >/dev/null
-  for i in (seq"n"); do v="(codertokssolo)";[[-n"v" ]] || { note "FAIL: solo request failed"; stop_server "$log" || true; return 1; }
-    note "solo run $i: vtok/s";s1="(awk -v a="s1"-vb="v" 'BEGIN{print a+b}')"; done
-  solo="(awk-va="s1" -v n="$n" 'BEGIN{printf "%.2f", a/n}')"
+  for i in $(seq "$n"); do
+    v="$(coder_toks solo)"
+    [[ -n "$v" ]] || { note "FAIL: solo request failed"; stop_server "$log" || true; return 1; }
+    note "solo run $i: $v tok/s"
+    s1="$(awk -v a="$s1" -v b="$v" 'BEGIN{print a+b}')"
+  done
+  solo="$(awk -v a="$s1" -v n="$n" 'BEGIN{printf "%.2f", a/n}')"
 
   # Background sidecar load: ~3000-word compactor-sized prompts in a loop until the flag file is removed.
-  local flag="LOGDIR/.contention-run"sbody="LOG_DIR/contention.sidecar.json"
+  local flag="$LOG_DIR/.contention-run" sbody="$LOG_DIR/contention.sidecar.json"
   : >"$flag"
   python3 -I -c 'import json,sys
 print(json.dumps({"model":sys.argv[1],"max_tokens":64,"temperature":0,"stream":False,
- "messages":[{"role":"user","content":"Summarize this log:\n"+"alpha beta gamma delta "*750}]}))' "SIDECARMODEL">"sbody"
-  ( while [[ -e "flag"]];doapi-o/dev/null--max-time300-H'Content-Type:application/json'--data@"sbody" "$BASE_URL/v1/chat/completions" >/dev/null 2>&1 || true; done ) &
+ "messages":[{"role":"user","content":"Summarize this log:\n"+"alpha beta gamma delta "*750}]}))' "$SIDECAR_MODEL" >"$sbody"
+  ( while [[ -e "$flag" ]]; do
+      api -o /dev/null --max-time 300 -H 'Content-Type: application/json' --data @"$sbody" "$BASE_URL/v1/chat/completions" >/dev/null 2>&1 || true
+    done ) &
   local bg=$!
   sleep 2
-  for i in (seq"n"); do v="(codertoksconc)";[[-n"v" ]] || { note "FAIL: concurrent request failed"; rc=1; v=0; }
-    note "with sidecar run $i: vtok/s";c1="(awk -v a="c1"-vb="v" 'BEGIN{print a+b}')"; done
-  rm -f "flag";wait"bg" 2>/dev/null || true
-  conc="(awk-va="c1" -v n="$n" 'BEGIN{printf "%.2f", a/n}')"
+  for i in $(seq "$n"); do
+    v="$(coder_toks concurrent)"
+    [[ -n "$v" ]] || { note "FAIL: concurrent request failed"; rc=1; v=0; }
+    note "with sidecar run $i: $v tok/s"
+    c1="$(awk -v a="$c1" -v b="$v" 'BEGIN{print a+b}')"
+  done
+  rm -f "$flag"
+  wait "$bg" 2>/dev/null || true
+  conc="$(awk -v a="$c1" -v n="$n" 'BEGIN{printf "%.2f", a/n}')"
   local drop max="${VERIFY_MAX_DROP_PCT:-10}"
-  drop="(awk-vs="solo" -v c="$conc" 'BEGIN{printf "%.1f", (s-c)/s*100}')"
-  note "RESULT coder decode tok/s: solo=soloconcurrent-with-sidecar=conc drop=${drop}% (limit ${max}%)"
-  grep -c "compactor sidecar job running now" "$log" | sed 's/^/  - log: compactor run-now lines: /'
-  awk -v d="drop"-vm="max" 'BEGIN{exit !(d>m)}' && { note "FAIL: drop exceeds ${max}%"; rc=1; }
+  drop="$(awk -v s="$solo" -v c="$conc" 'BEGIN{if (s > 0) printf "%.1f", (s-c)/s*100; else print "0"}')"
+  note "RESULT coder decode tok/s: solo=$solo concurrent-with-sidecar=$conc drop=${drop}% (limit ${max}%)"
+  grep -c "compactor sidecar job running now" "$log" | sed 's/^/  - log: compactor run-now lines: /' || true
+  awk -v d="$drop" -v m="$max" 'BEGIN{exit !(d>m)}' && { note "FAIL: drop exceeds ${max}%"; rc=1; }
   stop_server "$log" || rc=1
   return "$rc"
 }
 
 # ---------------------------------------------------------------- driver
 
-ONLY=()
+SELECTED=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --list) for s in $STEPS; do printf '%-22s %s\n' "$s" "(describestep"s")"; done; exit 0;;
+    --list) for s in $STEPS; do printf '%-22s %s\n' "$s" "$(describe_step "$s")"; done; exit 0;;
     --only) [[ $# -ge 2 ]] || { echo "--only needs a step name" >&2; exit 2; }
-            IFS=',' read -r -a _parts <<<"2";ONLY+=("{_parts[@]}"); shift 2;;
+            case "$2" in ""|,*|*,|*,,*) echo "--only needs non-empty step names" >&2; exit 2;; esac
+            IFS=',' read -r -a _parts <<<"$2"
+            for part in "${_parts[@]}"; do
+              SELECTED="${SELECTED:+$SELECTED }$part"
+            done
+            shift 2;;
     -h|--help) usage; exit 0;;
     *) echo "unknown argument: $1 (try --list)" >&2; exit 2;;
   esac
 done
 
-if ((${#ONLY[@]})); then
-  for s in "${ONLY[@]}"; do
+if [[ -n "$SELECTED" ]]; then
+  for s in $SELECTED; do
     [[ " $STEPS " == *" $s "* ]] || { echo "unknown step: $s (try --list)" >&2; exit 2; }
   done
-  SELECTED="${ONLY[*]}"
 else
   SELECTED="$STEPS"
 fi
 
-[[ -n "LOGDIR"]]||LOGDIR="(mktemp -d "${TMPDIR:-/tmp}/verify-m4.XXXXXX")"
 mkdir -p "$LOG_DIR"
-say "verify-m4: repo=REPOROOTlogs=LOG_DIR"
+say "verify-m4: repo=$REPO_ROOT logs=$LOG_DIR"
 say "host: $(uname -sm), chip: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), wired_limit_mb: $(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo n/a)"
 
 for s in $SELECTED; do
   say ""
-  say "=== $s: (describestep"s")"
+  say "=== $s: $(describe_step "$s")"
   fn="step_${s//-/_}"
   rc=0
-  "fn"||rc=?
+  "$fn" || rc=$?
   case "$rc" in
     0) st=PASS;;
     "$SKIP_RC") st=SKIP;;
     *) st=FAIL;;
   esac
   say "--- $s: $st"
-  RES_NAMES+=("s");RESSTATUS+=("st")
+  RES_NAMES+=("$s"); RES_STATUS+=("$st")
 done
 
 say ""

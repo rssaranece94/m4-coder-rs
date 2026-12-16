@@ -2,6 +2,7 @@
 # Launches the local M4 coder server. Extra arguments are forwarded to `cli server`.
 #   M4_CODER_LOSSLESS_SPEEDUPS=0  omit --prompt-lookup and --sidecar-routing auto (both are on by default)
 #   M4_CODER_DRY_RUN=1            print the assembled command instead of running it
+#   Server stdout/stderr are also appended to ~/Code/m4-coder-rs-logs/hermes.log
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,4 +40,7 @@ if [[ "${M4_CODER_DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
+log_dir="$HOME/Code/m4-coder-rs-logs"
+mkdir -p "$log_dir"
+exec > >(tee -a "$log_dir/hermes.log") 2>&1
 exec "$bin" "${args[@]}" "$@"
