@@ -126,9 +126,10 @@ impl Session {
             None => instance,
         };
         let state = instance.state().await.map_err(ChatSessionError::from)?;
-        let stop_token_ids = instance.stop_token_ids().ok_or_else(|| ChatSessionError::Loading {
+        let backend_stop_token_ids = instance.stop_token_ids().ok_or_else(|| ChatSessionError::Loading {
             message: "stop_token_ids is None".to_string(),
         })?;
+        let stop_token_ids = merge_stop_token_ids(&backend_stop_token_ids, encoding.stop_token_ids());
 
         Ok(Self {
             instance,
@@ -698,6 +699,22 @@ impl StreamingState<'_> {
     }
 }
 
+/// Union of the backend's stop ids and the chat format's turn-closing ids, deduplicated, backend ids first.
+/// Stopping only on the backend's ids lets the model's trailing tokens after the turn close
+/// (e.g. `<|im_end|>\n<|endoftext|>`) enter the cache and defeat prefix reuse on the next turn.
+fn merge_stop_token_ids(
+    backend: &[u64],
+    encoding: &[TokenId],
+) -> Box<[u64]> {
+    let mut merged: Vec<u64> = Vec::with_capacity(backend.len() + encoding.len());
+    for id in backend.iter().copied().chain(encoding.iter().copied().map(u64::from)) {
+        if !merged.contains(&id) {
+            merged.push(id);
+        }
+    }
+    merged.into()
+}
+
 fn speculator_stats(metrics: &TokenStreamMetrics) -> Option<ChatReplySpeculatorStats> {
     let num_decode_tokens_proposed = metrics.num_tokens_proposed - metrics.num_prefill_forward_passes;
     let num_decode_tokens_accepted = metrics.num_tokens_accepted.saturating_sub(metrics.num_prefill_forward_passes);
@@ -740,6 +757,14 @@ mod tests {
         assert!(Session::attach_images(Some(42), images.iter().copied().skip(2), vec![42]).is_err());
         assert!(Session::attach_images(Some(42), suffix(), vec![42, 42]).is_err());
         assert!(Session::attach_images(Some(42), suffix(), vec![7]).is_err());
+    }
+
+    #[test]
+    fn stop_ids_are_the_deduplicated_union_with_backend_ids_first() {
+        assert_eq!(&*merge_stop_token_ids(&[248044], &[248046]), &[248044, 248046]);
+        assert_eq!(&*merge_stop_token_ids(&[7, 1, 7], &[1, 9, 9]), &[7, 1, 9]);
+        assert_eq!(&*merge_stop_token_ids(&[5], &[]), &[5], "harmony reports no encoding stop ids");
+        assert_eq!(&*merge_stop_token_ids(&[], &[]), &[] as &[u64]);
     }
 
     #[test]

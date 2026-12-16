@@ -10,6 +10,8 @@ mod chat_instance;
 mod error;
 mod image;
 pub mod message;
+#[cfg(test)]
+mod stop_union_tests;
 pub mod token;
 pub mod tool_call;
 #[cfg(test)]

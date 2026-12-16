@@ -50,6 +50,11 @@ impl HanashiEncodingImpl {
         self.config.rendering.grammar_trigger(&self.state.messages)
     }
 
+    /// Tokens that close an assistant turn in this chat format (e.g. `<|im_end|>`).
+    pub fn stop_token_ids(&self) -> &[TokenId] {
+        &self.config.tokens.stop_token_ids
+    }
+
     pub fn image_pad_token_id(&self) -> Option<TokenId> {
         self.tokenizer.token_to_id(self.config.tokens.image_pad_token.as_deref()?)
     }

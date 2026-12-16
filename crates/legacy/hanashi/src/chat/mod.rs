@@ -45,6 +45,15 @@ impl Encoding {
         dispatch!(infallible self, grammar_trigger)
     }
 
+    /// Turn-closing token ids of the chat format. Harmony manages its own stop tokens, so it reports none.
+    pub fn stop_token_ids(&self) -> &[TokenId] {
+        match self {
+            Self::Hanashi(inner) => inner.stop_token_ids(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Harmony(_) => &[],
+        }
+    }
+
     pub fn image_pad_token_id(&self) -> Option<TokenId> {
         match self {
             Self::Hanashi(inner) => inner.image_pad_token_id(),
