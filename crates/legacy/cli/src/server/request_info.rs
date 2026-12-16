@@ -46,3 +46,40 @@ impl<'a> FromRequest<'a> for &'a RequestInfo {
         Outcome::Success(request.local_cache(|| RequestInfo::new(request.method(), request.uri().to_string())))
     }
 }
+
+/// Header that opts one request out of the prefix cache (debugging numerics/parity).
+pub const CACHE_HEADER: &str = "X-M4-Cache";
+
+/// True when the header value is `off` (case-insensitive, surrounding whitespace ignored).
+fn cache_header_is_off(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("off"))
+}
+
+/// Request guard for `X-M4-Cache: off`: the request neither reads nor writes the prefix cache.
+/// Absent (or any other value) leaves the default behaviour unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheBypass(pub bool);
+
+#[rocket::async_trait]
+impl<'a> FromRequest<'a> for CacheBypass {
+    type Error = Infallible;
+
+    async fn from_request(request: &'a Request<'_>) -> Outcome<Self, Self::Error> {
+        Outcome::Success(CacheBypass(cache_header_is_off(request.headers().get_one(CACHE_HEADER))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_header_is_off;
+
+    #[test]
+    fn cache_header_off_is_case_insensitive_and_opt_in() {
+        for off in ["off", "OFF", "Off", " off "] {
+            assert!(cache_header_is_off(Some(off)), "{off:?}");
+        }
+        for other in [None, Some(""), Some("on"), Some("offf"), Some("0")] {
+            assert!(!cache_header_is_off(other), "{other:?}");
+        }
+    }
+}

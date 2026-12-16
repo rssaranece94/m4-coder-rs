@@ -345,6 +345,7 @@ async fn test_chat_state() -> (ChatState, ScriptedCounters, ScriptedCounters) {
                     supported: crate::common::thinking::ReasoningEffortSet::ALL,
                 },
                 prefix_cache: true,
+                cache_tainted: Arc::default(),
                 context_length: None,
                 ane_prefill: false,
             },
@@ -353,6 +354,7 @@ async fn test_chat_state() -> (ChatState, ScriptedCounters, ScriptedCounters) {
                 session: Arc::new(tokio::sync::Mutex::new(sidecar)),
                 thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
                 prefix_cache: true,
+                cache_tainted: Arc::default(),
                 context_length: None,
                 ane_prefill: false,
             }),
@@ -398,6 +400,67 @@ async fn post_chat(
         client.post("/v1/chat/completions").header(ContentType::JSON).body(body.to_string()).dispatch().await;
     assert_eq!(response.status(), Status::Ok);
     response.into_json().await.unwrap()
+}
+
+async fn post_chat_cache_header(
+    client: &Client,
+    body: serde_json::Value,
+    cache_header: Option<&str>,
+) -> serde_json::Value {
+    let mut request = client.post("/v1/chat/completions").header(ContentType::JSON).body(body.to_string());
+    if let Some(value) = cache_header {
+        request = request.header(rocket::http::Header::new("X-M4-Cache", value.to_string()));
+    }
+    let response = request.dispatch().await;
+    assert_eq!(response.status(), Status::Ok);
+    response.into_json().await.unwrap()
+}
+
+fn conversation(turns: usize) -> serde_json::Value {
+    let mut messages = vec![serde_json::json!({"role": "user", "content": "cache probe 0"})];
+    for turn in 1..turns {
+        messages.push(serde_json::json!({"role": "assistant", "content": "coder answer"}));
+        messages.push(serde_json::json!({"role": "user", "content": format!("cache probe {turn}")}));
+    }
+    serde_json::json!({"model": CODER_DEFAULT_MODEL, "messages": messages})
+}
+
+// Without the header a follow-up turn extends the live session (no reset): the existing behaviour.
+#[tokio::test]
+async fn cache_header_absent_reuses_the_session_prefix() {
+    let (client, counters, _) = client().await;
+    let first = post_chat_cache_header(&client, conversation(1), None).await;
+    let resets = counters.reset_calls.load(Ordering::SeqCst);
+    let second = post_chat_cache_header(&client, conversation(2), None).await;
+    assert_eq!(counters.reset_calls.load(Ordering::SeqCst), resets, "cached turn must not reset the session");
+    assert_eq!(first["choices"][0]["message"]["content"], second["choices"][0]["message"]["content"]);
+}
+
+// `X-M4-Cache: off` forces a cold prefill for that request, leaves no reusable entry for the next
+// one, and returns the same output; caching resumes afterwards.
+#[tokio::test]
+async fn cache_header_off_bypasses_reads_and_writes_for_one_request() {
+    let (client, counters, _) = client().await;
+    post_chat_cache_header(&client, conversation(1), None).await;
+    let cached = post_chat_cache_header(&client, conversation(2), None).await;
+    let resets = counters.reset_calls.load(Ordering::SeqCst);
+
+    // Read bypass: the same extension that was a cache hit above now starts cold.
+    let bypassed = post_chat_cache_header(&client, conversation(3), Some("OFF")).await;
+    assert_eq!(counters.reset_calls.load(Ordering::SeqCst), resets + 1, "bypassed request must prefill cold");
+    assert_eq!(cached["choices"][0]["message"]["content"], bypassed["choices"][0]["message"]["content"]);
+
+    // Write bypass: what the bypassed request left behind is not reused by the next normal request.
+    post_chat_cache_header(&client, conversation(4), None).await;
+    assert_eq!(counters.reset_calls.load(Ordering::SeqCst), resets + 2, "bypassed state must not be read");
+
+    // Caching is back to normal for the turn after that.
+    post_chat_cache_header(&client, conversation(5), None).await;
+    assert_eq!(counters.reset_calls.load(Ordering::SeqCst), resets + 2, "cache must resume after the bypass");
+
+    // Any value other than `off` leaves the default behaviour.
+    post_chat_cache_header(&client, conversation(6), Some("on")).await;
+    assert_eq!(counters.reset_calls.load(Ordering::SeqCst), resets + 2);
 }
 
 #[tokio::test]

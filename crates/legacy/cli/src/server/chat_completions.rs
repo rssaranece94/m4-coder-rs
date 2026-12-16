@@ -51,7 +51,7 @@ use crate::{
         },
         content_part::{OaiContentPart, deserialize_message_content},
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
-        request_info::RequestInfo,
+        request_info::{CacheBypass, RequestInfo},
         request_log::RequestLog,
     },
 };
@@ -71,6 +71,9 @@ pub struct ChatModelSession {
     pub session: Arc<Mutex<ChatSession>>,
     pub thinking_support: ThinkingSupport,
     pub prefix_cache: bool,
+    /// Set by an `X-M4-Cache: off` request: the session now holds state that request wrote, so the
+    /// next request that uses the cache resets the session first instead of reading it.
+    pub cache_tainted: Arc<AtomicBool>,
     /// Architectural context length of this model when known; bounds requested output tokens.
     pub context_length: Option<u32>,
     /// Whether this model loaded with an ANE LFM3 prefill binding (always false without `--enable-ane-lfm3`,
@@ -1514,6 +1517,31 @@ pub(crate) fn align_messages_preserving_prefix_effort(
     }
 }
 
+/// Per-request prefix-cache decision for `X-M4-Cache: off`.
+struct CacheGate {
+    bypass: bool,
+    tainted: Arc<AtomicBool>,
+}
+
+impl CacheGate {
+    /// Call once the session lock is held. A bypassing request never uses the cache and marks the
+    /// session tainted (its state is cold-written but unrelated to the history it replaces); the
+    /// next normal request then also starts cold, so the bypass leaves no reusable entry behind.
+    fn use_prefix_cache(
+        &self,
+        prefix_cache: bool,
+    ) -> bool {
+        if !prefix_cache {
+            return false;
+        }
+        if self.bypass {
+            self.tainted.store(true, Ordering::Release);
+            return false;
+        }
+        !self.tainted.swap(false, Ordering::AcqRel)
+    }
+}
+
 /// Returns only the messages the session has not seen yet when the request
 /// extends the session's current history; otherwise resets the session and
 /// returns the full list. Retaining the session history also retains assistant
@@ -1572,6 +1600,7 @@ async fn run_blocking(
     model: String,
     created: i64,
     prefix_cache: bool,
+    cache_gate: CacheGate,
     parameter_types: ToolParameterTypes,
     stop: Option<StopMatcher>,
     is_sidecar: bool,
@@ -1616,7 +1645,7 @@ async fn run_blocking(
     // From the full list: on a prefix-cache hit `input` holds only the new messages, and the
     // tools message is not among them.
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
-    let input = match prepare_input(&session, messages, prefix_cache).await {
+    let input = match prepare_input(&session, messages, cache_gate.use_prefix_cache(prefix_cache)).await {
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
@@ -1774,6 +1803,7 @@ async fn run_stream(
     model: String,
     created: i64,
     prefix_cache: bool,
+    cache_gate: CacheGate,
     parameter_types: ToolParameterTypes,
     stop: Option<StopMatcher>,
     is_sidecar: bool,
@@ -1810,7 +1840,7 @@ async fn run_stream(
         }
     };
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
-    let input = match prepare_input(&session, messages, prefix_cache).await {
+    let input = match prepare_input(&session, messages, cache_gate.use_prefix_cache(prefix_cache)).await {
         Ok(input) => input,
         Err(error) => {
             log.fail(&error.to_string());
@@ -2157,6 +2187,7 @@ pub async fn handle_chat_completions(
     chat: &State<ChatState>,
     request_info: &RequestInfo,
     content_type: &ContentType,
+    cache_bypass: CacheBypass,
 ) -> ChatCompletionResult {
     let max_body_mb = chat.options.max_body_mb;
     let body = match body.open(ByteUnit::Mebibyte(max_body_mb)).into_string().await {
@@ -2292,6 +2323,9 @@ pub async fn handle_chat_completions(
         request.tools.as_ref().map_or(0, Vec::len),
         request.reasoning_effort.as_ref().and_then(serde_json::Value::as_str).or(Some("unspecified")),
     );
+    if cache_bypass.0 && target.prefix_cache {
+        log.note("prefix cache bypassed for this request (X-M4-Cache: off)");
+    }
 
     if let Err((param, message)) = validate_sampling(&request) {
         log.fail(&message);
@@ -2339,6 +2373,10 @@ pub async fn handle_chat_completions(
                 model,
                 created,
                 target.prefix_cache,
+                CacheGate {
+                    bypass: cache_bypass.0,
+                    tainted: Arc::clone(&target.cache_tainted),
+                },
                 parameter_types,
                 stop,
                 route.is_sidecar,
@@ -2364,6 +2402,10 @@ pub async fn handle_chat_completions(
                 model,
                 created,
                 target.prefix_cache,
+                CacheGate {
+                    bypass: cache_bypass.0,
+                    tainted: Arc::clone(&target.cache_tainted),
+                },
                 parameter_types,
                 stop,
                 route.is_sidecar,

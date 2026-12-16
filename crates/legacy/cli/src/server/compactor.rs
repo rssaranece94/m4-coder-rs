@@ -1226,6 +1226,7 @@ mod tests {
                 session: Arc::new(AsyncMutex::new(session)),
                 thinking_support: crate::common::thinking::ThinkingSupport::Unsupported,
                 prefix_cache: true,
+                cache_tainted: Arc::default(),
                 context_length: None,
                 ane_prefill: false,
             },

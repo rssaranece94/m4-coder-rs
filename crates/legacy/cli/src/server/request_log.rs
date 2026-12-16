@@ -30,6 +30,14 @@ impl RequestLog {
         }
     }
 
+    /// A one-off request-log line for a deliberate deviation from the defaults.
+    pub fn note(
+        &self,
+        text: &str,
+    ) {
+        tracing::info!("note: {text}");
+    }
+
     pub fn finish(
         &self,
         finish_reason: &str,

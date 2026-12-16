@@ -317,6 +317,7 @@ pub async fn run_server(
                 session: Arc::new(Mutex::new(sidecar_session)),
                 thinking_support: sidecar_thinking,
                 prefix_cache,
+                cache_tainted: Arc::default(),
                 context_length: sidecar_context_length,
                 ane_prefill: sidecar_ane_prefill,
             })
@@ -340,6 +341,7 @@ pub async fn run_server(
                 session: Arc::new(Mutex::new(session)),
                 thinking_support,
                 prefix_cache,
+                cache_tainted: Arc::default(),
                 context_length: coder_context_length,
                 ane_prefill: false,
             },
