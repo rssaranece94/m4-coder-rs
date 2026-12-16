@@ -17,6 +17,9 @@
 #   VERIFY_GATE7_SPEEDUP=0    run gate7 without UZU_GATE7_REQUIRE_SPEEDUP=1 (parity only)
 #   VERIFY_DOUBLE_SERVER=1    governor-double-load: also start a second server (loads a second model set; opt-in)
 #   VERIFY_MAX_DROP_PCT       compactor-contention: FAIL if coder tok/s drops by more than this percent (default 10)
+#   VERIFY_UNIT_HEAVY=1       unit: also run the heavy model tests (real_weights, gate5-8); by default the real-weights
+#                             and gate7-lookup steps run them, one at a time
+#   VERIFY_PROGRESS_SECS      seconds between progress lines while a cargo command runs (default 60)
 #   VERIFY_ENGINE_FEATURES    cargo features for every uzu-engine test run (default "ane", so gate6c ANE tests compile)
 #   UZU_GATE6B_MIN_TOKS       force the gate6b tok/s floor (default 75 on AC; on battery the speed assert is skipped unless this is set)
 #   UZU_GOVERNOR_PER_ENGINE=1 kill switch: isolated per-engine governor (do not set when verifying the governor)
@@ -44,7 +47,7 @@ STEPS="metal-build unit server-crates real-weights gate7-lookup ane-cap server-s
 describe_step() {
   case "$1" in
     metal-build) echo "Metal compile of cli (--features ane) + engine test binary (icb.rs removal)";;
-    unit) echo "full uzu-engine test suite, default features + ane (override: VERIFY_ENGINE_FEATURES)";;
+    unit) echo "uzu-engine test suite without the heavy model tests, default features + ane (VERIFY_UNIT_HEAVY=1 adds them)";;
     server-crates) echo "server, chat-format and token-stream tests: cargo test -p cli -p nagare -p hanashi";;
     real-weights) echo "real-weight tests serial: real_weights, gate5, gate6, gate7, gate8 (lookup deep verify)";;
     gate7-lookup) echo "prompt-lookup greedy/stochastic parity + speedup (UZU_GATE7_REQUIRE_SPEEDUP=1)";;
@@ -60,6 +63,8 @@ RES_NAMES=(); RES_STATUS=(); RES_NOTE=()
 LOG_ROOT="$HOME/Code/m4-coder-rs-logs"
 LOG_DIR="${VERIFY_LOG_DIR:-}"
 SERVER_PID=""
+TICKER_PID=""
+PROGRESS_SECS="${VERIFY_PROGRESS_SECS:-60}"
 
 say() { printf '%s\n' "$*"; }
 note() { printf '  - %s\n' "$*"; }
@@ -74,6 +79,7 @@ ane_cap_expect_fallback() {
 skip() { note "SKIP: $*"; return "$SKIP_RC"; }
 
 cleanup() {
+  if [[ -n "$TICKER_PID" ]]; then { kill "$TICKER_PID"; wait "$TICKER_PID"; } 2>/dev/null || true; fi
   local pid="$SERVER_PID"
   if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
     kill -INT "$pid" 2>/dev/null || true
@@ -109,10 +115,35 @@ need_python() {
   command -v python3 >/dev/null 2>&1 || { skip "python3 not found (used for JSON handling)"; return "$SKIP_RC"; }
 }
 
-run_logged() { # run_logged <logfile> cmd... ; output goes to the file only
+# progress_note <logfile> <start-epoch>: one line on how a running cargo command is doing.
+progress_note() {
+  local logfile="$1" start="$2" ok failed current rss secs
+  secs=$(( $(date +%s) - start ))
+  ok="$(grep -c ' \.\.\. ok$' "$logfile" 2>/dev/null || true)"
+  failed="$(grep -c ' \.\.\. FAILED$' "$logfile" 2>/dev/null || true)"
+  current="$(grep -E '^test .* \.\.\. *$' "$logfile" 2>/dev/null | tail -n 1 | awk '{print $2}' || true)"
+  rss="$(ps -Ao rss=,command= | awk '/deps\/uzu_engine-/ && !/awk/ {s += $1} END {printf "%.1f", s / 1048576}')"
+  if [[ "${ok:-0}" == 0 && "${failed:-0}" == 0 && -z "$current" ]]; then
+    note "... $((secs / 60))m$((secs % 60))s elapsed: $(tail -n 1 "$logfile" 2>/dev/null | cut -c1-100)"
+  else
+    note "... $((secs / 60))m$((secs % 60))s elapsed: ${ok:-0} ok, ${failed:-0} failed, test RSS ${rss} GiB${current:+, running: $current}"
+  fi
+}
+
+# run_logged <logfile> cmd...: output goes to the file only; a progress line is printed every PROGRESS_SECS.
+# The command stays in the foreground so Ctrl-C reaches it.
+run_logged() {
   local logfile="$1"; shift
   note "\$ $*"
-  ( cd "$REPO_ROOT" && "$@" ) >"$logfile" 2>&1
+  local start rc=0
+  start="$(date +%s)"
+  : >"$logfile"
+  ( while sleep "$PROGRESS_SECS"; do kill -0 $$ 2>/dev/null || exit 0; progress_note "$logfile" "$start"; done ) &
+  TICKER_PID=$!
+  ( cd "$REPO_ROOT" && "$@" ) >"$logfile" 2>&1 || rc=$?
+  { kill "$TICKER_PID"; wait "$TICKER_PID"; } 2>/dev/null || true
+  TICKER_PID=""
+  return "$rc"
 }
 
 # curl against the local server; the Bearer token (if any) goes through a curl config on an fd, not argv/ps.
@@ -249,7 +280,12 @@ step_metal_build() {
 
 step_unit() {
   command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
-  run_logged "$LOG_DIR/unit.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" || {
+  # Heavy tests load the real models (tens of GiB, minutes each); real-weights and gate7-lookup run them alone.
+  local heavy_skip="--skip real_weights --skip gate5 --skip gate6 --skip gate7 --skip gate8"
+  if [[ "${VERIFY_UNIT_HEAVY:-0}" == "1" ]]; then heavy_skip=""; note "VERIFY_UNIT_HEAVY=1: heavy model tests included"
+  else note "heavy model tests skipped here (real-weights and gate7-lookup run them); VERIFY_UNIT_HEAVY=1 includes them"; fi
+  # shellcheck disable=SC2086 # heavy_skip is a fixed list of words
+  run_logged "$LOG_DIR/unit.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" -- $heavy_skip || {
     grep -E "FAILED|failed|panicked|error" "$LOG_DIR/unit.log" | head -n 30 | sed 's/^/      /'; return 1; }
   grep -E "test result|tests? (passed|failed)" "$LOG_DIR/unit.log" | tail -n 5 | sed 's/^/      /' || true
 }
