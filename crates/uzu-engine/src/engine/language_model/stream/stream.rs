@@ -1351,7 +1351,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     &shape,
                     context_length,
                     self.deep_verify.as_ref(),
-                    self.model_state.max_context_length.map(|max_context_length| max_context_length.saturating_sub(context_length)),
+                    self.model_state
+                        .max_context_length
+                        .map(|max_context_length| max_context_length.saturating_sub(context_length)),
                 )?,
                 _ => None,
             };
