@@ -501,6 +501,12 @@ async fn run_sidecar_prompt(
     final_text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
+/// Locks a compactor cache, recovering the data if a previous holder panicked. The caches
+/// are best-effort memoisation, so a poisoned guard must not take compaction down with it.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Filters raw `tool` messages exceeding `config.tool_filter_threshold_tokens`
 /// through `lfm3-sidecar` (with deterministic cache hits so repeated client turns
 /// preserve prefix-cache identity). Returns count of newly compressed tool messages.
@@ -535,7 +541,7 @@ async fn maybe_filter_tool_outputs_at(
         }
         let key = hash_text(&raw_text);
         let (cached, skip_sidecar) = {
-            let mut cache = cache.lock().unwrap();
+            let mut cache = lock_unpoisoned(cache);
             let hit = cache.get(key).map(str::to_string);
             (hit, cache.failed_recently(key, now))
         };
@@ -560,14 +566,14 @@ async fn maybe_filter_tool_outputs_at(
                         summary,
                     );
                     // Only real sidecar results are cached; a transient failure must not stick.
-                    let mut cache = cache.lock().unwrap();
+                    let mut cache = lock_unpoisoned(cache);
                     cache.clear_failure(key);
                     cache.insert(key, filtered.clone());
                     filtered
                 },
                 None => {
                     if sidecar.is_some() {
-                        cache.lock().unwrap().record_failure(key, now);
+                        lock_unpoisoned(cache).record_failure(key, now);
                     }
                     fallback_tool_excerpt(&raw_text, config.tool_filter_threshold_tokens)
                 },
@@ -718,7 +724,7 @@ async fn maybe_compact_episodes_with_control(
         for _ in 0..MAX_SUMMARY_CACHE_ENTRIES {
             // Hash outside the lock; the lock only covers the lookup.
             let prefix_hashes = cumulative_prefix_hashes(&messages[anchor_end..]);
-            let hit = cache.lock().unwrap().longest_prefix_match(&prefix_hashes);
+            let hit = lock_unpoisoned(cache).longest_prefix_match(&prefix_hashes);
             let Some((count, summary)) = hit else {
                 break;
             };
@@ -800,7 +806,7 @@ async fn maybe_compact_episodes_with_control(
 
     if let Some(cache) = summary_cache {
         let key = (middle.len(), cumulative_prefix_hashes(middle).last().copied().unwrap_or(0));
-        cache.lock().unwrap().insert(key, summary.clone());
+        lock_unpoisoned(cache).insert(key, summary.clone());
     }
 
     let mut compacted = Vec::with_capacity(anchor_end + 1 + RECENT_KEEP_MESSAGES);
@@ -1683,6 +1689,38 @@ mod tests {
         let log = "é€😀".repeat(30_000);
         let prompt = build_tool_filter_prompt(&log);
         assert!(prompt.contains("chars omitted"));
+    }
+
+    fn poison<T: Send + 'static>(cache: &Arc<Mutex<T>>) {
+        let held = Arc::clone(cache);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = held.lock().unwrap();
+            panic!("poison the compactor cache lock");
+        }));
+        assert!(result.is_err());
+        assert!(cache.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn poisoned_tool_filter_cache_does_not_break_later_filtering() {
+        let big_log = (0..600)
+            .map(|i| format!("src/lib.rs:{i}: note: token word_{i} extra words"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cache = Arc::new(Mutex::new(ToolOutputFilterCache::default()));
+        poison(&cache);
+        let mut msgs = vec![oai_msg("tool", &big_log)];
+        let count = maybe_filter_tool_outputs(&mut msgs, None, None, &cache, CompactorConfig::default()).await;
+        assert_eq!(count, 1);
+        assert!(msgs[0].text().contains("head+tail excerpt"));
+    }
+
+    #[test]
+    fn poisoned_summary_cache_is_still_usable() {
+        let cache = Arc::new(Mutex::new(EpisodeSummaryCache::default()));
+        poison(&cache);
+        lock_unpoisoned(&cache).insert((1, 7), "S".to_string());
+        assert_eq!(lock_unpoisoned(&cache).len(), 1);
     }
 
     #[tokio::test]
