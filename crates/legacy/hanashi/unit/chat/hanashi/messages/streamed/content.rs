@@ -292,3 +292,24 @@ fn drifted_candidates_keep_their_raw_text_for_server_side_recovery() {
     let value: serde_json::Value = serde_json::from_str(&value.json).unwrap();
     assert_eq!(value["raw"], "\nfunction_calls>\n<invoke name=\"inspect\">\n</invoke>");
 }
+
+#[test]
+fn a_drifted_candidate_followed_by_more_text_is_marked_trailing() {
+    let drift = "<tool_call>\nfunction_calls>\n<invoke name=\"inspect\">\n</invoke></tool_call>";
+    let marked = |completion: &str, recovery: bool| {
+        let message = qwen4_message(completion, recovery);
+        let ChatContentBlock::ToolCallCandidate {
+            value,
+            ..
+        } = message.content.iter().find(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. })).unwrap()
+        else {
+            unreachable!()
+        };
+        serde_json::from_str::<serde_json::Value>(&value.json).unwrap().get("trailing").cloned()
+    };
+    assert_eq!(marked(&format!("{drift}<|im_end|>"), true), None);
+    assert_eq!(marked(&format!("{drift}\n\n<|im_end|>"), true), None);
+    assert_eq!(marked(&format!("{drift} and then more words<|im_end|>"), true), Some(serde_json::json!(true)));
+    // switched off, the candidate is exactly what it was before
+    assert_eq!(marked(&format!("{drift} and then more words<|im_end|>"), false), None);
+}

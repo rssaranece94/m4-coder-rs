@@ -14,6 +14,7 @@ const VALUE_KEY: &str = "value";
 const RETURN_KEY: &str = "return";
 const RAW_KEY: &str = "raw";
 const CLOSE_KEY: &str = "close";
+const TRAILING_KEY: &str = "trailing";
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 
@@ -120,7 +121,30 @@ impl Content {
                 let mut tool_calls: Vec<ChatContentBlock> = Vec::new();
                 let mut tool_call_results: Vec<ChatContentBlock> = Vec::new();
 
-                for section in sections {
+                // Whether anything follows each section; a drifted call that is not the last thing
+                // in the reply is never recovered, so its candidate says so.
+                let mut followed = vec![false; sections.len()];
+                let mut later = false;
+                for (index, section) in sections.iter().enumerate().rev() {
+                    followed[index] = later;
+                    later |= match section {
+                        Section::Text {
+                            value: Some(text),
+                        }
+                        | Section::Reasoning {
+                            value: Some(text),
+                        } => !text.trim().is_empty(),
+                        Section::ToolCall {
+                            value: Some(_),
+                        }
+                        | Section::ToolCallResult {
+                            value: Some(_),
+                        } => true,
+                        _ => false,
+                    };
+                }
+
+                for (index, section) in sections.into_iter().enumerate() {
                     match section {
                         Section::Text {
                             value: Some(text),
@@ -134,6 +158,14 @@ impl Content {
                             if recovery && let Some(text) = demoted_tool_call_text(&value) {
                                 text_parts.push(text);
                                 continue;
+                            }
+                            let mut value = value;
+                            if recovery
+                                && followed[index]
+                                && let Some(object) = value.as_object_mut()
+                                && object.contains_key(RAW_KEY)
+                            {
+                                object.insert(TRAILING_KEY.to_string(), Value::Bool(true));
                             }
                             match serde_json::from_value::<ToolCall>(value.clone()) {
                                 Ok(value) => tool_calls.push(ChatContentBlock::ToolCall {
