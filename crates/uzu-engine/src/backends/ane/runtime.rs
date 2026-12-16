@@ -38,12 +38,14 @@ unsafe extern "C" {
 /// Marker file written into every bundle dir this process creates; holds the owner's PID.
 const OWNER_MARKER: &str = ".m4coder-ane-owner";
 
+/// Hex runs, optionally joined by `_` (the ANE framework on macOS 26 returns `<hash>_<hash>_<hash>`).
+/// No `/`, `.` or other character can appear, so the id is always a single plain path component.
 fn is_valid_hex_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit())
+    id.chars().any(|c| c.is_ascii_hexdigit()) && id.chars().all(|c| c.is_ascii_hexdigit() || c == '_')
 }
 
 /// Pure: validates the ANE-provided temp root and hex id and returns the bundle dir
-/// (`<tmp_root>/<hex_id>`). Rejects empty/relative/root temp paths and non-hex ids so a nil
+/// (`<tmp_root>/<hex_id>`). Rejects empty/relative/root temp paths and ids that are not hex runs joined by `_`, so a nil
 /// Objective-C string can never turn into a delete of the temp root or a relative path.
 fn validate_bundle_location(
     tmp_root: &str,
@@ -897,6 +899,20 @@ mod tests {
         assert!(validate_bundle_location("relative/tmp", "abcdef").is_err());
         assert!(validate_bundle_location("/", "abcdef").is_err());
         assert_eq!(validate_bundle_location("/var/tmp/", "0aF9").unwrap(), PathBuf::from("/var/tmp/0aF9"));
+    }
+
+    /// The ANE framework on M4 (macOS 26) returns three SHA-256 hashes joined by `_`
+    /// (network, weights, options): the id must be accepted, or every ANE compile falls back to Metal.
+    #[uzu_engine_macros::uzu_test]
+    fn validate_accepts_underscore_joined_framework_ids() {
+        let id = "F7FFB88D241077CA098FD4D82A3EB34359A0A3917BDDA2C51EDDD78D01C076DE_\
+                  DF3F619804A92FDB4057192DC43DD748EA778ADC52BC498CE80524C014B81119_\
+                  E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
+        assert_eq!(validate_bundle_location("/var/tmp/", id).unwrap(), PathBuf::from("/var/tmp/").join(id));
+        assert!(validate_bundle_location("/var/tmp/", "_").is_err());
+        assert!(validate_bundle_location("/var/tmp/", "ab_../cd").is_err());
+        assert!(validate_bundle_location("/var/tmp/", "ab_cd/ef").is_err());
+        assert!(validate_bundle_location("/var/tmp/", "ab cd").is_err());
     }
 
     #[uzu_engine_macros::uzu_test]
