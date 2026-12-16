@@ -187,10 +187,16 @@ stop_server() {
   SERVER_PID=""
   note "process exited ${waited}s after SIGINT (exit code $rc); memory is returned to the OS on exit"
   local ok=0
-  grep -q "shared engines released" "$logfile" && note "log: 'shared engines released' present" || { note "FAIL: log line 'shared engines released' missing"; ok=1; }
-  grep -q "server shutdown complete: sessions and engines released" "$logfile" \
-    && note "log: 'server shutdown complete: sessions and engines released' present" \
-    || { note "FAIL: log line 'server shutdown complete: sessions and engines released' missing"; ok=1; }
+  # The uzu crate's own "shared engines released" line is filtered out of the server log
+  # (cli/src/server/log/mod.rs keeps only cli/hanashi/nagare), so check the cli line, which is
+  # written right after UzuLlmBackend::shutdown_shared_engines() returns and carries its count.
+  local done_line
+  done_line="(grep"servershutdowncomplete:sessionsandenginesreleased""logfile" | tail -1)"
+  if [[ -n "$done_line" ]]; then
+    note "log: 'server shutdown complete: sessions and engines released' present ((grep-oE'sharedengines=[0-9]+'<<<"done_line" || echo 'shared_engines=?'))"
+  else
+    note "FAIL: log line 'server shutdown complete: sessions and engines released' missing"; ok=1
+  fi
   if ! port_free "$PORT"; then note "FAIL: port $PORT still bound after exit"; ok=1; fi
   return "$ok"
 }

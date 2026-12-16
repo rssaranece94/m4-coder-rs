@@ -36,14 +36,14 @@ Run `metal-build` first: the server steps use `target/release/cli`.
 
 | Change | Step | PASS looks like |
 |---|---|---|
-| `UzuLlmBackend::shutdown_shared_engines()` and the explicit teardown after `rocket.launch()` | `server-smoke` | After SIGINT the process exits within 120 s (RSS is returned to the OS on exit). Log has `shared engines released` and `server shutdown complete: sessions and engines released`; port 8000 is free again. |
+| `UzuLlmBackend::shutdown_shared_engines()` and the explicit teardown after `rocket.launch()` | `server-smoke` | After SIGINT the process exits within 120 s (RSS is returned to the OS on exit). Log has `server shutdown complete: sessions and engines released shared_engines=N` (the `uzu` crate's own `shared engines released` line is filtered out of the server log); port 8000 is free again. |
 | Same, with ANE bundles dropped | `server-smoke` | No hang or crash on exit; the script prints RSS before shutdown. |
 
 Manual equivalent:
 ```
 scripts/run-m4-coder-server.sh 2>&1 | tee /tmp/m4.log     # wait for "listening"
 # in another shell: kill -INT $(pgrep -f 'target/release/cli server'); then
-grep -E "shared engines released|server shutdown complete" /tmp/m4.log; pgrep -f 'cli server' || echo gone
+grep "server shutdown complete" /tmp/m4.log; pgrep -f 'cli server' || echo gone
 ```
 
 ### Phase 4: ANE fallback, 4096 inclusive cap, ANE marker tolerance
