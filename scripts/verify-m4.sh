@@ -59,6 +59,14 @@ SERVER_PID=""
 
 say() { printf '%s\n' "$*"; }
 note() { printf '  - %s\n' "$*"; }
+# ane_cap_expect_fallback <target> <prompt_tokens>: yes/no. Use the actual count when numeric,
+# because the prompt generator may not hit the target exactly; otherwise fall back to the target.
+ane_cap_expect_fallback() {
+  local n="$2"
+  [[ "$n" =~ ^[0-9]+$ ]] || n="$1"
+  n=$((10#$n))
+  if ((n > 4096)); then echo yes; else echo no; fi
+}
 skip() { note "SKIP: $*"; return "$SKIP_RC"; }
 
 cleanup() {
@@ -347,7 +355,7 @@ step_ane_cap() {
     ptok="${res##* }"
     sleep 1
     after="$(grep -cF 'lfm3 prefill fallback' "$log" || true)"
-    want_fallback=$([[ $target -gt 4096 ]] && echo yes || echo no)
+    want_fallback="$(ane_cap_expect_fallback "$target" "$ptok")"
     note "target=$target words=$words prompt_tokens=$ptok http=$http new-fallback-log-lines=$((after - before)) (expect fallback: $want_fallback)"
     [[ "$http" == "200" ]] || { note "FAIL: HTTP $http for ~$target tokens"; rc=1; }
     kill -0 "$SERVER_PID" 2>/dev/null || { note "FAIL: server crashed at ~$target tokens"; rc=1; break; }

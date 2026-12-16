@@ -51,7 +51,7 @@ grep "server shutdown complete" /tmp/m4.log; pgrep -f 'cli server' || echo gone
 | Change | Step | PASS looks like |
 |---|---|---|
 | `ANE_PREFILL_MAX_TOKENS` = `ATTENTION_SUFFIX_CAPACITY` (4096), inclusive; `check_prefill_len` | `ane-cap` | Unit tests `prefill_limit_check_rejects_only_above_max` and `prefill_limit_env_parsing` pass. Server probe with `prompt_tokens=4096`: HTTP 200, no `[ane] lfm3 prefill fallback` line. |
-| 4097 and ~4920 fall back to Metal cleanly | `ane-cap` | HTTP 200, server stays alive, and each adds `[ane] lfm3 prefill fallback: ANE evaluation failed (prompt has N tokens, above the ANE prefill limit of 4096)`. |
+| Prompts above 4096 tokens fall back to Metal cleanly | `ane-cap` | HTTP 200, server stays alive, and each request whose reported `prompt_tokens` exceeds 4096 adds `[ane] lfm3 prefill fallback: ANE evaluation failed (prompt has N tokens, above the ANE prefill limit of 4096)`. The check uses the server-reported count, falling back to the target when unavailable. |
 | ANE init failures degrade to Metal | `server-smoke` | Startup log shows `ANE LFM3 enabled for sidecar model`; any `[ane] ... falling back to Metal` line is explainable and requests still succeed. |
 | ANE marker tolerance (gate6c) | `real-weights` (filter `gate6`) | `gate6c_ane_lfm3_parity_and_leak_test` and `gate6c_live_stream_ane_prefill_metal_decode_parity` pass. |
 | ANE 4K prefill concurrent with Qwen4 decode | `real-weights` (`gate6`) | `gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128`: concurrent tok/s is at least 90% of solo and wired memory is under 38.5 GiB. |
