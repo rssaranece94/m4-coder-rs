@@ -9,7 +9,9 @@
 #
 # Environment:
 #   M4_CODER_API_KEY          forwarded to the server and used as a Bearer token only when set (never printed)
-#   VERIFY_LOG_DIR            where per-step logs go (default: ~/Code/m4-coder-rs-logs)
+#   VERIFY_LOG_DIR            where per-step logs go. Default: ~/Code/m4-coder-rs-logs/<YYYYmmdd-HHMMSS>, one folder
+#                             per run, with ~/Code/m4-coder-rs-logs/latest linked to it; falls back to a mktemp dir
+#                             when that folder cannot be created. The path is printed at start and in the summary.
 #   VERIFY_SERVER_TIMEOUT     seconds to wait for the server to load models (default 900)
 #   VERIFY_CODER_MODEL        coder alias for chat requests (default qwen4-coder-fast)
 #   VERIFY_GATE7_SPEEDUP=0    run gate7 without UZU_GATE7_REQUIRE_SPEEDUP=1 (parity only)
@@ -38,15 +40,16 @@ SIDECAR_MODEL="lfm3-sidecar"
 SERVER_TIMEOUT="${VERIFY_SERVER_TIMEOUT:-900}"
 export RUSTC_BOOTSTRAP="${RUSTC_BOOTSTRAP:-1}"
 
-STEPS="metal-build unit real-weights gate7-lookup ane-cap server-smoke governor-double-load compactor-contention"
+STEPS="metal-build unit server-crates real-weights gate7-lookup ane-cap server-smoke governor-double-load compactor-contention"
 describe_step() {
   case "$1" in
     metal-build) echo "Metal compile of cli (--features ane) + engine test binary (icb.rs removal)";;
     unit) echo "full uzu-engine test suite, default features + ane (override: VERIFY_ENGINE_FEATURES)";;
-    real-weights) echo "real-weight tests serial: real_weights, gate5, gate6, gate7";;
+    server-crates) echo "server, chat-format and token-stream tests: cargo test -p cli -p nagare -p hanashi";;
+    real-weights) echo "real-weight tests serial: real_weights, gate5, gate6, gate7, gate8 (lookup deep verify)";;
     gate7-lookup) echo "prompt-lookup greedy/stochastic parity + speedup (UZU_GATE7_REQUIRE_SPEEDUP=1)";;
     ane-cap) echo "ANE prefill cap: 4096 inclusive on ANE, 4097 and ~4920 fall back to Metal";;
-    server-smoke) echo "server: blocking/stream/stop, usage spec fields, sidecar routing logs, SIGINT shutdown";;
+    server-smoke) echo "server: blocking/stream/stop, usage spec fields, 2nd-turn prefix-cache reuse, sidecar routing, SIGINT shutdown";;
     governor-double-load) echo "process-wide governor: unit tests (+ opt-in second server)";;
     compactor-contention) echo "coder decode tok/s with and without a concurrent sidecar request";;
   esac
@@ -54,7 +57,8 @@ describe_step() {
 
 SKIP_RC=77
 RES_NAMES=(); RES_STATUS=(); RES_NOTE=()
-LOG_DIR="${VERIFY_LOG_DIR:-$HOME/Code/m4-coder-rs-logs}"
+LOG_ROOT="$HOME/Code/m4-coder-rs-logs"
+LOG_DIR="${VERIFY_LOG_DIR:-}"
 SERVER_PID=""
 
 say() { printf '%s\n' "$*"; }
@@ -82,7 +86,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-usage() { sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"; }
 
 # ---------------------------------------------------------------- helpers
 
@@ -199,9 +203,9 @@ stop_server() {
   # (cli/src/server/log/mod.rs keeps only cli/hanashi/nagare), so check the cli line, which is
   # written right after UzuLlmBackend::shutdown_shared_engines() returns and carries its count.
   local done_line
-  done_line="(grep"servershutdowncomplete:sessionsandenginesreleased""logfile" | tail -1)"
+  done_line="$(grep "server shutdown complete: sessions and engines released" "$logfile" | tail -1 || true)"
   if [[ -n "$done_line" ]]; then
-    note "log: 'server shutdown complete: sessions and engines released' present ((grep-oE'sharedengines=[0-9]+'<<<"done_line" || echo 'shared_engines=?'))"
+    note "log: 'server shutdown complete: sessions and engines released' present ($(grep -oE 'shared_engines=[0-9]+' <<<"$done_line" || echo 'shared_engines=?'))"
   else
     note "FAIL: log line 'server shutdown complete: sessions and engines released' missing"; ok=1
   fi
@@ -251,6 +255,7 @@ step_unit() {
 }
 
 # libtest-mimic takes one filter per run, so loop.
+# Real-weight tests are named uzu_engine::safetensors_ollama::tests::<fn>, so filter on the function-name prefix.
 run_filters() { # run_filters <logprefix> <filter>...
   local prefix="$1"; shift
   local f rc=0
@@ -262,7 +267,12 @@ run_filters() { # run_filters <logprefix> <filter>...
       grep -E "panicked|FAILED|failed|expected" "$LOG_DIR/${prefix}.${f}.log" | head -n 8 | sed 's/^/      /'
       rc=1
     fi
-    grep -E "^\[(gate|realweights|qwen4|lfm3|gate6c)[^]]*\]|tok/s" "$LOG_DIR/${prefix}.${f}.log" | head -n 12 | sed 's/^/      /' || true
+    grep -E "^\[(gate|real_weights|qwen4|lfm3|gate6c)[^]]*\]|tok/s" "$LOG_DIR/${prefix}.${f}.log" | head -n 12 | sed 's/^/      /' || true
+    # A filter that matches nothing "passes" with 0 tests; treat that as a failure.
+    if [[ "$(grep -oE '[0-9]+ passed' "$LOG_DIR/${prefix}.${f}.log" | awk '{s += $1} END {print s + 0}')" == 0 ]]; then
+      note "FAIL: filter '$f' ran no tests"
+      rc=1
+    fi
     if grep -q "skipped:" "$LOG_DIR/${prefix}.${f}.log"; then
       note "WARNING: a test reported 'skipped' for filter '$f' (should not happen with UZU_REQUIRE_REAL_WEIGHTS=1)"
       rc=1
@@ -276,7 +286,14 @@ step_real_weights() {
   need_models "$QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST" "$LFM3_MANIFEST" || return "$SKIP_RC"
   command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
   export UZU_REQUIRE_REAL_WEIGHTS=1
-  run_filters real-weights real_weights gate5 gate6 gate7
+  run_filters real-weights real_weights gate5 gate6 gate7 gate8
+}
+
+step_server_crates() {
+  command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
+  run_logged "$LOG_DIR/server-crates.log" cargo test -p cli -p nagare -p hanashi || {
+    grep -E "FAILED|failed|panicked|error\[" "$LOG_DIR/server-crates.log" | head -n 30 | sed 's/^/      /'; return 1; }
+  grep -E "^test result" "$LOG_DIR/server-crates.log" | sed 's/^/      /' || true
 }
 
 step_gate7_lookup() {
@@ -413,6 +430,36 @@ step_server_smoke() {
     note "stop sequence: PASS (finish_reason=stop, output truncated before '10': '${content:0:60}')"
   else note "stop sequence: FAIL (HTTP $http finish_reason='$finish' content='${content:0:80}')"; rc=1; fi
 
+  # 3b. second turn must reuse the first turn's prefix (Hermes shape: history + assistant content + new user).
+  #     A short system prompt keeps the C0 checkpoint small, so a full re-prefill cannot pass by restoring C0.
+  local t1="$LOG_DIR/smoke.turn1.json" t2="$LOG_DIR/smoke.turn2.json" p1 cached p2
+  python3 -I -c 'import json,sys
+code="\n".join("fn helper_%d(x: u64) -> u64 { x.wrapping_mul(%d).rotate_left(%d) }" % (i, i*7+3, i%13) for i in range(60))
+print(json.dumps({"model":sys.argv[1],"stream":False,"max_tokens":48,"temperature":0,"messages":[
+ {"role":"system","content":"You are a coding assistant."},
+ {"role":"user","content":"Here is a Rust file:\n```rust\n"+code+"\n```\nName one helper in one sentence."}]}))' "$CODER_MODEL" >"$body"
+  res="$(post_chat "$body" "$t1" || true)"; http="${res%% *}"
+  p1="$(json_get "$t1" 'd["usage"]["prompt_tokens"]')"
+  if [[ "$http" != "200" || -z "$p1" ]]; then
+    note "prefix cache 2nd turn: FAIL (turn 1 HTTP $http)"; rc=1
+  else
+    python3 -I -c 'import json,sys
+b=json.load(open(sys.argv[1])); r=json.load(open(sys.argv[2]))
+b["messages"].append({"role":"assistant","content":r["choices"][0]["message"]["content"] or ""})
+b["messages"].append({"role":"user","content":"Now name a different one."})
+print(json.dumps(b))' "$body" "$t1" >"$LOG_DIR/smoke.body2.json"
+    res="$(post_chat "$LOG_DIR/smoke.body2.json" "$t2" || true)"; http="${res%% *}"
+    cached="$(json_get "$t2" 'd["usage"]["prompt_tokens_details"]["cached_tokens"]')"
+    p2="$(json_get "$t2" 'd["usage"]["prompt_tokens"]')"
+    if [[ "$http" != "200" ]]; then note "prefix cache 2nd turn: FAIL (turn 2 HTTP $http)"; rc=1
+    elif [[ -z "$cached" ]]; then note "prefix cache 2nd turn: FAIL (usage.prompt_tokens_details missing: prefix cache off?)"; rc=1
+    elif ((cached * 10 >= p1 * 9)); then note "prefix cache 2nd turn: PASS (turn1 prompt=$p1, turn2 prompt=$p2 cached=$cached)"
+    else
+      note "prefix cache 2nd turn: FAIL (turn1 prompt=$p1, turn2 prompt=$p2 cached=$cached; want >= 90% of turn 1)"; rc=1
+      grep -E "Reprefill|state_reset|mismatch" "$log" | tail -n 4 | sed 's/^/      /' || true
+    fi
+  fi
+
   # 4. sidecar request while the GPU is idle -> auto routing sends prefill to Metal
   local sidecar_prompt
   sidecar_prompt="$(python3 -I -c 'print("the quick brown fox jumps over the lazy dog " * 20, end="")')"
@@ -460,8 +507,11 @@ step_governor_double_load() {
   local log="$LOG_DIR/governor.server-a.log" logb="$LOG_DIR/governor.server-b.log"
   start_server "$log" --
   wait_ready "$log" || { stop_server "$log" || true; return 1; }
+  # The CLI rejects --port given twice, so rewrite the launcher's own --port instead of appending one.
+  local cmd; cmd="$(M4_CODER_DRY_RUN=1 "$LAUNCHER" | sed "s/--port $PORT/--port 8001/")"
   note "starting second server on :8001"
-  "$LAUNCHER" --port 8001 >"$logb" 2>&1 &
+  # shellcheck disable=SC2086 # the dry-run output is a %q-quoted command line
+  eval "$cmd" >"$logb" 2>&1 &
   local bpid=$! waited=0 b_exited=0
   while kill -0 "$bpid" 2>/dev/null && ((waited < SERVER_TIMEOUT)); do
     if api -o /dev/null --max-time 3 "http://127.0.0.1:8001/v1/models" >/dev/null 2>&1; then
@@ -482,6 +532,10 @@ step_governor_double_load() {
     kill -INT "$bpid" 2>/dev/null || true
     sleep 10
     kill -KILL "$bpid" 2>/dev/null || true
+    wait "$bpid" 2>/dev/null || true
+  elif grep -qE "^error: |Usage: cli" "$logb"; then
+    note "FAIL: second server exited on a command-line error, not a governor refusal:"
+    head -n 3 "$logb" | sed 's/^/      /'; rc=1
     wait "$bpid" 2>/dev/null || true
   else
     note "PASS: second server exited (refused); reason lines:"
@@ -576,7 +630,16 @@ else
   SELECTED="$STEPS"
 fi
 
-mkdir -p "$LOG_DIR"
+if [[ -z "$LOG_DIR" ]]; then
+  LOG_DIR="$LOG_ROOT/$(date +%Y%m%d-%H%M%S)"
+  if mkdir -p "$LOG_DIR" 2>/dev/null && [[ -w "$LOG_DIR" ]]; then
+    ln -sfn "$LOG_DIR" "$LOG_ROOT/latest" 2>/dev/null || true
+  else
+    LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/verify-m4.XXXXXX")"
+    say "note: $LOG_ROOT is not writable; logging to $LOG_DIR"
+  fi
+fi
+mkdir -p "$LOG_DIR" || { echo "cannot create log dir: $LOG_DIR" >&2; exit 2; }
 say "verify-m4: repo=$REPO_ROOT logs=$LOG_DIR"
 say "host: $(uname -sm), chip: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), wired_limit_mb: $(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo n/a)"
 
