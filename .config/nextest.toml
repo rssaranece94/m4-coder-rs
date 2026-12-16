@@ -12,7 +12,7 @@ filter = 'test(/::heavy::/)'
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-filter = 'test(/real_weights|gate5|gate6|gate7|gate8/)'
+filter = 'test(/real_weights|gate3|gate5|gate6|gate7|gate8/)'
 test-group = 'real-weights'
 
 [profile.ci]
