@@ -1354,6 +1354,24 @@ fn gate6b_min_toks_selection() {
     assert_eq!(gate6b_min_toks(Some(" 60 "), Some(true)), Some(60.0));
 }
 
+/// Whether gate6c asserts the < 10% concurrent decode drop. Like gate6b's speed bar it is skipped on battery, where
+/// the GPU and ANE share a throttled power budget (an M4 run measured ~34% there vs ~3% on AC); `force` is
+/// `UZU_GATE6C_REQUIRE_DROP=1`. Undetected power is treated as AC.
+fn gate6c_drop_asserted(
+    force: bool,
+    on_ac: Option<bool>,
+) -> bool {
+    force || on_ac.unwrap_or(true)
+}
+
+#[uzu_test]
+fn gate6c_concurrent_drop_assert_selection() {
+    assert!(gate6c_drop_asserted(false, Some(true)), "asserted on AC");
+    assert!(gate6c_drop_asserted(false, None), "undetected power is treated as AC");
+    assert!(!gate6c_drop_asserted(false, Some(false)), "skipped on battery");
+    assert!(gate6c_drop_asserted(true, Some(false)), "UZU_GATE6C_REQUIRE_DROP=1 asserts on battery too");
+}
+
 #[uzu_test]
 fn gate6b_min_toks_rejects_bad_env_value() {
     for bad in ["fast", "", "NaN", "inf"] {
@@ -2946,6 +2964,13 @@ fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {
         );
         assert_eq!(engine.governor().arbiter().active_ane_sidecar_count(), 0);
         assert!(wired_gib < 38.5, "exceeded 38.5 GiB wired cap: {wired_gib:.2}");
+        let force_drop = std::env::var("UZU_GATE6C_REQUIRE_DROP").is_ok_and(|value| value.trim() == "1");
+        if !gate6c_drop_asserted(force_drop, detect_on_ac_power()) {
+            eprintln!(
+                "[gate6c_concurrent] drop {slowdown_pct:.1}% not asserted on battery power (UZU_GATE6C_REQUIRE_DROP=1 forces it)"
+            );
+            return;
+        }
         assert!(
             conc_tok_s >= solo_tok_s * 0.90,
             "Qwen4 concurrent drop {slowdown_pct:.1}% exceeded < 10% Gate 6C limit ({solo_tok_s:.2} -> {conc_tok_s:.2})"
