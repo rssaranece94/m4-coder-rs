@@ -52,29 +52,67 @@
     "transformation": {
         "tool_call": [
             {
-                "type": "on",
-                "field": "$finished",
-                "with": "$value",
-                "do": [
+                "type": "switch",
+                "key": [
                     {
-                        "type": "object",
-                        "fields": {
-                            "name": [
-                                {
-                                    "type": "regex_find_all",
-                                    "pattern": "<function=([\\w-]+)>"
-                                },
-                                {
-                                    "type": "first"
+                        "type": "get",
+                        "key": "$finished"
+                    }
+                ],
+                "cases": [
+                    {
+                        "when": {
+                            "type": "equals",
+                            "value": true
+                        },
+                        "then": [
+                            {
+                                "type": "object",
+                                "fields": {
+                                    "raw": [
+                                        {
+                                            "type": "get",
+                                            "key": "$value"
+                                        }
+                                    ],
+                                    "close": [
+                                        {
+                                            "type": "get",
+                                            "key": "$close"
+                                        }
+                                    ],
+                                    "name": [
+                                        {
+                                            "type": "get",
+                                            "key": "$value"
+                                        },
+                                        {
+                                            "type": "regex_find_all",
+                                            "pattern": "<function=([\\w-]+)>"
+                                        },
+                                        {
+                                            "type": "first"
+                                        }
+                                    ],
+                                    "arguments": [
+                                        {
+                                            "type": "get",
+                                            "key": "$value"
+                                        },
+                                        {
+                                            "type": "regex_capture_object",
+                                            "pattern": "<parameter=([^>\\n]+)>\\n?([\\s\\S]*?)\\n?</parameter>"
+                                        }
+                                    ]
                                 }
-                            ],
-                            "arguments": [
-                                {
-                                    "type": "regex_capture_object",
-                                    "pattern": "<parameter=([^>\\n]+)>\\n?([\\s\\S]*?)\\n?</parameter>"
-                                }
-                            ]
-                        }
+                            }
+                        ]
+                    }
+                ],
+                "default": [
+                    {
+                        "type": "get",
+                        "key": "$value"
                     }
                 ]
             }

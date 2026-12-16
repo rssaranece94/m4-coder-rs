@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shoji::types::{
@@ -10,6 +12,70 @@ use crate::chat::hanashi::messages::streamed::Section;
 const NAME_KEY: &str = "name";
 const VALUE_KEY: &str = "value";
 const RETURN_KEY: &str = "return";
+const RAW_KEY: &str = "raw";
+const CLOSE_KEY: &str = "close";
+const TOOL_CALL_OPEN: &str = "<tool_call>";
+const TOOL_CALL_CLOSE: &str = "</tool_call>";
+
+static TOOL_CALL_RECOVERY: AtomicBool = AtomicBool::new(false);
+
+/// Process-wide switch (set once at server start-up, default off) that keeps a finished tool-call
+/// group with no call in it (a quoted `<tool_call>` or a bare `<function=NAME>` in prose) as
+/// assistant text instead of a malformed call.
+pub fn set_tool_call_recovery(enabled: bool) {
+    TOOL_CALL_RECOVERY.store(enabled, Ordering::Relaxed);
+}
+
+pub fn tool_call_recovery_enabled() -> bool {
+    TOOL_CALL_RECOVERY.load(Ordering::Relaxed)
+}
+
+/// True when a function header (the text right after `<function=`) starts a call: the first
+/// character after `NAME>` is `<`, `{` or `[`. An undecided header (nothing after it yet) counts
+/// as a call, matching what the parser produces for it.
+pub fn function_header_opens_call(after_marker: &str) -> bool {
+    let mut after_name = false;
+    for character in after_marker.chars() {
+        if after_name {
+            if !character.is_whitespace() {
+                return matches!(character, '<' | '{' | '[');
+            }
+        } else if character == '<' {
+            return true;
+        } else if character == '>' || character.is_whitespace() {
+            after_name = true;
+        }
+    }
+    true
+}
+
+/// True when the body of a finished `<tool_call>` group contains nothing a call could be read
+/// from: no function header that opens a call, no JSON head and none of the drifted call forms
+/// (`function_calls>`, `<invoke`, a `function=` with its `<` or its closing `>` lost) that the
+/// server may still recover.
+pub fn tool_call_body_is_prose(body: &str) -> bool {
+    if body.trim_start().starts_with(['{', '[']) || body.contains("function_calls>") || body.contains("<invoke") {
+        return false;
+    }
+    let mut rest = body;
+    while let Some(index) = rest.find("function=") {
+        let after = &rest[index + "function=".len()..];
+        if !rest[..index].ends_with('<') || function_header_opens_call(after) {
+            return false;
+        }
+        rest = after;
+    }
+    true
+}
+
+/// The verbatim text of a finished tool-call group that holds no call, when recovery demotes it.
+fn demoted_tool_call_text(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    let raw = object.get(RAW_KEY)?.as_str()?;
+    // A group the reply ended inside (closed by the message end) has no `</tool_call>` of its own.
+    let close = object.get(CLOSE_KEY).and_then(Value::as_str).filter(|close| *close == TOOL_CALL_CLOSE).unwrap_or("");
+    tool_call_body_is_prose(raw).then(|| format!("{TOOL_CALL_OPEN}{raw}{close}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -24,6 +90,15 @@ impl Content {
         self,
         role: &ChatRole,
         preserve_whitespace: bool,
+    ) -> Vec<ChatContentBlock> {
+        self.blocks_with_recovery(role, preserve_whitespace, tool_call_recovery_enabled())
+    }
+
+    pub fn blocks_with_recovery(
+        self,
+        role: &ChatRole,
+        preserve_whitespace: bool,
+        recovery: bool,
     ) -> Vec<ChatContentBlock> {
         match self {
             Content::Text(text) => vec![ChatContentBlock::Text {
@@ -56,6 +131,10 @@ impl Content {
                         Section::ToolCall {
                             value: Some(value),
                         } => {
+                            if recovery && let Some(text) = demoted_tool_call_text(&value) {
+                                text_parts.push(text);
+                                continue;
+                            }
                             match serde_json::from_value::<ToolCall>(value.clone()) {
                                 Ok(value) => tool_calls.push(ChatContentBlock::ToolCall {
                                     value,

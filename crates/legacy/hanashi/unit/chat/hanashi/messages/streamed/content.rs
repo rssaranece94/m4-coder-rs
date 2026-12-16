@@ -168,3 +168,127 @@ fn drops_whitespace_only_text_sections() {
 
     assert!(blocks.is_empty());
 }
+
+/// Drives a Qwen4 completion through the real token-stream parser, one character per token
+/// (the `<think>`/`<tool_call>` markers are single tokens, as in the Qwen tokenizer).
+fn qwen4_message(
+    completion: &str,
+    recovery: bool,
+) -> shoji::types::session::chat::ChatMessage {
+    use token_stream_parser::{Parser, token_stream::TokenStreamParser, types::Token};
+
+    use crate::chat::hanashi::{config::HanashiConfig, messages::streamed::Message};
+    let mut parser = TokenStreamParser::new(HanashiConfig::Qwen4.resolve().unwrap().parsing).unwrap();
+    let markers = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>"];
+    let mut fragments = vec!["<|im_start|>".to_string(), "assistant".to_string(), "\n".to_string()];
+    let mut rest = completion;
+    'outer: while !rest.is_empty() {
+        for marker in markers {
+            if let Some(after) = rest.strip_prefix(marker) {
+                fragments.push(marker.to_string());
+                rest = after;
+                continue 'outer;
+            }
+        }
+        let character = rest.chars().next().unwrap();
+        fragments.push(character.to_string());
+        rest = &rest[character.len_utf8()..];
+    }
+    for value in fragments {
+        parser
+            .push(&Token {
+                id: 0,
+                value,
+                is_special: false,
+            })
+            .unwrap();
+    }
+    let message = serde_json::from_value::<Vec<Message>>(parser.state().value.clone()).unwrap().pop().unwrap();
+    shoji::types::session::chat::ChatMessage {
+        content: message.content.unwrap().blocks_with_recovery(&message.role, message.preserve_whitespace, recovery),
+        role: message.role,
+        metadata: shoji::types::session::chat::ChatMessageMetadata {
+            values: Default::default(),
+        },
+    }
+}
+
+fn candidates(message: &shoji::types::session::chat::ChatMessage) -> usize {
+    message.content.iter().filter(|block| matches!(block, ChatContentBlock::ToolCallCandidate { .. })).count()
+}
+
+const QUOTED: &str = "<think>\nplan\n</think>\n\nThe format is <tool_call> then a body</tool_call> as shown";
+
+#[test]
+fn quoted_tool_call_group_without_a_head_is_text_when_recovery_is_on() {
+    let message = qwen4_message(&format!("{QUOTED}<|im_end|>"), true);
+    assert_eq!(candidates(&message), 0, "{:?}", message.content);
+    assert!(message.tool_calls().is_empty());
+    assert_eq!(message.text().unwrap(), "The format is <tool_call> then a body</tool_call> as shown");
+    assert_eq!(message.reasoning().unwrap(), "\nplan\n");
+}
+
+#[test]
+fn quoted_tool_call_group_stays_a_malformed_candidate_when_recovery_is_off() {
+    let message = qwen4_message(&format!("{QUOTED}<|im_end|>"), false);
+    assert_eq!(candidates(&message), 1, "{:?}", message.content);
+    assert_eq!(message.text().unwrap(), "The format is  as shown");
+}
+
+#[test]
+fn bare_function_header_followed_by_prose_is_text() {
+    let completion = "Use it like <tool_call>\n<function=NAME>\nthen describe the arguments</tool_call>.<|im_end|>";
+    let message = qwen4_message(completion, true);
+    assert!(message.tool_calls().is_empty(), "{:?}", message.content);
+    assert_eq!(candidates(&message), 0);
+    assert_eq!(
+        message.text().unwrap(),
+        "Use it like <tool_call>\n<function=NAME>\nthen describe the arguments</tool_call>."
+    );
+    // today's behaviour: a call named NAME with no arguments
+    let message = qwen4_message(completion, false);
+    assert_eq!(message.tool_calls()[0].name, "NAME");
+}
+
+#[test]
+fn real_call_after_a_quoted_explanation_is_kept() {
+    let completion = "Tags look like <tool_call>this</tool_call>. Running it:\n\n<tool_call>\n<function=inspect>\n<parameter=options>\nx\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    let message = qwen4_message(completion, true);
+    let calls = message.tool_calls();
+    assert_eq!(calls.len(), 1, "{:?}", message.content);
+    assert_eq!(calls[0].name, "inspect");
+    assert_eq!(candidates(&message), 0);
+    assert_eq!(message.text().unwrap(), "Tags look like <tool_call>this</tool_call>. Running it:");
+}
+
+#[test]
+fn well_formed_and_drifted_call_shapes_are_not_demoted() {
+    for body in [
+        "\n<function=ping>\n</function>\n",
+        "\n<function=ping>",
+        "\nLet me do that.\n<function=inspect>\n<parameter=options>\nx\n</parameter>\n</function>\n",
+        "\n{\"name\": \"inspect\", \"arguments\": {}}\n",
+        "\nfunction_calls>\n<invoke name=\"inspect\">\n</invoke>\n",
+        "\nfunction=inspect>\n<parameter=options>\nx\n</parameter>\n",
+        "\n<function=inspect\n<parameter=options>\nx\n</parameter>\n</function>\n",
+    ] {
+        let message = qwen4_message(&format!("<tool_call>{body}</tool_call><|im_end|>"), true);
+        assert_eq!(message.text(), None, "{body:?}: {:?}", message.content);
+        assert_eq!(message.tool_calls().len() + candidates(&message), 1, "{body:?}: {:?}", message.content);
+    }
+}
+
+#[test]
+fn drifted_candidates_keep_their_raw_text_for_server_side_recovery() {
+    let message =
+        qwen4_message("<tool_call>\nfunction_calls>\n<invoke name=\"inspect\">\n</invoke></tool_call><|im_end|>", true);
+    let ChatContentBlock::ToolCallCandidate {
+        value,
+        ..
+    } = &message.content[0]
+    else {
+        panic!("expected a candidate: {:?}", message.content);
+    };
+    let value: serde_json::Value = serde_json::from_str(&value.json).unwrap();
+    assert_eq!(value["raw"], "\nfunction_calls>\n<invoke name=\"inspect\">\n</invoke>");
+}

@@ -3,7 +3,9 @@ mod section;
 
 use std::{collections::HashMap, str::FromStr};
 
-pub use content::Content;
+pub use content::{
+    Content, function_header_opens_call, set_tool_call_recovery, tool_call_body_is_prose, tool_call_recovery_enabled,
+};
 pub use section::Section;
 use serde::{Deserialize, Deserializer};
 use shoji::types::session::chat::{ChatMessage as CommonMessage, ChatMessageMetadata, ChatRole};
