@@ -21,6 +21,7 @@ pub mod moe_load_transient;
 pub mod prompt_lookup_config;
 pub mod radix_cache;
 pub mod sidecar_routing;
+pub mod spec_depth_config;
 
 pub struct Engine<B: Backend> {
     _capture_span: Option<CaptureMatcherSpan>,

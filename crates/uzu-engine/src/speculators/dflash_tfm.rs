@@ -145,6 +145,37 @@ fn validate_shape_bounds(
     Ok(dflash_depth)
 }
 
+/// Tree budgets the adaptive depth controller may use, ascending and ending at the configured full budget:
+/// `[full/4, full/2, full]` with levels clamped to at least 2, deduplicated (each strictly below the next) and
+/// dropped when `validate_shape_bounds` rejects them, or when a weaver tree would get a budget below its
+/// `max_tree_depth`. Only `tree_budget` changes; the depth is never altered to make a level fit. The full level is
+/// always kept (the load path validates it separately).
+fn depth_budget_ladder(
+    shape: &DFlashTfmTreeShape,
+    block_size: u32,
+    weaver_max_depth: Option<u32>,
+) -> Vec<u32> {
+    let full = shape.tree_budget;
+    let mut levels = vec![full];
+    for candidate in [full / 2, full / 4] {
+        let candidate = candidate.max(2);
+        if candidate >= *levels.last().unwrap() {
+            continue;
+        }
+        let reduced = DFlashTfmTreeShape {
+            tree_budget: candidate,
+            ..shape.clone()
+        };
+        let keeps_depth = !matches!(reduced.construction_method, DFlashTfmTreeConstructionMethod::Weaver { .. })
+            || candidate >= reduced.max_tree_depth;
+        if keeps_depth && validate_shape_bounds(&reduced, block_size, weaver_max_depth).is_ok() {
+            levels.push(candidate);
+        }
+    }
+    levels.reverse();
+    levels
+}
+
 fn validate_candidate_selector_vocab(
     selector_vocab_size: u32,
     draft_vocab_size: u32,
@@ -265,6 +296,8 @@ pub struct DFlashTfmSpeculator<B: Backend> {
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
     linearize_tree: [<B::Kernels as Kernels>::LinearizeTreeKernel; 2],
     shape: DFlashTfmTreeShape,
+    /// Ascending tree budgets the depth controller may pick from; the last is `shape.tree_budget`.
+    depth_budgets: Vec<u32>,
 }
 
 pub struct ResolvedDFlashTfmSpeculator {
@@ -453,6 +486,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
+        let depth_budgets = depth_budget_ladder(&shape, dflash.block_size(), weaver.as_ref().map(Weaver::max_depth));
+
         Ok(Self {
             context,
             dflash,
@@ -463,6 +498,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             linearize_chain,
             linearize_tree,
             shape,
+            depth_budgets,
         })
     }
 
@@ -488,6 +524,25 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         self.dflash
             .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
             .map_err(DFlashTreeError::DFlash)
+    }
+
+    /// Number of arms for the adaptive depth controller: arm 0 is plain decode, arms `1..` are the tree at the
+    /// budgets of the ladder (the last arm is the configured full shape).
+    pub fn depth_arm_count(&self) -> usize {
+        1 + self.depth_budgets.len()
+    }
+
+    /// The shape for depth-controller `arm`: `None` for arm 0 (plain decode) and out-of-range arms, the same shape
+    /// as [`Self::make_shape`] for the top arm, a smaller `tree_budget` for the arms below it.
+    pub fn make_shape_at(
+        &self,
+        remaining_context: Option<u32>,
+        arm: usize,
+    ) -> Option<DFlashTfmTreeShape> {
+        let budget = *self.depth_budgets.get(arm.checked_sub(1)?)?;
+        let mut shape = self.make_shape(remaining_context)?;
+        shape.tree_budget = budget;
+        Some(shape)
     }
 
     pub fn make_shape(

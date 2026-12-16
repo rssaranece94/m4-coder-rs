@@ -1,0 +1,47 @@
+use uzu_engine_macros::uzu_test;
+
+use super::{
+    describe_spec_depth_control, parse_spec_depth_control, set_spec_depth_control, spec_depth_control_enabled,
+};
+
+#[uzu_test]
+fn parser_defaults_off_and_silent() {
+    for raw in [None, Some(""), Some("  ")] {
+        let (enabled, warnings) = parse_spec_depth_control(raw);
+        assert!(!enabled && warnings.is_empty(), "{raw:?}");
+    }
+}
+
+#[uzu_test]
+fn parser_accepts_flags_case_insensitively() {
+    for on in ["1", "true", "TRUE", " True "] {
+        assert!(parse_spec_depth_control(Some(on)).0, "{on}");
+    }
+    for off in ["0", "false", "False", " 0 "] {
+        let (enabled, warnings) = parse_spec_depth_control(Some(off));
+        assert!(!enabled && warnings.is_empty(), "{off}");
+    }
+}
+
+#[uzu_test]
+fn parser_warns_on_invalid_and_stays_off() {
+    for bad in ["yes", "2", "on"] {
+        let (enabled, warnings) = parse_spec_depth_control(Some(bad));
+        assert!(!enabled, "{bad}");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("UZU_SPEC_DEPTH_CONTROL"));
+    }
+}
+
+#[uzu_test]
+fn setter_wins_and_describe_follows() {
+    let previous = spec_depth_control_enabled();
+    set_spec_depth_control(true);
+    assert!(spec_depth_control_enabled());
+    assert!(describe_spec_depth_control().contains("on"));
+    set_spec_depth_control(false);
+    assert!(!spec_depth_control_enabled());
+    assert!(describe_spec_depth_control().contains("off"));
+    set_spec_depth_control(previous);
+    assert_eq!(spec_depth_control_enabled(), previous);
+}

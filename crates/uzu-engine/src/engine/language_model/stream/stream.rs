@@ -3,6 +3,7 @@ use std::{
     mem,
     range::Range,
     sync::Arc,
+    time::Instant,
 };
 
 use futures::executor::block_on;
@@ -34,8 +35,10 @@ use crate::{
         },
         prompt_lookup_config::{DeepVerifyConfig, deep_verify_config, prompt_lookup_config},
         radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
+        spec_depth_config::spec_depth_control_enabled,
     },
     speculators::{
+        depth_controller::{DepthController, DepthStats},
         dflash_tfm::{DFlashTfmTreeShape, TreeDraft},
         prompt_lookup::{LookupGate, LookupStats, PromptLookup, build_chain, deep_ask_max, plan_lookup_draft},
     },
@@ -217,6 +220,14 @@ struct StreamEnqueuer<'a, B: Backend> {
     deep_verify: Option<DeepVerifyConfig>,
     /// Per-request lookup counters (passes, accepted run lengths), logged by `close()`.
     lookup_stats: LookupStats,
+    /// Adaptive speculative depth (`UZU_SPEC_DEPTH_CONTROL`). `Some` only when enabled process-wide, a DFlash
+    /// speculator is loaded and it offers at least two arms; `None` keeps the decode path identical to before.
+    depth_controller: Option<DepthController>,
+    /// The arm of the last pass recorded into the controller; `None` after a pass that was not tagged, so the next
+    /// sample is not treated as steady.
+    last_recorded_arm: Option<usize>,
+    /// When the previous pass resolved (pass-to-pass interval = the cost of a pass in a pipelined decode).
+    last_resolve_at: Option<Instant>,
     thinking_guard: Option<ThinkingGuard>,
     prefix_coordinator: Option<&'a mut HybridPrefixCoordinator<B>>,
 }
@@ -259,6 +270,9 @@ enum GenerationJob<B: Backend> {
         lookup_draft_len: usize,
         /// Whether that lookup chain was a deep one (longer than `budget - 1` draft tokens).
         lookup_deep: bool,
+        /// Depth-controller arm this pass ran (0 = plain; a lookup pass counts for the arm it replaced); `None` = not
+        /// recorded (prefill, flush, no controller).
+        depth_arm: Option<usize>,
     },
     Resolved(ResolvedJob<B>),
     Invalid,
@@ -280,6 +294,8 @@ struct ResolvedJob<B: Backend> {
     lookup_deep: bool,
     /// Set once this pass was counted in the lookup metrics / gate EWMAs, so it is never counted twice.
     gate_observed: bool,
+    /// Depth-controller arm this pass ran; `None` = not recorded.
+    depth_arm: Option<usize>,
 }
 
 impl<B: Backend> ResolvedJob<B> {
@@ -346,6 +362,7 @@ impl<B: Backend> GenerationJob<B> {
                 pendings,
                 lookup_draft_len,
                 lookup_deep,
+                depth_arm,
             } => {
                 let _span = CpuSpan::start(timestamps, "resolve");
                 for pending in pendings {
@@ -393,6 +410,7 @@ impl<B: Backend> GenerationJob<B> {
                     lookup_draft_len,
                     lookup_deep,
                     gate_observed: false,
+                    depth_arm,
                 }
             },
             GenerationJob::Resolved(resolved) => resolved,
@@ -608,6 +626,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let deep_verify = lookup_gate.as_ref().and_then(|_| deep_verify_config());
 
+        let depth_controller = model
+            .speculator
+            .as_ref()
+            .filter(|_| spec_depth_control_enabled())
+            .map(|speculator| speculator.depth_arm_count())
+            .filter(|&arms| arms >= 2)
+            .map(DepthController::new);
+
         Ok(StreamEnqueuer {
             model,
             model_state,
@@ -619,6 +645,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             lookup_gate,
             deep_verify,
             lookup_stats: LookupStats::default(),
+            depth_controller,
+            last_recorded_arm: None,
+            last_resolve_at: None,
             thinking_guard,
             prefix_coordinator,
         })
@@ -913,6 +942,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             pendings: vec![pending].into_boxed_slice(),
             lookup_draft_len: 0,
             lookup_deep: false,
+            depth_arm: None,
         }))
     }
 
@@ -948,6 +978,21 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             {
                 // A DFlash tree pass: the baseline lookup has to beat.
                 gate.observe_dflash(emitted);
+            }
+
+            if let Some(controller) = self.depth_controller.as_mut() {
+                // Interval since the previous pass resolved. Untagged passes (prefill, flush) only move
+                // the clock and break the "steady" chain.
+                let now = Instant::now();
+                let elapsed = self.last_resolve_at.replace(now).map(|previous| now.duration_since(previous));
+                match (resolved.depth_arm, elapsed) {
+                    (Some(arm), Some(elapsed)) => {
+                        controller.record(arm, emitted, elapsed.as_secs_f64(), self.last_recorded_arm == Some(arm));
+                        self.last_recorded_arm = Some(arm);
+                    },
+                    (Some(arm), None) => self.last_recorded_arm = Some(arm),
+                    (None, _) => self.last_recorded_arm = None,
+                }
             }
         }
 
@@ -1272,6 +1317,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             pendings: pendings.into_boxed_slice(),
             lookup_draft_len: 0,
             lookup_deep: false,
+            depth_arm: None,
         })
     }
 
@@ -1297,11 +1343,24 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut tree_draft = None;
         let mut lookup_draft_len = 0;
         let mut lookup_deep = false;
+        let mut depth_arm = None;
+        // With depth control the controller picks this pass's arm; without it `make_shape` is called exactly as
+        // before.
+        let planned_arm = if self.propose_trie && self.model.speculator.is_some() {
+            self.depth_controller.as_mut().map(DepthController::next_arm)
+        } else {
+            None
+        };
         let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
-            && let Some(shape) = speculator.make_shape(
-                self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
-            ) {
+            && let Some(shape) = {
+                let remaining_context =
+                    self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length);
+                match planned_arm {
+                    Some(arm) => speculator.make_shape_at(remaining_context, arm),
+                    None => speculator.make_shape(remaining_context),
+                }
+            } {
             let last_batch_dim = last_job.batch_dim();
 
             let (target_output_norm, target_output_token) = if last_batch_dim.full_accept() {
@@ -1365,8 +1424,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 self.metrics.num_lookup_passes += 1;
                 self.metrics.num_lookup_tokens_proposed += lookup.draft_len;
                 trie_cpu = Some(lookup.trie_cpu);
+                // A lookup chain replaces this arm's DFlash draft, so its yield and time count for the arm: with
+                // lookup on, a tree arm's throughput includes the copy wins plain decode can never get (lookup
+                // needs the CPU root of a resolved tree pass).
+                depth_arm = planned_arm;
                 (lookup.topology, lookup.token_ids, lookup.seeds, None)
             } else {
+                depth_arm = planned_arm;
                 let mut draft = speculator.encode_draft(
                     self.model_state.speculator_state.as_mut().unwrap(),
                     target_output_token,
@@ -1396,6 +1460,9 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 (proposal.topology, proposal.token_ids, proposal.seeds, Some([draft_pending, trie_pending]))
             }
         } else {
+            if planned_arm == Some(0) {
+                depth_arm = Some(0);
+            }
             let batch_dim = BatchTopology::flat(1);
             let context = command_buffer.context();
             let token_word_bytes = DataType::U32.size_in_bytes();
@@ -1715,6 +1782,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             pendings: pendings.into_boxed_slice(),
             lookup_draft_len,
             lookup_deep,
+            depth_arm,
         };
 
         // Return results
@@ -2058,10 +2126,19 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         &self.submitter.lookup_stats
     }
 
+    /// Adaptive-depth statistics; `None` unless `UZU_SPEC_DEPTH_CONTROL` is on and a speculator with at least
+    /// two arms is loaded.
+    pub fn depth_stats(&self) -> Option<DepthStats> {
+        self.submitter.depth_controller.as_ref().map(DepthController::stats)
+    }
+
     pub async fn close(&mut self) -> Result<(), LanguageModelStreamError<B>> {
         let result = self.close_inner().await;
         if let Some(summary) = self.submitter.lookup_stats.summary() {
             eprintln!("[lookup] {summary}");
+        }
+        if let Some(controller) = self.submitter.depth_controller.as_ref() {
+            eprintln!("[spec-depth] {}", controller.summary());
         }
         result
     }

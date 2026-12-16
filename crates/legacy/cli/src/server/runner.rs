@@ -17,6 +17,7 @@ use uzu::{
 use uzu_engine::engine::{
     prompt_lookup_config::{PromptLookupConfig, prompt_lookup_config, set_prompt_lookup_config},
     sidecar_routing::{SidecarRoutingMode, set_sidecar_routing_mode, sidecar_routing_mode},
+    spec_depth_config::describe_spec_depth_control,
 };
 
 use crate::{
@@ -152,6 +153,7 @@ pub async fn run_server(
     // Logged only now: events emitted before log::init are dropped.
     tracing::info!(mode = effective_routing.as_str(), "sidecar prefill routing");
     tracing::info!("{}", lookup_config.describe());
+    tracing::info!("{}", describe_spec_depth_control());
     if let Some(warning) = &lookup_warning {
         tracing::warn!("{warning}");
     }

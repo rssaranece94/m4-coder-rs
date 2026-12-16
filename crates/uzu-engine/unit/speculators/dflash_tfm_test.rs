@@ -134,3 +134,50 @@ fn shape_bounds_fail_at_load_not_first_decode() {
     argmax.dflash_depth_override = Some(1);
     assert!(validate_shape_bounds(&argmax, 8, None).is_err());
 }
+
+fn argmax_shape(tree_budget: u32) -> DFlashTfmTreeShape {
+    DFlashTfmTreeShape {
+        tree_budget,
+        max_tree_depth: tree_budget,
+        dflash_depth_override: None,
+        construction_method: DFlashTfmTreeConstructionMethod::Argmax,
+    }
+}
+
+#[uzu_test]
+fn depth_budget_ladder_halves_down_from_full() {
+    use super::depth_budget_ladder;
+    // Ascending: [full/4, full/2, full].
+    assert_eq!(depth_budget_ladder(&argmax_shape(16), 16, None), vec![4, 8, 16]);
+    assert_eq!(depth_budget_ladder(&argmax_shape(8), 16, None), vec![2, 4, 8]);
+}
+
+#[uzu_test]
+fn depth_budget_ladder_dedupes_and_clamps() {
+    use super::depth_budget_ladder;
+    // full/4 = 0 clamps to 2, full/2 = 1 clamps to 2: they dedupe into a single level below full.
+    assert_eq!(depth_budget_ladder(&argmax_shape(4), 16, None), vec![2, 4]);
+    assert_eq!(depth_budget_ladder(&argmax_shape(2), 16, None), vec![2]);
+}
+
+#[uzu_test]
+fn depth_budget_ladder_drops_levels_the_shape_rejects() {
+    use super::depth_budget_ladder;
+    let weaver = DFlashTfmTreeShape {
+        tree_budget: 32,
+        max_tree_depth: 6,
+        dflash_depth_override: None,
+        construction_method: DFlashTfmTreeConstructionMethod::Weaver {
+            rounds: 6,
+            expand_per_round: 4,
+            expand_width: 4,
+            prune_sigma: None,
+        },
+    };
+    // Levels 8 and 16 keep depth 6 valid; the full level is always kept.
+    assert_eq!(depth_budget_ladder(&weaver, 16, Some(16)), vec![8, 16, 32]);
+    // An invalid full shape yields no ladder levels beyond the full budget itself.
+    let mut too_deep = weaver.clone();
+    too_deep.max_tree_depth = 40;
+    assert_eq!(depth_budget_ladder(&too_deep, 16, Some(16)), vec![32]);
+}

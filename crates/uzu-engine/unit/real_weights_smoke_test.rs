@@ -1753,6 +1753,22 @@ async fn gate7_decode(
     max_tokens: usize,
     sampling_method: crate::encodable_block::sampling::SamplingMethod,
 ) -> (Vec<u64>, shoji::traits::backend::chat_token::TokenStreamMetrics, f64) {
+    let (tokens, metrics, elapsed, _) = gate7_decode_with_depth(model, prompt_ids, max_tokens, sampling_method).await;
+    (tokens, metrics, elapsed)
+}
+
+/// [`gate7_decode`] plus the stream's adaptive-depth statistics (`None` unless `UZU_SPEC_DEPTH_CONTROL` is on).
+async fn gate7_decode_with_depth(
+    model: &crate::engine::language_model::LanguageModel<Metal>,
+    prompt_ids: &[u64],
+    max_tokens: usize,
+    sampling_method: crate::encodable_block::sampling::SamplingMethod,
+) -> (
+    Vec<u64>,
+    shoji::traits::backend::chat_token::TokenStreamMetrics,
+    f64,
+    Option<crate::speculators::depth_controller::DepthStats>,
+) {
     let mut state = model.create_empty_state(Some(4096), 42).expect("gate7 state");
     let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
         sampling_method,
@@ -1776,8 +1792,9 @@ async fn gate7_decode(
     }
     let elapsed = started.elapsed().as_secs_f64();
     let metrics = stream.metrics().clone();
+    let depth_stats = stream.depth_stats();
     stream.close().await.expect("gate7 close");
-    (tokens, metrics, elapsed)
+    (tokens, metrics, elapsed, depth_stats)
 }
 
 fn gate7_report(
@@ -1814,6 +1831,8 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
     }
     // Process-global setting: restored on every exit path, including a failed assert below.
     let _restore = PromptLookupRestore(crate::engine::prompt_lookup_config::prompt_lookup_config());
+    let _depth_restore = SpecDepthRestore(crate::engine::spec_depth_config::spec_depth_control_enabled());
+    crate::engine::spec_depth_config::set_spec_depth_control(false);
     let require_speedup = std::env::var("UZU_GATE7_REQUIRE_SPEEDUP").as_deref() == Ok("1");
 
     let copy_prompt = format!(
@@ -1930,6 +1949,26 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
             assert_eq!(tokens, &coding[0][0].1, "prompt lookup changed greedy output on the coding prompt");
         }
 
+        // Adaptive speculative depth (UZU_SPEC_DEPTH_CONTROL), lookup off, greedy: the output must equal the
+        // depth-off / lookup-off run's. Speed is only printed.
+        gate7_set_lookup(false);
+        crate::engine::spec_depth_config::set_spec_depth_control(true);
+        for (label, ids, baseline) in [("coding", &coding_ids, &coding[0][0].1), ("copy", &copy_ids, &copy_runs[0].1.0)]
+        {
+            let (tokens, metrics, secs, depth_stats) = gate7_decode_with_depth(&model, ids, MAX_TOKENS, greedy()).await;
+            let tok_per_s = tokens.len().saturating_sub(1) as f64 / secs;
+            eprintln!(
+                "[gate7] {label} greedy depth: {} tok in {secs:.3}s = {tok_per_s:.2} tok/s, passes={} tok/pass={:.2}",
+                tokens.len(),
+                metrics.num_decode_forward_passes,
+                metrics.num_tokens_returned as f64 / metrics.num_decode_forward_passes.max(1) as f64,
+            );
+            let depth_stats = depth_stats.expect("depth controller must exist with a DFlash speculator");
+            eprintln!("[gate7] {label} depth stats: {depth_stats:?}");
+            assert_eq!(&tokens, baseline, "depth control changed greedy output on the {label} prompt");
+        }
+        crate::engine::spec_depth_config::set_spec_depth_control(false);
+
         if require_speedup {
             assert!(
                 copy_on_tps >= copy_off_tps * 0.95,
@@ -1941,6 +1980,15 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
             );
         }
     });
+}
+
+/// Restores the process-global speculative-depth-control switch when dropped.
+struct SpecDepthRestore(bool);
+
+impl Drop for SpecDepthRestore {
+    fn drop(&mut self) {
+        crate::engine::spec_depth_config::set_spec_depth_control(self.0);
+    }
 }
 
 /// Restores the process-global deep-verify setting when dropped.
