@@ -96,6 +96,8 @@ pub struct AnePrefillTimings {
     pub total: std::time::Duration,
     pub ane: std::time::Duration,
     pub io: std::time::Duration,
+    /// CPU GQA attention (a part of `cpu()`).
+    pub attn: std::time::Duration,
 }
 
 impl AnePrefillTimings {
@@ -113,14 +115,15 @@ impl AnePrefillTimings {
         }
     }
 
-    /// `ane=…ms cpu=…ms io=…ms ane_share=…%`, appended to the `[ane] lfm3 prefill:` log line.
+    /// `ane=…ms cpu=…ms io=…ms ane_share=…% attn=…ms`, appended to the `[ane] lfm3 prefill:` log line.
     pub fn summary(&self) -> String {
         format!(
-            "ane={:.1}ms cpu={:.1}ms io={:.1}ms ane_share={:.0}%",
+            "ane={:.1}ms cpu={:.1}ms io={:.1}ms ane_share={:.0}% attn={:.1}ms",
             self.ane.as_secs_f64() * 1000.0,
             self.cpu().as_secs_f64() * 1000.0,
             self.io.as_secs_f64() * 1000.0,
             self.ane_share_percent(),
+            self.attn.as_secs_f64() * 1000.0,
         )
     }
 }
@@ -982,6 +985,199 @@ fn swiglu_repack(
     }
 }
 
+/// Channels per tile in the surface pack/unpack transposes (tokens per tile is 8).
+const IO_TILE_CH: usize = 32;
+const IO_TILE_T: usize = 8;
+
+/// Pack row-major `[active, channels]` f32 into channel-first `[channels, bucket]` f16 for channels
+/// `ch_base..ch_base + dst_blk.len() / bucket`, zeroing positions `active..bucket`. Element `(t, c)` becomes
+/// `f16::from_f32(src[t, c])`, or `f16::from_f32(src[t, c] * scales[t])` with scales: the same expression as
+/// `AneIoSurface::write_from_row_major_f32{,_token_scaled}`, so the result is bit-identical. Returns `false` if
+/// any packed value is not finite in FP16.
+fn pack_block(
+    src: &[f32],
+    channels: usize,
+    active: usize,
+    bucket: usize,
+    scales: Option<&[f32]>,
+    ch_base: usize,
+    dst_blk: &mut [f16],
+) -> bool {
+    let local_ch = dst_blk.len() / bucket;
+    let mut finite = true;
+    let mut tile = [[f16::ZERO; IO_TILE_T]; IO_TILE_CH];
+    for c0 in (0..local_ch).step_by(IO_TILE_CH) {
+        let cn = IO_TILE_CH.min(local_ch - c0);
+        for t0 in (0..active).step_by(IO_TILE_T) {
+            let tn = IO_TILE_T.min(active - t0);
+            for dt in 0..tn {
+                let t = t0 + dt;
+                let row = &src[t * channels + ch_base + c0..t * channels + ch_base + c0 + cn];
+                match scales {
+                    Some(scales) => {
+                        let s = scales[t];
+                        for (dc, &x) in row.iter().enumerate() {
+                            let h = f16::from_f32(x * s);
+                            finite &= h.is_finite();
+                            tile[dc][dt] = h;
+                        }
+                    },
+                    None => {
+                        for (dc, &x) in row.iter().enumerate() {
+                            let h = f16::from_f32(x);
+                            finite &= h.is_finite();
+                            tile[dc][dt] = h;
+                        }
+                    },
+                }
+            }
+            for dc in 0..cn {
+                let off = (c0 + dc) * bucket + t0;
+                dst_blk[off..off + tn].copy_from_slice(&tile[dc][..tn]);
+            }
+        }
+        for dc in 0..cn {
+            dst_blk[(c0 + dc) * bucket + active..(c0 + dc + 1) * bucket].fill(f16::ZERO);
+        }
+    }
+    finite
+}
+
+/// Unpack channel-first `[channels, bucket]` f16 into row-major rows `t_base..t_base + dst_blk.len() / channels`
+/// of `[active, channels]` f32. Element `(t, c)` becomes `src[c, t].to_f32()`, or `src[c, t].to_f32() * (1 / scales[t])`
+/// with scales: the same expression as `AneIoSurface::read_to_row_major_f32{,_token_scaled}` (bit-identical).
+/// Returns `false` if any value is not finite.
+fn unpack_block(
+    src: &[f16],
+    channels: usize,
+    bucket: usize,
+    scales: Option<&[f32]>,
+    t_base: usize,
+    dst_blk: &mut [f32],
+) -> bool {
+    let local_t = dst_blk.len() / channels;
+    let mut finite = true;
+    let mut tile = [[0.0f32; IO_TILE_CH]; IO_TILE_T];
+    for t0 in (0..local_t).step_by(IO_TILE_T) {
+        let tn = IO_TILE_T.min(local_t - t0);
+        let mut inv = [1.0f32; IO_TILE_T];
+        if let Some(scales) = scales {
+            for dt in 0..tn {
+                inv[dt] = 1.0f32 / scales[t_base + t0 + dt];
+            }
+        }
+        for c0 in (0..channels).step_by(IO_TILE_CH) {
+            let cn = IO_TILE_CH.min(channels - c0);
+            for dc in 0..cn {
+                let off = (c0 + dc) * bucket + t_base + t0;
+                let col = &src[off..off + tn];
+                if scales.is_some() {
+                    for (dt, &h) in col.iter().enumerate() {
+                        let v = h.to_f32() * inv[dt];
+                        finite &= v.is_finite();
+                        tile[dt][dc] = v;
+                    }
+                } else {
+                    for (dt, &h) in col.iter().enumerate() {
+                        let v = h.to_f32();
+                        finite &= v.is_finite();
+                        tile[dt][dc] = v;
+                    }
+                }
+            }
+            for dt in 0..tn {
+                let off = (t0 + dt) * channels + c0;
+                dst_blk[off..off + cn].copy_from_slice(&tile[dt][..cn]);
+            }
+        }
+    }
+    finite
+}
+
+/// Parallel, tiled replacement for `AneIoSurface::write_from_row_major_f32{,_token_scaled}` writing into the
+/// surface slice `dst` (bit-identical output; see `pack_block`). `pool = None` runs on the caller's thread.
+fn pack_channel_first(
+    pool: Option<&WorkerPool>,
+    src: &[f32],
+    channels: usize,
+    active: usize,
+    bucket: usize,
+    scales: Option<&[f32]>,
+    dst: &mut [f16],
+    stage: &'static str,
+) -> Result<(), AneError> {
+    if channels == 0 || bucket == 0 || active > bucket || src.len() < active * channels || dst.len() < channels * bucket
+    {
+        return Err(AneError::ShapeMismatch(format!(
+            "{stage}: channels={channels} active={active} bucket={bucket} src={} dst={}",
+            src.len(),
+            dst.len()
+        )));
+    }
+    if scales.is_some_and(|s| s.len() < active) {
+        return Err(AneError::ShapeMismatch(format!("{stage}: fewer token scales than {active} tokens")));
+    }
+    let dst = &mut dst[..channels * bucket];
+    let finite = match pool {
+        None => pack_block(src, channels, active, bucket, scales, 0, dst),
+        Some(pool) => {
+            let ch_per_worker = channels.div_ceil(POOL_WORKERS);
+            let all_finite = std::sync::atomic::AtomicBool::new(true);
+            pool.for_each_chunk_mut(dst, ch_per_worker * bucket, |w_idx, blk| {
+                if !pack_block(src, channels, active, bucket, scales, w_idx * ch_per_worker, blk) {
+                    all_finite.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            all_finite.load(std::sync::atomic::Ordering::Relaxed)
+        },
+    };
+    finite.then_some(()).ok_or(AneError::NonFinite {
+        stage,
+    })
+}
+
+/// Parallel, tiled replacement for `AneIoSurface::read_to_row_major_f32{,_token_scaled}` reading the surface
+/// slice `src` (bit-identical output; see `unpack_block`). `pool = None` runs on the caller's thread.
+fn unpack_channel_first(
+    pool: Option<&WorkerPool>,
+    src: &[f16],
+    channels: usize,
+    active: usize,
+    bucket: usize,
+    scales: Option<&[f32]>,
+    dst: &mut [f32],
+    stage: &'static str,
+) -> Result<(), AneError> {
+    if channels == 0 || bucket == 0 || active > bucket || dst.len() < active * channels || src.len() < channels * bucket
+    {
+        return Err(AneError::ShapeMismatch(format!(
+            "{stage}: channels={channels} active={active} bucket={bucket} src={} dst={}",
+            src.len(),
+            dst.len()
+        )));
+    }
+    if scales.is_some_and(|s| s.len() < active) {
+        return Err(AneError::ShapeMismatch(format!("{stage}: fewer token scales than {active} tokens")));
+    }
+    let dst = &mut dst[..active * channels];
+    let finite = match pool {
+        None => unpack_block(src, channels, bucket, scales, 0, dst),
+        Some(pool) => {
+            let rows_per_worker = active.div_ceil(POOL_WORKERS);
+            let all_finite = std::sync::atomic::AtomicBool::new(true);
+            pool.for_each_chunk_mut(dst, rows_per_worker * channels, |w_idx, blk| {
+                if !unpack_block(src, channels, bucket, scales, w_idx * rows_per_worker, blk) {
+                    all_finite.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            all_finite.load(std::sync::atomic::Ordering::Relaxed)
+        },
+    };
+    finite.then_some(()).ok_or(AneError::NonFinite {
+        stage,
+    })
+}
+
 /// Validates cross-layer shape invariants the prefill loop relies on (strides, surface reuse, norm widths),
 /// before any ANE work. Pure; cheap.
 pub(crate) fn validate_coprocessor_shapes(
@@ -1190,6 +1386,7 @@ impl AneLfm3Coprocessor {
         let prefill_started = std::time::Instant::now();
         let mut ane_time = std::time::Duration::ZERO;
         let mut io_time = std::time::Duration::ZERO;
+        let mut attn_time = std::time::Duration::ZERO;
         let mut hidden = embeddings.to_vec();
         let seq = seq_len as usize;
         round_bf16_slice(&mut hidden);
@@ -1332,6 +1529,8 @@ impl AneLfm3Coprocessor {
                 None => (&x_surf_512, &y_model_512, &y_3d_512, &y_up_512, &y_gt_512, y_qkvg_512.as_ref()),
             };
 
+            // Surface copies run on the pool for chunks large enough to amortise the dispatch (bit-identical either way).
+            let io_pool = (chunk_len >= 64).then_some(&self.pool);
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let x_slice = &mut hidden[chunk_start * d..(chunk_start + chunk_len) * d];
 
@@ -1346,8 +1545,19 @@ impl AneLfm3Coprocessor {
                 }
                 round_bf16_slice(&mut chunk_normed[..chunk_len * d]);
                 timed(&mut io_time, || {
-                    x_surf.write_from_row_major_f32(&chunk_normed[..chunk_len * d], d, chunk_len, bucket_sz)
-                })?;
+                    x_surf.write_f16(|dst| {
+                        pack_channel_first(
+                            io_pool,
+                            &chunk_normed[..chunk_len * d],
+                            d,
+                            chunk_len,
+                            bucket_sz,
+                            None,
+                            dst,
+                            "fp16 pack",
+                        )
+                    })
+                })??;
 
                 // 2. Mixer forward (projections on ANE!)
                 match &layer.mixer {
@@ -1370,8 +1580,19 @@ impl AneLfm3Coprocessor {
                         })?;
                         let proj_len = chunk_len * 3 * d;
                         timed(&mut io_time, || {
-                            y_3d_surf.read_to_row_major_f32(&mut chunk_proj[..proj_len], 3 * d, chunk_len, bucket_sz)
-                        })?;
+                            y_3d_surf.read_f16(|src| {
+                                unpack_channel_first(
+                                    io_pool,
+                                    src,
+                                    3 * d,
+                                    chunk_len,
+                                    bucket_sz,
+                                    None,
+                                    &mut chunk_proj[..proj_len],
+                                    "ane output read",
+                                )
+                            })
+                        })??;
                         round_bf16_slice(&mut chunk_proj[..proj_len]);
 
                         let ring = &mut conv_rings[layer_idx];
@@ -1430,14 +1651,19 @@ impl AneLfm3Coprocessor {
                         out_proj_token_scales(&chunk_attn_out, d, chunk_len, &mut token_scales)?;
                         round_bf16_slice(&mut chunk_attn_out[..chunk_len * d]);
                         timed(&mut io_time, || {
-                            x_surf.write_from_row_major_f32_token_scaled(
-                                &chunk_attn_out[..chunk_len * d],
-                                d,
-                                chunk_len,
-                                bucket_sz,
-                                &token_scales[..chunk_len],
-                            )
-                        })?;
+                            x_surf.write_f16(|dst| {
+                                pack_channel_first(
+                                    io_pool,
+                                    &chunk_attn_out[..chunk_len * d],
+                                    d,
+                                    chunk_len,
+                                    bucket_sz,
+                                    Some(&token_scales[..chunk_len]),
+                                    dst,
+                                    "fp16 pack (token scaled)",
+                                )
+                            })
+                        })??;
                         timed(&mut ane_time, || {
                             self.templates.eval_linear_1x1(
                                 self.model_dim,
@@ -1449,14 +1675,19 @@ impl AneLfm3Coprocessor {
                             )
                         })?;
                         timed(&mut io_time, || {
-                            y_model_surf.read_to_row_major_f32_token_scaled(
-                                &mut chunk_out_proj[..chunk_len * d],
-                                d,
-                                chunk_len,
-                                bucket_sz,
-                                &token_scales[..chunk_len],
-                            )
-                        })?;
+                            y_model_surf.read_f16(|src| {
+                                unpack_channel_first(
+                                    io_pool,
+                                    src,
+                                    d,
+                                    chunk_len,
+                                    bucket_sz,
+                                    Some(&token_scales[..chunk_len]),
+                                    &mut chunk_out_proj[..chunk_len * d],
+                                    "ane output read (token scaled)",
+                                )
+                            })
+                        })??;
                     },
                     AneLfm3MixerWeights::Attention {
                         qkvg_proj_w,
@@ -1490,13 +1721,19 @@ impl AneLfm3Coprocessor {
                         })?;
                         let proj_len = chunk_len * total_qkvg as usize;
                         timed(&mut io_time, || {
-                            qkvg_out_ref.read_to_row_major_f32(
-                                &mut chunk_proj[..proj_len],
-                                total_qkvg as usize,
-                                chunk_len,
-                                bucket_sz,
-                            )
-                        })?;
+                            qkvg_out_ref.read_f16(|src| {
+                                unpack_channel_first(
+                                    io_pool,
+                                    src,
+                                    total_qkvg as usize,
+                                    chunk_len,
+                                    bucket_sz,
+                                    None,
+                                    &mut chunk_proj[..proj_len],
+                                    "ane output read",
+                                )
+                            })
+                        })??;
                         round_bf16_slice(&mut chunk_proj[..proj_len]);
 
                         let gqa_ratio = nh / nkv;
@@ -1568,6 +1805,7 @@ impl AneLfm3Coprocessor {
                             total_qkvg: total_qkvg_sz,
                             sliding_window: *sliding_window,
                         };
+                        let attn_started = std::time::Instant::now();
                         match attention_backend() {
                             AttentionBackend::Accelerate => {
                                 run_attention_accelerate(&self.pool, &attn, &mut chunk_attn_out[..chunk_len * q_dim])?
@@ -1579,18 +1817,24 @@ impl AneLfm3Coprocessor {
                                 &mut chunk_attn_out[..chunk_len * q_dim],
                             ),
                         }
+                        attn_time += attn_started.elapsed();
 
                         out_proj_token_scales(&chunk_attn_out, d, chunk_len, &mut token_scales)?;
                         round_bf16_slice(&mut chunk_attn_out[..chunk_len * d]);
                         timed(&mut io_time, || {
-                            x_surf.write_from_row_major_f32_token_scaled(
-                                &chunk_attn_out[..chunk_len * d],
-                                d,
-                                chunk_len,
-                                bucket_sz,
-                                &token_scales[..chunk_len],
-                            )
-                        })?;
+                            x_surf.write_f16(|dst| {
+                                pack_channel_first(
+                                    io_pool,
+                                    &chunk_attn_out[..chunk_len * d],
+                                    d,
+                                    chunk_len,
+                                    bucket_sz,
+                                    Some(&token_scales[..chunk_len]),
+                                    dst,
+                                    "fp16 pack (token scaled)",
+                                )
+                            })
+                        })??;
                         timed(&mut ane_time, || {
                             self.templates.eval_linear_1x1(
                                 self.model_dim,
@@ -1602,14 +1846,19 @@ impl AneLfm3Coprocessor {
                             )
                         })?;
                         timed(&mut io_time, || {
-                            y_model_surf.read_to_row_major_f32_token_scaled(
-                                &mut chunk_out_proj[..chunk_len * d],
-                                d,
-                                chunk_len,
-                                bucket_sz,
-                                &token_scales[..chunk_len],
-                            )
-                        })?;
+                            y_model_surf.read_f16(|src| {
+                                unpack_channel_first(
+                                    io_pool,
+                                    src,
+                                    d,
+                                    chunk_len,
+                                    bucket_sz,
+                                    Some(&token_scales[..chunk_len]),
+                                    &mut chunk_out_proj[..chunk_len * d],
+                                    "ane output read (token scaled)",
+                                )
+                            })
+                        })??;
                     },
                 }
 
@@ -1646,8 +1895,19 @@ impl AneLfm3Coprocessor {
                 }
                 round_bf16_slice(&mut chunk_normed[..chunk_len * d]);
                 timed(&mut io_time, || {
-                    x_surf.write_from_row_major_f32(&chunk_normed[..chunk_len * d], d, chunk_len, bucket_sz)
-                })?;
+                    x_surf.write_f16(|dst| {
+                        pack_channel_first(
+                            io_pool,
+                            &chunk_normed[..chunk_len * d],
+                            d,
+                            chunk_len,
+                            bucket_sz,
+                            None,
+                            dst,
+                            "fp16 pack",
+                        )
+                    })
+                })??;
                 timed(&mut ane_time, || {
                     self.templates.eval_linear_1x1(
                         self.model_dim,
@@ -1712,14 +1972,19 @@ impl AneLfm3Coprocessor {
                 })?;
 
                 timed(&mut io_time, || {
-                    y_model_surf.read_to_row_major_f32_token_scaled(
-                        &mut chunk_out_proj[..chunk_len * d],
-                        d,
-                        chunk_len,
-                        bucket_sz,
-                        &token_scales[..chunk_len],
-                    )
-                })?;
+                    y_model_surf.read_f16(|src| {
+                        unpack_channel_first(
+                            io_pool,
+                            src,
+                            d,
+                            chunk_len,
+                            bucket_sz,
+                            Some(&token_scales[..chunk_len]),
+                            &mut chunk_out_proj[..chunk_len * d],
+                            "ane output read (token scaled)",
+                        )
+                    })
+                })??;
                 round_bf16_slice(&mut chunk_out_proj[..chunk_len * d]);
                 if let Some(post_norm) = &layer.mlp_post_norm {
                     for t in 0..chunk_len {
@@ -1764,6 +2029,7 @@ impl AneLfm3Coprocessor {
                 total: prefill_started.elapsed(),
                 ane: ane_time,
                 io: io_time,
+                attn: attn_time,
             },
         })
     }

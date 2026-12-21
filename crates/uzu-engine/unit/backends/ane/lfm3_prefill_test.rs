@@ -437,16 +437,18 @@ fn prefill_timings_accumulate_and_format() {
         total: ms(100),
         ane: ms(30),
         io: ms(10),
+        attn: ms(25),
     };
     assert_eq!(timings.cpu(), ms(60));
     assert!((timings.ane_share_percent() - 30.0).abs() < 1e-9);
-    assert_eq!(timings.summary(), "ane=30.0ms cpu=60.0ms io=10.0ms ane_share=30%");
+    assert_eq!(timings.summary(), "ane=30.0ms cpu=60.0ms io=10.0ms ane_share=30% attn=25.0ms");
 
     // `ane + io` can never push the derived CPU share below zero, and an empty prefill has no share.
     let skewed = AnePrefillTimings {
         total: ms(10),
         ane: ms(8),
         io: ms(5),
+        attn: ms(0),
     };
     assert_eq!(skewed.cpu(), Duration::ZERO);
     assert_eq!(AnePrefillTimings::default().ane_share_percent(), 0.0);
@@ -698,4 +700,222 @@ fn accelerate_attention_speed_report() {
         scalar.as_secs_f64() / accelerate.as_secs_f64(),
         attn_max_rel_err(&reference, &fast)
     );
+}
+
+// ---- parallel surface pack/unpack (must be bit-identical to the AneIoSurface methods) ----------------
+
+fn f16_bits(v: &[f16]) -> Vec<u16> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// (channels, active, bucket): LFM3 widths (2048 hidden, 3088 qkvg, 6144 conv in_proj) at full and partial buckets,
+/// plus odd shapes that exercise every tile tail.
+const IO_SHAPES: [(usize, usize, usize); 10] = [
+    (2048, 512, 512),
+    (3088, 512, 512),
+    (6144, 512, 512),
+    (3088, 256, 256),
+    (6144, 100, 256),
+    (2048, 37, 64),
+    (2048, 64, 64),
+    (33, 9, 64),
+    (5, 3, 8),
+    (40, 0, 64),
+];
+
+#[uzu_test]
+fn parallel_pack_matches_surface_write_bit_for_bit() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    for (channels, active, bucket) in IO_SHAPES {
+        let mut seed = (channels * 31 + active) as u64;
+        // Values up to ~200 with token scales up to ~50 reach the FP16 range without saturating.
+        let src: Vec<f32> = rand_vec(active * channels, &mut seed).into_iter().map(|x| x * 100.0).collect();
+        let scales: Vec<f32> = (0..active).map(|t| 0.25 + (t % 13) as f32 * 3.5).collect();
+        for scaled in [false, true] {
+            let surface = AneIoSurface::new_fp16_channel_first(channels, bucket).unwrap();
+            // Garbage first, so the padding must really be zeroed by both paths.
+            surface.write_f16(|d| d.fill(f16::from_f32(-7.0))).unwrap();
+            if scaled {
+                surface.write_from_row_major_f32_token_scaled(&src, channels, active, bucket, &scales).unwrap();
+            } else {
+                surface.write_from_row_major_f32(&src, channels, active, bucket).unwrap();
+            }
+            let expected = surface.read_f16(|d| f16_bits(&d[..channels * bucket])).unwrap();
+            for use_pool in [false, true] {
+                let mut dst = vec![f16::from_f32(-7.0); channels * bucket];
+                pack_channel_first(
+                    use_pool.then_some(&pool),
+                    &src,
+                    channels,
+                    active,
+                    bucket,
+                    scaled.then_some(&scales[..]),
+                    &mut dst,
+                    "test",
+                )
+                .unwrap();
+                assert_eq!(
+                    f16_bits(&dst),
+                    expected,
+                    "pack channels={channels} active={active} bucket={bucket} scaled={scaled} pool={use_pool}"
+                );
+            }
+        }
+    }
+}
+
+#[uzu_test]
+fn parallel_unpack_matches_surface_read_bit_for_bit() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    for (channels, active, bucket) in IO_SHAPES {
+        let mut seed = (channels * 17 + active) as u64;
+        let raw: Vec<f16> =
+            rand_vec(channels * bucket, &mut seed).into_iter().map(|x| f16::from_f32(x * 300.0)).collect();
+        let scales: Vec<f32> = (0..active).map(|t| 0.25 + (t % 11) as f32 * 7.0).collect();
+        let surface = AneIoSurface::new_fp16_channel_first(channels, bucket).unwrap();
+        surface.write_f16(|d| d[..raw.len()].copy_from_slice(&raw)).unwrap();
+        for scaled in [false, true] {
+            let mut expected = vec![0.0f32; active * channels];
+            if scaled {
+                surface.read_to_row_major_f32_token_scaled(&mut expected, channels, active, bucket, &scales).unwrap();
+            } else {
+                surface.read_to_row_major_f32(&mut expected, channels, active, bucket).unwrap();
+            }
+            for use_pool in [false, true] {
+                let mut dst = vec![f32::NAN; active * channels];
+                unpack_channel_first(
+                    use_pool.then_some(&pool),
+                    &raw,
+                    channels,
+                    active,
+                    bucket,
+                    scaled.then_some(&scales[..]),
+                    &mut dst,
+                    "test",
+                )
+                .unwrap();
+                assert_eq!(
+                    bits(&dst),
+                    bits(&expected),
+                    "unpack channels={channels} active={active} bucket={bucket} scaled={scaled} pool={use_pool}"
+                );
+            }
+        }
+    }
+}
+
+#[uzu_test]
+fn parallel_pack_and_unpack_reject_non_finite_and_bad_shapes() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    let (channels, active, bucket) = (64usize, 70usize, 128usize);
+    for use_pool in [false, true] {
+        let p = use_pool.then_some(&pool);
+        // 1e6 saturates FP16 (max 65504); so does a finite value pushed over by its token scale.
+        let mut src = vec![1.0f32; active * channels];
+        src[69 * channels + 63] = 1e6;
+        let mut dst = vec![f16::ZERO; channels * bucket];
+        let err = pack_channel_first(p, &src, channels, active, bucket, None, &mut dst, "fp16 pack").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AneError::NonFinite {
+                    stage: "fp16 pack"
+                }
+            ),
+            "{err}"
+        );
+        src[69 * channels + 63] = 1000.0;
+        let scales = vec![100.0f32; active];
+        let err = pack_channel_first(p, &src, channels, active, bucket, Some(&scales), &mut dst, "s").unwrap_err();
+        assert!(matches!(err, AneError::NonFinite { .. }), "{err}");
+
+        let mut raw = vec![f16::ONE; channels * bucket];
+        raw[5 * bucket + 3] = f16::NAN;
+        let mut out = vec![0.0f32; active * channels];
+        let err = unpack_channel_first(p, &raw, channels, active, bucket, None, &mut out, "read").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AneError::NonFinite {
+                    stage: "read"
+                }
+            ),
+            "{err}"
+        );
+        // A NaN in the padding (t >= active) is never read.
+        raw[5 * bucket + 3] = f16::ONE;
+        raw[5 * bucket + 100] = f16::NAN;
+        unpack_channel_first(p, &raw, channels, active, bucket, None, &mut out, "read").unwrap();
+
+        for (a, b) in [(129usize, 128usize), (0, 0)] {
+            let err = pack_channel_first(p, &src, channels, a, b, None, &mut dst, "shape").unwrap_err();
+            assert!(matches!(err, AneError::ShapeMismatch(_)), "{err}");
+            let err = unpack_channel_first(p, &raw, channels, a, b, None, &mut out, "shape").unwrap_err();
+            assert!(matches!(err, AneError::ShapeMismatch(_)), "{err}");
+        }
+        let err = pack_channel_first(p, &src, channels, active, bucket, Some(&scales[..3]), &mut dst, "s").unwrap_err();
+        assert!(matches!(err, AneError::ShapeMismatch(_)), "{err}");
+    }
+}
+
+/// Reports old (AneIoSurface methods) vs new (pooled, tiled) copy time for one full 512-token bucket (no assertion
+/// on speed; run with --nocapture to see it).
+#[uzu_test]
+fn parallel_io_speed_report() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    let bucket = 512usize;
+    for channels in [2048usize, 3088, 6144] {
+        let mut seed = channels as u64;
+        let src: Vec<f32> = rand_vec(bucket * channels, &mut seed);
+        let scales = vec![1.5f32; bucket];
+        let surface = AneIoSurface::new_fp16_channel_first(channels, bucket).unwrap();
+        let mut rows = vec![0.0f32; bucket * channels];
+        let reps = 20;
+        let time = |f: &mut dyn FnMut()| {
+            f();
+            let started = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            started.elapsed().as_secs_f64() * 1e3 / reps as f64
+        };
+        let old_w = time(&mut || surface.write_from_row_major_f32(&src, channels, bucket, bucket).unwrap());
+        let new_w = time(&mut || {
+            surface
+                .write_f16(|d| pack_channel_first(Some(&pool), &src, channels, bucket, bucket, None, d, "w"))
+                .unwrap()
+                .unwrap()
+        });
+        let old_ws = time(&mut || {
+            surface.write_from_row_major_f32_token_scaled(&src, channels, bucket, bucket, &scales).unwrap()
+        });
+        let new_ws = time(&mut || {
+            surface
+                .write_f16(|d| pack_channel_first(Some(&pool), &src, channels, bucket, bucket, Some(&scales), d, "w"))
+                .unwrap()
+                .unwrap()
+        });
+        let old_r = time(&mut || surface.read_to_row_major_f32(&mut rows, channels, bucket, bucket).unwrap());
+        let new_r = time(&mut || {
+            surface
+                .read_f16(|s| unpack_channel_first(Some(&pool), s, channels, bucket, bucket, None, &mut rows, "r"))
+                .unwrap()
+                .unwrap()
+        });
+        let old_rs = time(&mut || {
+            surface.read_to_row_major_f32_token_scaled(&mut rows, channels, bucket, bucket, &scales).unwrap()
+        });
+        let new_rs = time(&mut || {
+            surface
+                .read_f16(|s| {
+                    unpack_channel_first(Some(&pool), s, channels, bucket, bucket, Some(&scales), &mut rows, "r")
+                })
+                .unwrap()
+                .unwrap()
+        });
+        eprintln!(
+            "[ane-io] channels={channels} bucket={bucket} ms old->new: write {old_w:.2}->{new_w:.2}, write_scaled \
+             {old_ws:.2}->{new_ws:.2}, read {old_r:.2}->{new_r:.2}, read_scaled {old_rs:.2}->{new_rs:.2}"
+        );
+    }
 }
