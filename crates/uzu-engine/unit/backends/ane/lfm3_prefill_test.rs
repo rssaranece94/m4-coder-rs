@@ -919,3 +919,342 @@ fn parallel_io_speed_report() {
         );
     }
 }
+
+// ---- parallel per-token CPU work (must be bit-identical to the former inline loops) --------------------
+// Each `ref_*` below is the loop it replaced, copied verbatim from `prefill_embeddings_inner` before the change.
+
+fn same_bits(
+    a: &[f32],
+    b: &[f32],
+    what: &str,
+) {
+    assert_eq!(bits(a), bits(b), "{what}");
+}
+
+fn cpu_cases() -> [(usize, usize); 6] {
+    // (d, chunk_len): LFM3 hidden at a full bucket, an odd tail, a pool-sized chunk, and a small odd geometry.
+    // Plus a width that is not a multiple of 8 (SIMD remainder paths) and chunks with fewer blocks than workers.
+    [(2048, 512), (2048, 37), (2048, 64), (24, 70), (27, 66), (2048, 3)]
+}
+
+#[uzu_test]
+fn silu_table_matches_direct_expression_for_every_f16() {
+    let table = silu_table();
+    assert_eq!(table.len(), 1 << 16);
+    for b in 0..=u16::MAX {
+        let g = round_bf16_fast(f16::from_bits(b).to_f32());
+        let direct = g / (1.0f32 + (-g).exp());
+        let got = table[b as usize];
+        assert!(got.to_bits() == direct.to_bits() || (got.is_nan() && direct.is_nan()), "bits {b:#06x}");
+    }
+}
+
+#[uzu_test]
+fn swiglu_block_matches_direct_expression() {
+    let (hd_mlp, bucket, chunk_len) = (40usize, 64usize, 37usize);
+    let mut seed = 5u64;
+    let mut gt: Vec<f16> = rand_vec(hd_mlp * bucket, &mut seed).into_iter().map(|x| f16::from_f32(x * 6.0)).collect();
+    let up: Vec<f16> = rand_vec(hd_mlp * bucket, &mut seed).into_iter().map(|x| f16::from_f32(x * 3.0)).collect();
+    // Extremes of the gate: largest finite, smallest subnormal, signed zero.
+    gt[0] = f16::MAX;
+    gt[1] = f16::MIN;
+    gt[2] = f16::from_bits(1);
+    gt[3] = f16::NEG_ZERO;
+    let mut scratch = vec![0.0f32; hd_mlp * chunk_len];
+    let mut tok_max = [0.0f32; MAX_BUCKET];
+    assert!(swiglu_block(&gt, &up, bucket, chunk_len, 0, &mut scratch, &mut tok_max));
+    let mut want_max = [0.0f32; MAX_BUCKET];
+    for ch in 0..hd_mlp {
+        for t in 0..chunk_len {
+            let idx = ch * bucket + t;
+            let g = round_bf16_fast(gt[idx].to_f32());
+            let u = round_bf16_fast(up[idx].to_f32());
+            let prod = round_bf16_fast(u * (g / (1.0f32 + (-g).exp())));
+            assert_eq!(scratch[ch * chunk_len + t].to_bits(), prod.to_bits(), "ch={ch} t={t}");
+            want_max[t] = want_max[t].max(prod.abs());
+        }
+    }
+    assert_eq!(bits(&tok_max), bits(&want_max));
+}
+
+#[uzu_test]
+fn parallel_norm_scale_and_residual_match_former_loops() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    for (d, chunk_len) in cpu_cases() {
+        let mut seed = (d + chunk_len) as u64;
+        let x: Vec<f32> = rand_vec(chunk_len * d, &mut seed).into_iter().map(|v| v * 3.0).collect();
+        let weight = rand_vec(d, &mut seed);
+        let post = rand_vec(d, &mut seed);
+        let delta = rand_vec(chunk_len * d, &mut seed);
+        let eps = 1e-5f32;
+        for use_pool in [false, true] {
+            let p = use_pool.then_some(&pool);
+            let what = format!("d={d} chunk={chunk_len} pool={use_pool}");
+
+            // Pre-norm.
+            let mut want = vec![0.0f32; chunk_len * d];
+            for t in 0..chunk_len {
+                rms_norm_in_place(&x[t * d..(t + 1) * d], &weight, eps, &mut want[t * d..(t + 1) * d]);
+            }
+            round_bf16_slice(&mut want[..chunk_len * d]);
+            let mut got = vec![f32::NAN; chunk_len * d];
+            norm_rows_rounded(p, &x, &weight, eps, &mut got, d).unwrap();
+            same_bits(&want, &got, &format!("norm {what}"));
+
+            // Token scales + rounding.
+            let mut want_rows = delta.iter().map(|v| v * 40.0).collect::<Vec<f32>>();
+            let mut want_scales = vec![0.0f32; chunk_len];
+            out_proj_token_scales(&want_rows, d, chunk_len, &mut want_scales).unwrap();
+            round_bf16_slice(&mut want_rows[..chunk_len * d]);
+            let mut got_rows = delta.iter().map(|v| v * 40.0).collect::<Vec<f32>>();
+            let mut got_scales = vec![f32::NAN; chunk_len];
+            token_scales_then_round(p, &mut got_rows, d, &mut got_scales).unwrap();
+            same_bits(&want_rows, &got_rows, &format!("scaled rows {what}"));
+            same_bits(&want_scales, &got_scales, &format!("scales {what}"));
+
+            // Residual add, with and without the sandwich post-norm.
+            for post_norm in [None, Some(&post[..])] {
+                let (mut wx, mut wd, mut ws) = (x.clone(), delta.clone(), vec![0.0f32; chunk_len * d]);
+                round_bf16_slice(&mut wd[..chunk_len * d]);
+                if let Some(post_norm) = post_norm {
+                    for t in 0..chunk_len {
+                        rms_norm_in_place(&wd[t * d..(t + 1) * d], post_norm, eps, &mut ws[t * d..(t + 1) * d]);
+                    }
+                    round_bf16_slice(&mut ws[..chunk_len * d]);
+                    for (h, &dl) in wx.iter_mut().zip(ws[..chunk_len * d].iter()) {
+                        *h += dl;
+                    }
+                } else {
+                    for (h, &dl) in wx.iter_mut().zip(wd[..chunk_len * d].iter()) {
+                        *h += dl;
+                    }
+                }
+                round_bf16_slice(&mut wx);
+                let (mut gx, mut gd, mut gs) = (x.clone(), delta.clone(), vec![0.0f32; chunk_len * d]);
+                residual_add_rows(p, &mut gx, &mut gd, &mut gs, post_norm, eps, d).unwrap();
+                same_bits(&wx, &gx, &format!("residual x post={} {what}", post_norm.is_some()));
+                same_bits(&wd, &gd, &format!("residual delta {what}"));
+            }
+        }
+    }
+}
+
+#[uzu_test]
+fn parallel_token_scales_reject_non_finite() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    let (d, chunk_len) = (16usize, 70usize);
+    for use_pool in [false, true] {
+        let mut rows = vec![1.0f32; chunk_len * d];
+        rows[69 * d + 3] = f32::NAN;
+        let mut scales = vec![0.0f32; chunk_len];
+        let err = token_scales_then_round(use_pool.then_some(&pool), &mut rows, d, &mut scales).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AneError::NonFinite {
+                    stage: "mixer output before out_proj"
+                }
+            ),
+            "{err}"
+        );
+    }
+}
+
+#[uzu_test]
+fn parallel_short_conv_matches_former_loops() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    let ksz = 3usize;
+    let hist_len = ksz - 1;
+    for (d, chunk_len) in cpu_cases() {
+        let mut seed = (d * 3 + chunk_len) as u64;
+        let chunk_proj = rand_vec(chunk_len * 3 * d, &mut seed);
+        let conv_weights = rand_vec(ksz * d, &mut seed);
+        let ring = rand_vec(hist_len * d, &mut seed);
+
+        let mut want_in = vec![0.0f32; (hist_len + chunk_len) * d];
+        want_in[..hist_len * d].copy_from_slice(&ring);
+        for t in 0..chunk_len {
+            let row = &chunk_proj[t * 3 * d..(t + 1) * 3 * d];
+            let dst = &mut want_in[(hist_len + t) * d..(hist_len + t + 1) * d];
+            let (pre_gate, x_in) = (&row[..d], &row[2 * d..3 * d]);
+            for ch in 0..d {
+                dst[ch] = round_bf16_fast(x_in[ch] * pre_gate[ch]);
+            }
+        }
+        let mut want_out = vec![0.0f32; chunk_len * d];
+        for t in 0..chunk_len {
+            let row = &chunk_proj[t * 3 * d..(t + 1) * 3 * d];
+            let post_gate = &row[d..2 * d];
+            let out_row = &mut want_out[t * d..(t + 1) * d];
+            out_row.fill(0.0);
+            for tap in 0..ksz {
+                let w_tap = &conv_weights[tap * d..(tap + 1) * d];
+                let in_tap = &want_in[(t + tap) * d..(t + tap + 1) * d];
+                let mut co = out_row.chunks_exact_mut(8);
+                let mut cw = w_tap.chunks_exact(8);
+                let mut ci = in_tap.chunks_exact(8);
+                for ((o, w), x) in (&mut co).zip(&mut cw).zip(&mut ci) {
+                    for i in 0..8 {
+                        o[i] += w[i] * x[i];
+                    }
+                }
+                for ((o, &w), &x) in co.into_remainder().iter_mut().zip(cw.remainder()).zip(ci.remainder()) {
+                    *o += w * x;
+                }
+            }
+            for ch in 0..d {
+                out_row[ch] = round_bf16_fast(out_row[ch] * post_gate[ch]);
+            }
+        }
+
+        for use_pool in [false, true] {
+            let p = use_pool.then_some(&pool);
+            let mut got_in = vec![f32::NAN; (hist_len + chunk_len) * d];
+            got_in[..hist_len * d].copy_from_slice(&ring);
+            conv_gate_inputs(p, &chunk_proj, &mut got_in[hist_len * d..], d).unwrap();
+            same_bits(&want_in, &got_in, &format!("conv inputs d={d} chunk={chunk_len} pool={use_pool}"));
+            let mut got_out = vec![f32::NAN; chunk_len * d];
+            conv_outputs(p, &chunk_proj, &got_in, &conv_weights, ksz, &mut got_out, d).unwrap();
+            same_bits(&want_out, &got_out, &format!("conv outputs d={d} chunk={chunk_len} pool={use_pool}"));
+        }
+    }
+}
+
+#[uzu_test]
+fn parallel_attention_prep_matches_former_loop() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    // (nh, nkv, hd, rope_dim, chunk_len, prev_len): LFM3 geometry plus a small one with partial RoPE.
+    for (nh, nkv, hd, rope_dim, chunk_len, prev_len) in [
+        (16usize, 4usize, 128usize, 128usize, 512usize, 1024usize),
+        (16, 4, 128, 128, 37, 4096),
+        (4, 2, 16, 8, 70, 3),
+        (2, 1, 12, 6, 2, 5),
+    ] {
+        let (q_dim, kv_dim, half) = (nh * hd, nkv * hd, rope_dim / 2);
+        let total_qkvg = q_dim + 2 * kv_dim + nh;
+        let row_stride = total_qkvg;
+        let mut seed = (chunk_len + prev_len) as u64;
+        let chunk_proj = rand_vec(chunk_len * total_qkvg, &mut seed);
+        let q_norm = rand_vec(hd, &mut seed);
+        let k_norm = rand_vec(hd, &mut seed);
+        let eps = 1e-5f32;
+        let freqs: Vec<f32> = (0..half).map(|i| 1.0f32 / 1_000_000f32.powf((2 * i) as f32 / rope_dim as f32)).collect();
+        let chunk_start = prev_len;
+        let seq = prev_len + chunk_len;
+        let k_prev = rand_vec(prev_len * kv_dim, &mut seed);
+        let v_prev = rand_vec(prev_len * kv_dim, &mut seed);
+
+        // Former loop.
+        let (mut cos_table, mut sin_table) = (vec![0.0f32; chunk_len * half], vec![0.0f32; chunk_len * half]);
+        for t in 0..chunk_len {
+            let pos_f = (prev_len + t) as f32;
+            for (i, &freq) in freqs.iter().enumerate() {
+                let (s, c) = (pos_f * freq).sin_cos();
+                sin_table[t * half + i] = s;
+                cos_table[t * half + i] = c;
+            }
+        }
+        let mut want_rows = vec![bf16::ZERO; seq * row_stride];
+        let mut want_q = vec![0.0f32; chunk_len * q_dim];
+        let (mut want_k, mut want_v) = (k_prev.clone(), v_prev.clone());
+        for t in 0..chunk_len {
+            let row = &chunk_proj[t * total_qkvg..(t + 1) * total_qkvg];
+            let dst_base = (chunk_start + t) * row_stride;
+            for (dst, &src) in want_rows[dst_base..dst_base + row_stride].iter_mut().zip(row) {
+                *dst = bf16::from_f32(src);
+            }
+            let cos_row = &cos_table[t * half..(t + 1) * half];
+            let sin_row = &sin_table[t * half..(t + 1) * half];
+            for h in 0..nh {
+                let dst = &mut want_q[t * q_dim + h * hd..t * q_dim + (h + 1) * hd];
+                rms_norm_in_place(&row[h * hd..(h + 1) * hd], &q_norm, eps, dst);
+                apply_rope_with_tables(dst, cos_row, sin_row, half);
+            }
+            let k_start = want_k.len();
+            want_k.resize(k_start + kv_dim, 0.0);
+            for h in 0..nkv {
+                let dst = &mut want_k[k_start + h * hd..k_start + (h + 1) * hd];
+                rms_norm_in_place(&row[q_dim + h * hd..q_dim + (h + 1) * hd], &k_norm, eps, dst);
+                apply_rope_with_tables(dst, cos_row, sin_row, half);
+            }
+            want_v.extend_from_slice(&row[q_dim + kv_dim..q_dim + 2 * kv_dim]);
+        }
+
+        for use_pool in [false, true] {
+            let p = use_pool.then_some(&pool);
+            let what = format!("nh={nh} chunk={chunk_len} prev={prev_len} pool={use_pool}");
+            let mut rows = vec![bf16::ZERO; seq * row_stride];
+            let mut q = vec![f32::NAN; chunk_len * q_dim];
+            let (mut k, mut v) = (k_prev.clone(), v_prev.clone());
+            k.resize(seq * kv_dim, f32::NAN);
+            v.resize(seq * kv_dim, f32::NAN);
+            attn_prep_rows(
+                p,
+                &QkvgLayout {
+                    nh,
+                    nkv,
+                    hd,
+                    half,
+                    total_qkvg,
+                    row_stride,
+                    q_norm: &q_norm,
+                    k_norm: &k_norm,
+                    eps,
+                },
+                &chunk_proj,
+                &cos_table,
+                &sin_table,
+                &mut rows[chunk_start * row_stride..seq * row_stride],
+                &mut q,
+                &mut k[prev_len * kv_dim..],
+                &mut v[prev_len * kv_dim..],
+            )
+            .unwrap();
+            assert_eq!(
+                rows.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                want_rows.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "qkvg rows {what}"
+            );
+            same_bits(&want_q, &q, &format!("q {what}"));
+            same_bits(&want_k, &k, &format!("k {what}"));
+            same_bits(&want_v, &v, &format!("v {what}"));
+        }
+    }
+}
+
+#[uzu_test]
+fn prefill_output_hash_is_stable_and_sees_every_part() {
+    let hidden = vec![1.0f32, -2.5, 3.25];
+    let states = vec![
+        AneLfm3LayerPrefillState::ShortConv {
+            conv_state: vec![bf16::from_f32(0.5); 4],
+        },
+        AneLfm3LayerPrefillState::Attention {
+            qkvg_rows: vec![bf16::from_f32(-1.0); 6],
+            row_stride: 3,
+        },
+    ];
+    let base = prefill_output_hash(&hidden, &states);
+    assert_eq!(base, prefill_output_hash(&hidden, &states));
+    // One flipped bit anywhere changes the hash.
+    let mut h2 = hidden.clone();
+    h2[2] = f32::from_bits(h2[2].to_bits() ^ 1);
+    assert_ne!(base, prefill_output_hash(&h2, &states));
+    let mut s2 = vec![
+        AneLfm3LayerPrefillState::ShortConv {
+            conv_state: vec![bf16::from_f32(0.5); 4],
+        },
+        AneLfm3LayerPrefillState::Attention {
+            qkvg_rows: vec![bf16::from_f32(-1.0); 6],
+            row_stride: 3,
+        },
+    ];
+    if let AneLfm3LayerPrefillState::Attention {
+        qkvg_rows,
+        ..
+    } = &mut s2[1]
+    {
+        qkvg_rows[5] = bf16::from_bits(qkvg_rows[5].to_bits() ^ 1);
+    }
+    assert_ne!(base, prefill_output_hash(&hidden, &s2));
+}

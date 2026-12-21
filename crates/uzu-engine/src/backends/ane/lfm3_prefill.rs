@@ -391,6 +391,8 @@ fn token_scale(
     }
 }
 
+/// Reference for [`token_scales_then_round`] (tests compare the two).
+#[cfg(test)]
 fn out_proj_token_scales(
     attn_out: &[f32],
     d: usize,
@@ -866,15 +868,15 @@ fn swiglu_block(
     tok_max: &mut [f32; MAX_BUCKET],
 ) -> bool {
     let mut finite = true;
+    let silu = silu_table();
     let local_ch = dst_blk.len() / chunk_len;
     for dch in 0..local_ch {
         let row_off = (ch_base + dch) * bucket_sz;
         let dst_row = &mut dst_blk[dch * chunk_len..(dch + 1) * chunk_len];
         for t in 0..chunk_len {
             let idx = row_off + t;
-            let g = round_bf16_fast(gt[idx].to_f32());
             let u = round_bf16_fast(up[idx].to_f32());
-            let prod = round_bf16_fast(u * (g / (1.0f32 + (-g).exp())));
+            let prod = round_bf16_fast(u * silu[gt[idx].to_bits() as usize]);
             finite &= prod.is_finite();
             dst_row[t] = prod;
             let a = prod.abs();
@@ -983,6 +985,284 @@ fn swiglu_repack(
             stage: "mlp activation fp16 pack",
         })
     }
+}
+
+/// Environment variable: when set to `1`, each ANE prefill logs an FNV-1a hash of its output (final hidden states and
+/// every layer's saved state). Default off. Used to prove a CPU-side change left the output bit-identical: run the
+/// same prompt before and after and compare the hashes.
+pub(crate) const ANE_PREFILL_HASH_ENV: &str = "UZU_ANE_PREFILL_HASH";
+
+fn prefill_hash_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(ANE_PREFILL_HASH_ENV).is_ok_and(|v| v.trim() == "1"))
+}
+
+/// FNV-1a over the bits of `final_hidden`, then each layer's conv state or bf16 qkvg rows, in layer order.
+fn prefill_output_hash(
+    final_hidden: &[f32],
+    layer_states: &[AneLfm3LayerPrefillState],
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |x: u64| {
+        h ^= x;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    final_hidden.iter().for_each(|v| mix(v.to_bits() as u64));
+    for state in layer_states {
+        match state {
+            AneLfm3LayerPrefillState::ShortConv {
+                conv_state,
+            } => conv_state.iter().for_each(|v| mix(v.to_bits() as u64)),
+            AneLfm3LayerPrefillState::Attention {
+                qkvg_rows,
+                ..
+            } => qkvg_rows.iter().for_each(|v| mix(v.to_bits() as u64)),
+        }
+    }
+    h
+}
+
+/// Token rows per block when splitting `rows` rows across the pool (at least 1).
+fn rows_per_block(rows: usize) -> usize {
+    rows.div_ceil(POOL_WORKERS).max(1)
+}
+
+/// Runs `f(block_index, block)` for every block, on the pool when given, and returns the first error. Blocks are
+/// disjoint and each element's arithmetic does not depend on the partition, so the result is identical with or
+/// without the pool. Must not be called from inside a pool job.
+fn run_blocks<P: Send>(
+    pool: Option<&WorkerPool>,
+    blocks: Vec<P>,
+    f: impl Fn(usize, P) -> Result<(), AneError> + Sync,
+) -> Result<(), AneError> {
+    match pool {
+        None => blocks.into_iter().enumerate().try_for_each(|(i, b)| f(i, b)),
+        Some(pool) => {
+            let cells: Vec<std::sync::Mutex<Option<P>>> =
+                blocks.into_iter().map(|b| std::sync::Mutex::new(Some(b))).collect();
+            let first_err: std::sync::Mutex<Option<AneError>> = std::sync::Mutex::new(None);
+            pool.run(cells.len(), &|i| {
+                let block = cells[i].lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(block) = block
+                    && let Err(e) = f(i, block)
+                {
+                    first_err.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
+                }
+            });
+            first_err.into_inner().unwrap_or_else(|p| p.into_inner()).map_or(Ok(()), Err)
+        },
+    }
+}
+
+/// `dst[t] = round_bf16(rms_norm(src[t]) * weight)` for each `d`-wide row of `dst` (same per-row arithmetic as the
+/// former norm loop followed by `round_bf16_slice`).
+fn norm_rows_rounded(
+    pool: Option<&WorkerPool>,
+    src: &[f32],
+    weight: &[f32],
+    eps: f32,
+    dst: &mut [f32],
+    d: usize,
+) -> Result<(), AneError> {
+    let rpb = rows_per_block(dst.len() / d);
+    run_blocks(pool, dst.chunks_mut(rpb * d).collect(), |bi, blk| {
+        for (r, out) in blk.chunks_mut(d).enumerate() {
+            let t = bi * rpb + r;
+            rms_norm_in_place(&src[t * d..(t + 1) * d], weight, eps, out);
+            round_bf16_slice(out);
+        }
+        Ok(())
+    })
+}
+
+/// Per token: `max |row|` -> FP16 token scale (error on non-finite), then round the row to bf16. Same per-row
+/// arithmetic as the former `out_proj_token_scales` followed by `round_bf16_slice`.
+fn token_scales_then_round(
+    pool: Option<&WorkerPool>,
+    rows: &mut [f32],
+    d: usize,
+    scales: &mut [f32],
+) -> Result<(), AneError> {
+    let rpb = rows_per_block(scales.len());
+    let blocks: Vec<_> = rows.chunks_mut(rpb * d).zip(scales.chunks_mut(rpb)).collect();
+    run_blocks(pool, blocks, |_, (rows, scales)| {
+        for (row, scale) in rows.chunks_mut(d).zip(scales.iter_mut()) {
+            *scale = token_scale(row_max_abs(row, "mixer output before out_proj")?, 1.0, 4096.0);
+        }
+        round_bf16_slice(rows);
+        Ok(())
+    })
+}
+
+/// Residual add per token: round `delta` to bf16; with `post_norm`, `scratch = round_bf16(rms_norm(delta))` is
+/// added instead; then `x` is rounded to bf16. Same per-row arithmetic as the former whole-chunk loops.
+fn residual_add_rows(
+    pool: Option<&WorkerPool>,
+    x: &mut [f32],
+    delta: &mut [f32],
+    scratch: &mut [f32],
+    post_norm: Option<&[f32]>,
+    eps: f32,
+    d: usize,
+) -> Result<(), AneError> {
+    let rpb = rows_per_block(x.len() / d) * d;
+    let blocks: Vec<_> = x.chunks_mut(rpb).zip(delta.chunks_mut(rpb)).zip(scratch.chunks_mut(rpb)).collect();
+    run_blocks(pool, blocks, |_, ((x, delta), scratch)| {
+        for ((x, delta), scratch) in x.chunks_mut(d).zip(delta.chunks_mut(d)).zip(scratch.chunks_mut(d)) {
+            round_bf16_slice(delta);
+            let add: &[f32] = match post_norm {
+                Some(weight) => {
+                    rms_norm_in_place(delta, weight, eps, scratch);
+                    round_bf16_slice(scratch);
+                    scratch
+                },
+                None => delta,
+            };
+            for (h, &a) in x.iter_mut().zip(add) {
+                *h += a;
+            }
+            round_bf16_slice(x);
+        }
+        Ok(())
+    })
+}
+
+/// Short-conv gated inputs: `conv_rows[t][ch] = round_bf16(x_in[ch] * pre_gate[ch])` from the `[pre_gate, post_gate,
+/// x_in]` projection row `t` (width `3d`).
+fn conv_gate_inputs(
+    pool: Option<&WorkerPool>,
+    proj: &[f32],
+    conv_rows: &mut [f32],
+    d: usize,
+) -> Result<(), AneError> {
+    let rpb = rows_per_block(conv_rows.len() / d);
+    run_blocks(pool, conv_rows.chunks_mut(rpb * d).collect(), |bi, blk| {
+        for (r, dst) in blk.chunks_mut(d).enumerate() {
+            let t = bi * rpb + r;
+            let row = &proj[t * 3 * d..(t + 1) * 3 * d];
+            let (pre_gate, x_in) = (&row[..d], &row[2 * d..3 * d]);
+            for ch in 0..d {
+                dst[ch] = round_bf16_fast(x_in[ch] * pre_gate[ch]);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Short-conv output per token: `out[t] = round_bf16(sum_tap w[tap] * conv_in[t + tap]) * post_gate[t]` with
+/// `conv_weights` as `[ksz, d]` (same accumulation order as the former loop).
+fn conv_outputs(
+    pool: Option<&WorkerPool>,
+    proj: &[f32],
+    conv_in: &[f32],
+    conv_weights: &[f32],
+    ksz: usize,
+    out: &mut [f32],
+    d: usize,
+) -> Result<(), AneError> {
+    let rpb = rows_per_block(out.len() / d);
+    run_blocks(pool, out.chunks_mut(rpb * d).collect(), |bi, blk| {
+        for (r, out_row) in blk.chunks_mut(d).enumerate() {
+            let t = bi * rpb + r;
+            let post_gate = &proj[t * 3 * d + d..t * 3 * d + 2 * d];
+            out_row.fill(0.0);
+            for tap in 0..ksz {
+                let w_tap = &conv_weights[tap * d..(tap + 1) * d];
+                let in_tap = &conv_in[(t + tap) * d..(t + tap + 1) * d];
+                let mut co = out_row.chunks_exact_mut(8);
+                let mut cw = w_tap.chunks_exact(8);
+                let mut ci = in_tap.chunks_exact(8);
+                for ((o, w), x) in (&mut co).zip(&mut cw).zip(&mut ci) {
+                    for i in 0..8 {
+                        o[i] += w[i] * x[i];
+                    }
+                }
+                for ((o, &w), &x) in co.into_remainder().iter_mut().zip(cw.remainder()).zip(ci.remainder()) {
+                    *o += w * x;
+                }
+            }
+            for ch in 0..d {
+                out_row[ch] = round_bf16_fast(out_row[ch] * post_gate[ch]);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Geometry of one attention layer's qkvg row for [`attn_prep_rows`].
+struct QkvgLayout<'a> {
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    half: usize,
+    total_qkvg: usize,
+    row_stride: usize,
+    q_norm: &'a [f32],
+    k_norm: &'a [f32],
+    eps: f32,
+}
+
+/// Per token of a chunk: store the bf16 qkvg row, then q/k RMS norm + RoPE into `q` and the new `k` rows, and copy
+/// the new `v` rows (same per-token arithmetic as the former loop). `k_new`/`v_new` are the chunk's rows of the
+/// K/V caches.
+#[allow(clippy::too_many_arguments)]
+fn attn_prep_rows(
+    pool: Option<&WorkerPool>,
+    l: &QkvgLayout<'_>,
+    proj: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    qkvg_rows: &mut [bf16],
+    q: &mut [f32],
+    k_new: &mut [f32],
+    v_new: &mut [f32],
+) -> Result<(), AneError> {
+    let (q_dim, kv_dim) = (l.nh * l.hd, l.nkv * l.hd);
+    let rpb = rows_per_block(q.len() / q_dim);
+    let blocks: Vec<_> = q
+        .chunks_mut(rpb * q_dim)
+        .zip(qkvg_rows.chunks_mut(rpb * l.row_stride))
+        .zip(k_new.chunks_mut(rpb * kv_dim))
+        .zip(v_new.chunks_mut(rpb * kv_dim))
+        .collect();
+    run_blocks(pool, blocks, |bi, (((q_b, rows_b), k_b), v_b)| {
+        for r in 0..q_b.len() / q_dim {
+            let t = bi * rpb + r;
+            let row = &proj[t * l.total_qkvg..(t + 1) * l.total_qkvg];
+            for (dst, &src) in rows_b[r * l.row_stride..(r + 1) * l.row_stride].iter_mut().zip(row) {
+                *dst = bf16::from_f32(src);
+            }
+            let cos_row = &cos[t * l.half..(t + 1) * l.half];
+            let sin_row = &sin[t * l.half..(t + 1) * l.half];
+            for h in 0..l.nh {
+                let dst = &mut q_b[r * q_dim + h * l.hd..r * q_dim + (h + 1) * l.hd];
+                rms_norm_in_place(&row[h * l.hd..(h + 1) * l.hd], l.q_norm, l.eps, dst);
+                apply_rope_with_tables(dst, cos_row, sin_row, l.half);
+            }
+            for h in 0..l.nkv {
+                let dst = &mut k_b[r * kv_dim + h * l.hd..r * kv_dim + (h + 1) * l.hd];
+                rms_norm_in_place(&row[q_dim + h * l.hd..q_dim + (h + 1) * l.hd], l.k_norm, l.eps, dst);
+                apply_rope_with_tables(dst, cos_row, sin_row, l.half);
+            }
+            v_b[r * kv_dim..(r + 1) * kv_dim].copy_from_slice(&row[q_dim + kv_dim..q_dim + 2 * kv_dim]);
+        }
+        Ok(())
+    })
+}
+
+/// `silu(g) = g / (1 + exp(-g))` for `g = round_bf16(f16::from_bits(b))`, for every 16-bit pattern `b`. The MLP gate
+/// arrives as FP16, so this table gives exactly the value the direct expression would (same expression, computed
+/// once per process) without an `exp` per element.
+fn silu_table() -> &'static [f32] {
+    static TABLE: std::sync::OnceLock<Box<[f32]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=u16::MAX)
+            .map(|b| {
+                let g = round_bf16_fast(f16::from_bits(b).to_f32());
+                g / (1.0f32 + (-g).exp())
+            })
+            .collect()
+    })
 }
 
 /// Channels per tile in the surface pack/unpack transposes (tokens per tile is 8).
@@ -1531,19 +1811,20 @@ impl AneLfm3Coprocessor {
 
             // Surface copies run on the pool for chunks large enough to amortise the dispatch (bit-identical either way).
             let io_pool = (chunk_len >= 64).then_some(&self.pool);
+            // Per-token CPU work uses the same rule (bit-identical either way).
+            let cpu_pool = io_pool;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let x_slice = &mut hidden[chunk_start * d..(chunk_start + chunk_len) * d];
 
                 // 1. Mixer pre_norm -> [chunk_len, d]
-                for t in 0..chunk_len {
-                    rms_norm_in_place(
-                        &x_slice[t * d..(t + 1) * d],
-                        &layer.mixer_norm,
-                        self.norm_eps,
-                        &mut chunk_normed[t * d..(t + 1) * d],
-                    );
-                }
-                round_bf16_slice(&mut chunk_normed[..chunk_len * d]);
+                norm_rows_rounded(
+                    cpu_pool,
+                    x_slice,
+                    &layer.mixer_norm,
+                    self.norm_eps,
+                    &mut chunk_normed[..chunk_len * d],
+                    d,
+                )?;
                 timed(&mut io_time, || {
                     x_surf.write_f16(|dst| {
                         pack_channel_first(
@@ -1602,14 +1883,12 @@ impl AneLfm3Coprocessor {
                             conv_in.resize(needed_conv, 0.0);
                         }
                         conv_in[..hist_len * d].copy_from_slice(ring);
-                        for t in 0..chunk_len {
-                            let row = &chunk_proj[t * 3 * d..(t + 1) * 3 * d];
-                            let dst = &mut conv_in[(hist_len + t) * d..(hist_len + t + 1) * d];
-                            let (pre_gate, x_in) = (&row[..d], &row[2 * d..3 * d]);
-                            for ch in 0..d {
-                                dst[ch] = round_bf16_fast(x_in[ch] * pre_gate[ch]);
-                            }
-                        }
+                        conv_gate_inputs(
+                            cpu_pool,
+                            &chunk_proj[..proj_len],
+                            &mut conv_in[hist_len * d..(hist_len + chunk_len) * d],
+                            d,
+                        )?;
                         if hist_len > 0 {
                             ring.copy_from_slice(&conv_in[chunk_len * d..(chunk_len + hist_len) * d]);
                             if let AneLfm3LayerPrefillState::ShortConv {
@@ -1621,35 +1900,21 @@ impl AneLfm3Coprocessor {
                                 }
                             }
                         }
-                        for t in 0..chunk_len {
-                            let row = &chunk_proj[t * 3 * d..(t + 1) * 3 * d];
-                            let post_gate = &row[d..2 * d];
-                            let out_row = &mut chunk_attn_out[t * d..(t + 1) * d];
-                            out_row.fill(0.0);
-                            // `conv_weights` stored as `[ksz, d]` for contiguous NEON vectorization across `0..d`.
-                            for tap in 0..ksz {
-                                let w_tap = &conv_weights[tap * d..(tap + 1) * d];
-                                let in_tap = &conv_in[(t + tap) * d..(t + tap + 1) * d];
-                                let mut co = out_row.chunks_exact_mut(8);
-                                let mut cw = w_tap.chunks_exact(8);
-                                let mut ci = in_tap.chunks_exact(8);
-                                for ((o, w), x) in (&mut co).zip(&mut cw).zip(&mut ci) {
-                                    for i in 0..8 {
-                                        o[i] += w[i] * x[i];
-                                    }
-                                }
-                                for ((o, &w), &x) in
-                                    co.into_remainder().iter_mut().zip(cw.remainder()).zip(ci.remainder())
-                                {
-                                    *o += w * x;
-                                }
-                            }
-                            for ch in 0..d {
-                                out_row[ch] = round_bf16_fast(out_row[ch] * post_gate[ch]);
-                            }
-                        }
-                        out_proj_token_scales(&chunk_attn_out, d, chunk_len, &mut token_scales)?;
-                        round_bf16_slice(&mut chunk_attn_out[..chunk_len * d]);
+                        conv_outputs(
+                            cpu_pool,
+                            &chunk_proj[..proj_len],
+                            &conv_in[..(hist_len + chunk_len) * d],
+                            conv_weights,
+                            ksz,
+                            &mut chunk_attn_out[..chunk_len * d],
+                            d,
+                        )?;
+                        token_scales_then_round(
+                            cpu_pool,
+                            &mut chunk_attn_out[..chunk_len * d],
+                            d,
+                            &mut token_scales[..chunk_len],
+                        )?;
                         timed(&mut io_time, || {
                             x_surf.write_f16(|dst| {
                                 pack_channel_first(
@@ -1748,10 +2013,14 @@ impl AneLfm3Coprocessor {
                             unreachable!("attention mixer has non-attention ANE state")
                         };
 
-                        // Precompute cos/sin table for `[prev_len .. prev_len + chunk_len]` once per chunk.
-                        let freqs = &inv_freqs[layer_idx];
+                        // RoPE cos/sin for `[prev_len .. prev_len + chunk_len]`, then per-token q/k norm + RoPE into the
+                        // chunk's query rows and new K/V cache rows.
                         cos_table.resize(chunk_len * half, 0.0);
                         sin_table.resize(chunk_len * half, 0.0);
+                        // Kept inline and sequential on purpose: the same `sin_cos` loop moved into a helper compiled to
+                        // last-bit-different values on real weights (end-to-end prefill hash changed), and this loop costs
+                        // only ~26 ms per 4K prefill. See ADR-018.
+                        let freqs = &inv_freqs[layer_idx];
                         for t in 0..chunk_len {
                             let pos_f = (prev_len + t) as f32;
                             let cos_row = &mut cos_table[t * half..(t + 1) * half];
@@ -1762,31 +2031,30 @@ impl AneLfm3Coprocessor {
                                 cos_row[i] = c;
                             }
                         }
-
-                        for t in 0..chunk_len {
-                            let row = &chunk_proj[t * total_qkvg as usize..(t + 1) * total_qkvg as usize];
-                            let dst_base = (chunk_start + t) * *row_stride;
-                            for (dst, &src) in qkvg_rows[dst_base..dst_base + *row_stride].iter_mut().zip(row) {
-                                *dst = bf16::from_f32(src);
-                            }
-                            let cos_row = &cos_table[t * half..(t + 1) * half];
-                            let sin_row = &sin_table[t * half..(t + 1) * half];
-                            for h in 0..nh {
-                                let src = &row[h * hd..(h + 1) * hd];
-                                let dst = &mut q_chunk[t * q_dim + h * hd..t * q_dim + (h + 1) * hd];
-                                rms_norm_in_place(src, q_norm, self.norm_eps, dst);
-                                apply_rope_with_tables(dst, cos_row, sin_row, half);
-                            }
-                            let k_start = k_cache.len();
-                            k_cache.resize(k_start + kv_dim, 0.0);
-                            for h in 0..nkv {
-                                let src = &row[q_dim + h * hd..q_dim + (h + 1) * hd];
-                                let dst = &mut k_cache[k_start + h * hd..k_start + (h + 1) * hd];
-                                rms_norm_in_place(src, k_norm, self.norm_eps, dst);
-                                apply_rope_with_tables(dst, cos_row, sin_row, half);
-                            }
-                            v_cache.extend_from_slice(&row[q_dim + kv_dim..q_dim + 2 * kv_dim]);
-                        }
+                        k_cache.resize((prev_len + chunk_len) * kv_dim, 0.0);
+                        v_cache.resize((prev_len + chunk_len) * kv_dim, 0.0);
+                        let stride = *row_stride;
+                        attn_prep_rows(
+                            cpu_pool,
+                            &QkvgLayout {
+                                nh,
+                                nkv,
+                                hd,
+                                half,
+                                total_qkvg: total_qkvg as usize,
+                                row_stride: stride,
+                                q_norm,
+                                k_norm,
+                                eps: self.norm_eps,
+                            },
+                            &chunk_proj[..proj_len],
+                            &cos_table,
+                            &sin_table,
+                            &mut qkvg_rows[chunk_start * stride..(chunk_start + chunk_len) * stride],
+                            &mut q_chunk[..chunk_len * q_dim],
+                            &mut k_cache[prev_len * kv_dim..],
+                            &mut v_cache[prev_len * kv_dim..],
+                        )?;
 
                         // GQA attention (pooled across P-cores for long chunks) + trailing per_head sigmoid gate.
                         let total_qkvg_sz = total_qkvg as usize;
@@ -1819,8 +2087,12 @@ impl AneLfm3Coprocessor {
                         }
                         attn_time += attn_started.elapsed();
 
-                        out_proj_token_scales(&chunk_attn_out, d, chunk_len, &mut token_scales)?;
-                        round_bf16_slice(&mut chunk_attn_out[..chunk_len * d]);
+                        token_scales_then_round(
+                            cpu_pool,
+                            &mut chunk_attn_out[..chunk_len * d],
+                            d,
+                            &mut token_scales[..chunk_len],
+                        )?;
                         timed(&mut io_time, || {
                             x_surf.write_f16(|dst| {
                                 pack_channel_first(
@@ -1863,37 +2135,25 @@ impl AneLfm3Coprocessor {
                 }
 
                 // Residual add 1 (with LFM3 sandwich post_operator_norm when present)
-                round_bf16_slice(&mut chunk_out_proj[..chunk_len * d]);
-                if let Some(post_norm) = &layer.mixer_post_norm {
-                    for t in 0..chunk_len {
-                        rms_norm_in_place(
-                            &chunk_out_proj[t * d..(t + 1) * d],
-                            post_norm,
-                            self.norm_eps,
-                            &mut chunk_post_normed[t * d..(t + 1) * d],
-                        );
-                    }
-                    round_bf16_slice(&mut chunk_post_normed[..chunk_len * d]);
-                    for (h, &delta) in x_slice.iter_mut().zip(chunk_post_normed[..chunk_len * d].iter()) {
-                        *h += delta;
-                    }
-                } else {
-                    for (h, &delta) in x_slice.iter_mut().zip(chunk_out_proj[..chunk_len * d].iter()) {
-                        *h += delta;
-                    }
-                }
-                round_bf16_slice(x_slice);
+                residual_add_rows(
+                    cpu_pool,
+                    x_slice,
+                    &mut chunk_out_proj[..chunk_len * d],
+                    &mut chunk_post_normed[..chunk_len * d],
+                    layer.mixer_post_norm.as_deref(),
+                    self.norm_eps,
+                    d,
+                )?;
 
                 // 3. MLP pre_norm -> ANE `linear_1x1` projections (w_up, w_gate, w_down) -> Residual add 2
-                for t in 0..chunk_len {
-                    rms_norm_in_place(
-                        &x_slice[t * d..(t + 1) * d],
-                        &layer.mlp_norm,
-                        self.norm_eps,
-                        &mut chunk_normed[t * d..(t + 1) * d],
-                    );
-                }
-                round_bf16_slice(&mut chunk_normed[..chunk_len * d]);
+                norm_rows_rounded(
+                    cpu_pool,
+                    x_slice,
+                    &layer.mlp_norm,
+                    self.norm_eps,
+                    &mut chunk_normed[..chunk_len * d],
+                    d,
+                )?;
                 timed(&mut io_time, || {
                     x_surf.write_f16(|dst| {
                         pack_channel_first(
@@ -1985,26 +2245,15 @@ impl AneLfm3Coprocessor {
                         )
                     })
                 })??;
-                round_bf16_slice(&mut chunk_out_proj[..chunk_len * d]);
-                if let Some(post_norm) = &layer.mlp_post_norm {
-                    for t in 0..chunk_len {
-                        rms_norm_in_place(
-                            &chunk_out_proj[t * d..(t + 1) * d],
-                            post_norm,
-                            self.norm_eps,
-                            &mut chunk_post_normed[t * d..(t + 1) * d],
-                        );
-                    }
-                    round_bf16_slice(&mut chunk_post_normed[..chunk_len * d]);
-                    for (h, &delta) in x_slice.iter_mut().zip(chunk_post_normed[..chunk_len * d].iter()) {
-                        *h += delta;
-                    }
-                } else {
-                    for (h, &delta) in x_slice.iter_mut().zip(chunk_out_proj[..chunk_len * d].iter()) {
-                        *h += delta;
-                    }
-                }
-                round_bf16_slice(x_slice);
+                residual_add_rows(
+                    cpu_pool,
+                    x_slice,
+                    &mut chunk_out_proj[..chunk_len * d],
+                    &mut chunk_post_normed[..chunk_len * d],
+                    layer.mlp_post_norm.as_deref(),
+                    self.norm_eps,
+                    d,
+                )?;
             }
         }
 
@@ -2016,6 +2265,13 @@ impl AneLfm3Coprocessor {
                 &self.output_norm,
                 self.norm_eps,
                 &mut final_hidden[t * d..(t + 1) * d],
+            );
+        }
+
+        if prefill_hash_enabled() {
+            eprintln!(
+                "[ane] prefill output hash: {seq} tokens {:016x}",
+                prefill_output_hash(&final_hidden, &layer_states)
             );
         }
 
