@@ -497,3 +497,196 @@ fn l9_ane_preflight_bytes_match_real_load_bytes() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+// ---- NVFP4 weights and embeddings for the ANE LFM3 loader ----
+
+/// E4M3 0x38 = 1.0, 0x40 = 2.0; FP4 E2M1 nibbles 1 = 0.5, 2 = 1.0, 7 = 6.0, 9 = -0.5.
+#[uzu_test]
+fn ane_nvfp4_row_decode_matches_reference() {
+    // 16 elements: one scale group. Byte j holds element 2j (low nibble) and 2j+1 (high nibble).
+    let mut codes = [0u8; 8];
+    codes[0] = 0x21; // e0 = 0.5, e1 = 1.0
+    codes[1] = 0x97; // e2 = 6.0, e3 = -0.5
+    let scales = [0x40u8]; // 2.0
+    let mut out = [f32::NAN; 16];
+    super::nvfp4_row_to_f32(&codes, &scales, 0.25, &mut out).unwrap();
+    // value = fp4 * e4m3(scale) * global_scale = fp4 * 2.0 * 0.25
+    assert_eq!(&out[..4], &[0.25, 0.5, 3.0, -0.25]);
+    assert!(out[4..].iter().all(|&v| v == 0.0));
+    for (i, &v) in out.iter().enumerate() {
+        let nibble = (codes[i / 2] >> (4 * (i % 2))) & 0xF;
+        let reference = crate::safetensors_ollama::cpu_fp4_to_f32(nibble)
+            * crate::safetensors_ollama::cpu_e4m3_to_f32(scales[0])
+            * 0.25;
+        assert_eq!(v, reference, "element {i}");
+    }
+}
+
+#[uzu_test]
+fn ane_nvfp4_row_decode_rejects_mismatched_lengths() {
+    let mut out = [0.0f32; 16];
+    assert_invalid_data(super::nvfp4_row_to_f32(&[0u8; 7], &[0x38], 1.0, &mut out));
+    assert_invalid_data(super::nvfp4_row_to_f32(&[0u8; 8], &[0x38, 0x38], 1.0, &mut out));
+    let mut odd = [0.0f32; 15];
+    assert_invalid_data(super::nvfp4_row_to_f32(&[0u8; 8], &[0x38], 1.0, &mut odd));
+}
+
+/// One-blob manifest for a 2x16 NVFP4 weight `w` (codes U32 [2,2], scales U8 [2,1], global_scale F32 []) plus a
+/// BF16 [2,16] tensor `e`, with real data bytes.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn write_nvfp4_data_manifest(root: &Path) -> (PathBuf, OllamaManifest, Vec<u8>, [u8; 2]) {
+    let blobs = root.join("blobs");
+    let manifest_dir = root.join("manifests/library/test/latest");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::create_dir_all(&manifest_dir).unwrap();
+    let codes: Vec<u8> = (0..16u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+    let scales = [0x38u8, 0x40u8];
+    let global_scale = 0.5f32;
+    let bf16: Vec<u8> = (0..32).flat_map(|i| half::bf16::from_f32(i as f32 - 8.0).to_le_bytes()).collect();
+    let mut data = codes.clone();
+    data.extend_from_slice(&scales);
+    data.extend_from_slice(&global_scale.to_le_bytes());
+    data.extend_from_slice(&bf16);
+    let header = serde_json::json!({
+        "__metadata__": {"quant_type": "nvfp4", "group_size": "16"},
+        "w": {"dtype": "U32", "shape": [2, 2], "data_offsets": [0, 16]},
+        "w.scale": {"dtype": "U8", "shape": [2, 1], "data_offsets": [16, 18]},
+        "w.global_scale": {"dtype": "F32", "shape": [], "data_offsets": [18, 22]},
+        "e": {"dtype": "BF16", "shape": [2, 16], "data_offsets": [22, 86]}
+    });
+    let header_bytes = serde_json::to_vec(&header).unwrap();
+    let mut blob_bytes = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    blob_bytes.extend(header_bytes);
+    blob_bytes.extend(&data);
+    let blob_len = blob_bytes.len();
+    fs::write(blobs.join(TEST_DIGEST.replace(':', "-")), blob_bytes).unwrap();
+    let layer = |name: &str| serde_json::json!({"mediaType": "application/vnd.ollama.image.model", "digest": TEST_DIGEST, "size": blob_len, "name": name});
+    let manifest_path = manifest_dir.join("manifest");
+    fs::write(
+        &manifest_path,
+        serde_json::json!({"runner": "mlx", "format": "safetensors", "layers": [layer("w"), layer("e")]}).to_string(),
+    )
+    .unwrap();
+    let manifest = OllamaManifest::open(&manifest_path, None).unwrap();
+    (manifest_path, manifest, codes, scales)
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn ane_linear_loader_decodes_nvfp4_to_fp16() {
+    let root = std::env::temp_dir().join(format!("uzu_ane_nvfp4_linear_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (_, manifest, codes, scales) = write_nvfp4_data_manifest(&root);
+    let (rows, cols, vals) = super::read_ollama_linear_parts_raw(&manifest, "w").unwrap();
+    assert_eq!((rows, cols), (2, 16), "U32 nvfp4 codes hold 8 FP4 elements per word");
+    for row in 0..2 {
+        let mut expected = [0.0f32; 16];
+        super::nvfp4_row_to_f32(&codes[row * 8..row * 8 + 8], &scales[row..row + 1], 0.5, &mut expected).unwrap();
+        for col in 0..16 {
+            assert_eq!(vals[row * 16 + col], half::f16::from_f32(expected[col]), "row {row} col {col}");
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn ane_embed_rows_accept_bf16_and_nvfp4_and_reject_others() {
+    use crate::engine::language_model::AneEmbedRows;
+    let root = std::env::temp_dir().join(format!("uzu_ane_nvfp4_embed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (_, manifest, _, _) = write_nvfp4_data_manifest(&root);
+    let header = manifest.read_blob_header("w").unwrap();
+    match super::ane_embed_rows(&header, "e", 16, 2).unwrap() {
+        (AneEmbedRows::Bf16, offset) => assert_eq!(offset, header.data_start + 22),
+        other => panic!("BF16 embedding detected as {other:?}"),
+    }
+    match super::ane_embed_rows(&header, "w", 16, 2).unwrap() {
+        (
+            AneEmbedRows::Nvfp4 {
+                scale_offset,
+                global_scale,
+            },
+            offset,
+        ) => {
+            assert_eq!(offset, header.data_start);
+            assert_eq!(scale_offset, header.data_start + 16);
+            assert_eq!(global_scale, 0.5);
+        },
+        other => panic!("NVFP4 embedding detected as {other:?}"),
+    }
+    assert!(super::ane_embed_rows(&header, "e", 32, 2).is_err(), "hidden size mismatch must be rejected");
+    assert!(super::ane_embed_rows(&header, "w.scale", 16, 2).is_err(), "U8 tensor is not an embedding format");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn ane_fp16_dims_unpack_nvfp4_and_mxfp8() {
+    assert_eq!(super::ollama_fp16_dims("k", "U32", "nvfp4", &[2, 2]).unwrap(), (2, 16));
+    assert_eq!(super::ollama_fp16_dims("k", "U32", "mxfp8", &[2, 2]).unwrap(), (2, 8));
+    assert_eq!(super::ollama_fp16_dims("k", "BF16", "", &[2, 2]).unwrap(), (2, 2));
+}
+
+/// Two 16-element groups with different scales: catches a decoder that reuses the first scale or indexes scales
+/// per element instead of per group.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn ane_nvfp4_row_decode_uses_one_scale_per_group() {
+    let codes = [0x22u8; 16]; // every element = 1.0
+    let scales = [0x38u8, 0x40u8]; // 1.0, 2.0
+    let mut out = [0.0f32; 32];
+    super::nvfp4_row_to_f32(&codes, &scales, 1.0, &mut out).unwrap();
+    assert!(out[..16].iter().all(|&v| v == 1.0), "group 0: {:?}", &out[..16]);
+    assert!(out[16..].iter().all(|&v| v == 2.0), "group 1: {:?}", &out[16..]);
+    // An E4M3 NaN scale (0x7F) must be an error, not NaN weights.
+    assert_invalid_data(super::nvfp4_row_to_f32(&codes, &[0x38, 0x7F], 1.0, &mut out));
+}
+
+/// `AneEmbedRows::read_row` seeks to row `tok` (not row 0) for both formats.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn ane_embed_read_row_seeks_to_the_token_row() {
+    let root = std::env::temp_dir().join(format!("uzu_ane_nvfp4_read_row_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (_, manifest, codes, scales) = write_nvfp4_data_manifest(&root);
+    let header = manifest.read_blob_header("w").unwrap();
+    let file = fs::File::open(&header.path).unwrap();
+    let (mut raw, mut scratch) = (Vec::new(), Vec::new());
+
+    let (bf16_rows, bf16_offset) = super::ane_embed_rows(&header, "e", 16, 2).unwrap();
+    let mut row = [0.0f32; 16];
+    bf16_rows.read_row(&file, bf16_offset, 1, &mut raw, &mut scratch, &mut row).unwrap();
+    let expected: Vec<f32> = (16..32).map(|i| i as f32 - 8.0).collect();
+    assert_eq!(row.as_slice(), expected.as_slice(), "BF16 row 1");
+
+    let (nvfp4_rows, nvfp4_offset) = super::ane_embed_rows(&header, "w", 16, 2).unwrap();
+    nvfp4_rows.read_row(&file, nvfp4_offset, 1, &mut raw, &mut scratch, &mut row).unwrap();
+    let mut expected = [0.0f32; 16];
+    super::nvfp4_row_to_f32(&codes[8..16], &scales[1..2], 0.5, &mut expected).unwrap();
+    assert_eq!(row, expected, "NVFP4 row 1 must use code bytes 8..16 and scale byte 1");
+    nvfp4_rows.read_row(&file, nvfp4_offset, 0, &mut raw, &mut scratch, &mut row).unwrap();
+    super::nvfp4_row_to_f32(&codes[..8], &scales[..1], 0.5, &mut expected).unwrap();
+    assert_eq!(row, expected, "NVFP4 row 0");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn ane_nvfp4_group_size_other_than_16_is_refused() {
+    let root = std::env::temp_dir().join(format!("uzu_ane_nvfp4_group_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (manifest_path, _, _, _) = write_nvfp4_data_manifest(&root);
+    let blob = root.join("blobs").join(TEST_DIGEST.replace(':', "-"));
+    let mut bytes = fs::read(&blob).unwrap();
+    // Same-length byte patch inside the JSON header, so the declared blob size stays valid.
+    let needle = b"\"group_size\":\"16\"";
+    let at = bytes.windows(needle.len()).position(|w| w == needle).expect("fixture must contain group_size 16");
+    bytes[at + needle.len() - 3..at + needle.len() - 1].copy_from_slice(b"32");
+    fs::write(&blob, &bytes).unwrap();
+    let manifest = OllamaManifest::open(&manifest_path, None).unwrap();
+    assert!(super::read_ollama_linear_parts_raw(&manifest, "w").is_err());
+    let header = manifest.read_blob_header("w").unwrap();
+    assert!(super::ane_embed_rows(&header, "w", 16, 2).is_err());
+    let _ = fs::remove_dir_all(&root);
+}

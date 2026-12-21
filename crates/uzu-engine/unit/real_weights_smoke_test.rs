@@ -2994,7 +2994,13 @@ fn gate9_ane_long_prompt_parity_and_timing() {
             .load_language_model_with_options(Path::new(LFM3_MANIFEST), None, true)
             .await
             .expect("load LFM3 with ANE enabled");
-        let binding = ane.ane_lfm3_binding().expect("ANE binding should be attached").clone();
+        let binding = ane
+            .ane_lfm3_binding()
+            .expect(
+                "ANE binding not attached: the LFM3 checkpoint could not be loaded for the ANE; the \
+                 '[ane] ... falling back to Metal' line above says why",
+            )
+            .clone();
 
         // Varied code so attention has real work (no single repeated line); deterministic.
         let text = (0..longest / 8)

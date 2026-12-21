@@ -39,11 +39,79 @@ pub struct LanguageModel<B: Backend> {
     _memory_reservations: Vec<MemoryReservationGuard>,
 }
 
+/// Storage of the token embedding rows the ANE prefill reads from disk.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AneEmbedRows {
+    /// `model_dim` BF16 values per row at `embed_offset + token * model_dim * 2`.
+    Bf16,
+    /// NVFP4: `model_dim / 2` code bytes per row at `embed_offset`, `model_dim / 16` E4M3 scales per row at
+    /// `scale_offset`, one tensor-wide `global_scale`.
+    Nvfp4 {
+        scale_offset: u64,
+        global_scale: f32,
+    },
+}
+
+#[cfg(all(feature = "ane", target_os = "macos"))]
+impl AneEmbedRows {
+    /// Reads token `tok`'s embedding row (`out.len()` = model_dim values) from `file`, whose row data starts at
+    /// `embed_offset`. `raw` and `scales` are reusable scratch buffers.
+    pub(crate) fn read_row(
+        &self,
+        file: &std::fs::File,
+        embed_offset: u64,
+        tok: u32,
+        raw: &mut Vec<u8>,
+        scales: &mut Vec<u8>,
+        out: &mut [f32],
+    ) -> Result<(), crate::backends::ane::AneError> {
+        use std::os::unix::fs::FileExt;
+
+        use crate::backends::ane::AneError;
+        let model_dim = out.len();
+        let row_bytes = match self {
+            Self::Bf16 => model_dim.checked_mul(2),
+            Self::Nvfp4 {
+                ..
+            } => Some(model_dim / 2),
+        }
+        .ok_or_else(|| AneError::ShapeMismatch("model_dim overflow".into()))?;
+        let offset = |base: u64, stride: usize| {
+            (tok as u64)
+                .checked_mul(stride as u64)
+                .and_then(|off| off.checked_add(base))
+                .ok_or_else(|| AneError::ShapeMismatch(format!("embedding offset overflow for token {tok}")))
+        };
+        raw.resize(row_bytes, 0);
+        file.read_exact_at(raw, offset(embed_offset, row_bytes)?)?;
+        match *self {
+            Self::Bf16 => {
+                for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
+                    *dst = half::bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+                }
+            },
+            Self::Nvfp4 {
+                scale_offset,
+                global_scale,
+            } => {
+                let scale_bytes = model_dim / 16;
+                scales.resize(scale_bytes, 0);
+                file.read_exact_at(scales, offset(scale_offset, scale_bytes)?)?;
+                crate::ollama_model::nvfp4_row_to_f32(raw, scales, global_scale, out)
+                    .map_err(|error| AneError::ShapeMismatch(format!("embedding row {tok}: {error}")))?;
+            },
+        }
+        Ok(())
+    }
+}
+
 #[cfg(all(feature = "ane", target_os = "macos"))]
 pub struct AneLfm3RuntimeBinding {
     pub coprocessor: Arc<crate::backends::ane::AneLfm3Coprocessor>,
     pub embed_path: std::path::PathBuf,
     pub embed_offset: u64,
+    pub embed_rows: AneEmbedRows,
     pub model_dim: usize,
     /// Number of rows in the embedding table; token ids must be `< vocab_size`.
     pub vocab_size: usize,
@@ -52,38 +120,29 @@ pub struct AneLfm3RuntimeBinding {
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
 impl AneLfm3RuntimeBinding {
-    /// Looks up raw BF16 token embeddings directly from disk via seek-reads (`0` extra RAM)
+    /// Looks up token embeddings (BF16, or NVFP4 decoded per row) directly from disk via seek-reads (`0` extra RAM)
     /// and runs batched LFM3 prefill (`B >= 32`) on ANE concurrently with GPU coder decode.
     pub fn prefill_tokens(
         &self,
         token_ids: &[u32],
         arbiter: Option<&crate::engine::governor::GpuPriorityArbiter>,
     ) -> Result<crate::backends::ane::AneLfm3PrefillOutput, crate::backends::ane::AneError> {
-        use std::os::unix::fs::FileExt;
-
         use crate::backends::ane::AneError;
 
         crate::backends::ane::check_prefill_len(token_ids.len(), crate::backends::ane::prefill_max_tokens())?;
-        let row_bytes =
-            self.model_dim.checked_mul(2).ok_or_else(|| AneError::ShapeMismatch("model_dim overflow".into()))?;
+        if self.model_dim == 0 {
+            return Err(AneError::ShapeMismatch("model_dim is 0".into()));
+        }
         let total = token_ids
             .len()
             .checked_mul(self.model_dim)
             .ok_or_else(|| AneError::ShapeMismatch("embedding buffer size overflow".into()))?;
         Self::check_token_ids(token_ids, self.vocab_size)?;
         let file = std::fs::File::open(&self.embed_path)?;
-        let mut raw_row = vec![0u8; row_bytes];
+        let (mut raw, mut scales) = (Vec::new(), Vec::new());
         let mut embeddings = vec![0.0f32; total];
-        for (t, &tok) in token_ids.iter().enumerate() {
-            let file_off = (tok as u64)
-                .checked_mul(row_bytes as u64)
-                .and_then(|off| off.checked_add(self.embed_offset))
-                .ok_or_else(|| AneError::ShapeMismatch(format!("embedding offset overflow for token {tok}")))?;
-            file.read_exact_at(&mut raw_row, file_off)?;
-            let out_row = &mut embeddings[t * self.model_dim..(t + 1) * self.model_dim];
-            for (dst, chunk) in out_row.iter_mut().zip(raw_row.chunks_exact(2)) {
-                *dst = half::bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
-            }
+        for (row, &tok) in embeddings.chunks_exact_mut(self.model_dim).zip(token_ids) {
+            self.embed_rows.read_row(&file, self.embed_offset, tok, &mut raw, &mut scales, row)?;
         }
         let output = self.coprocessor.prefill_embeddings(&embeddings, token_ids.len() as u32, arbiter)?;
         self.prefill_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

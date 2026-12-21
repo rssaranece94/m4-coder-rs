@@ -2157,8 +2157,42 @@ fn read_ollama_f32_vector(
     Ok(out.into_boxed_slice())
 }
 
-/// `(rows, FP16 columns)` of a 2-D weight as loaded for the ANE: packed `U32`/mxfp8 tensors hold four FP8
-/// elements per word, so their FP16 width is `u32_cols * 4`; everything else keeps `shape[1]`.
+/// Decodes one NVFP4 row: byte `j` of `codes` holds element `2j` (low nibble) and `2j + 1` (high nibble) as FP4
+/// E2M1, and each 16-element group shares one E4M3 scale from `scales`; value = `fp4 * e4m3(scale) * global_scale`.
+/// `codes` must hold `out.len() / 2` bytes and `scales` `out.len() / 16`. A non-finite result (an E4M3 NaN scale) is
+/// an error, so the ANE loader falls back to Metal instead of feeding NaN to the ANE.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+pub(crate) fn nvfp4_row_to_f32(
+    codes: &[u8],
+    scales: &[u8],
+    global_scale: f32,
+    out: &mut [f32],
+) -> std::io::Result<()> {
+    if out.len() % 16 != 0 || codes.len() * 2 != out.len() || scales.len() * 16 != out.len() {
+        return Err(invalid_data(format!(
+            "NVFP4 row of {} elements needs {} code bytes and {} scales, got {} and {}",
+            out.len(),
+            out.len() / 2,
+            out.len() / 16,
+            codes.len(),
+            scales.len()
+        )));
+    }
+    for ((group, group_codes), &scale_bits) in out.chunks_exact_mut(16).zip(codes.chunks_exact(8)).zip(scales) {
+        let scale = crate::safetensors_ollama::cpu_e4m3_to_f32(scale_bits) * global_scale;
+        for (pair, &byte) in group.chunks_exact_mut(2).zip(group_codes) {
+            pair[0] = crate::safetensors_ollama::cpu_fp4_to_f32(byte & 0xF) * scale;
+            pair[1] = crate::safetensors_ollama::cpu_fp4_to_f32(byte >> 4) * scale;
+        }
+    }
+    if let Some(index) = out.iter().position(|value| !value.is_finite()) {
+        return Err(invalid_data(format!("NVFP4 element {index} decodes to {}", out[index])));
+    }
+    Ok(())
+}
+
+/// `(rows, FP16 columns)` of a 2-D weight as loaded for the ANE: packed `U32` words hold four FP8 (mxfp8) or eight
+/// FP4 (nvfp4) elements, so their FP16 width is `u32_cols * 4` or `* 8`; everything else keeps `shape[1]`.
 #[cfg(all(feature = "ane", target_os = "macos"))]
 fn ollama_fp16_dims(
     key: &str,
@@ -2173,8 +2207,111 @@ fn ollama_fp16_dims(
         let cols =
             cols.checked_mul(4).ok_or_else(|| invalid_data(format!("mxfp8 column count overflows for {key}")))?;
         Ok((rows, cols))
+    } else if dtype == "U32" && quant_type == "nvfp4" {
+        let cols =
+            cols.checked_mul(8).ok_or_else(|| invalid_data(format!("nvfp4 column count overflows for {key}")))?;
+        Ok((rows, cols))
     } else {
         Ok((rows, cols))
+    }
+}
+
+/// Reads an NVFP4 tensor's packed codes, its `.scale` (E4M3, one per 16 elements) and its `.global_scale`.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn read_nvfp4_parts(
+    header: &crate::safetensors_ollama::BlobHeader,
+    file: &std::fs::File,
+    key: &str,
+    codes_meta: &crate::safetensors_ollama::BlobTensorMeta,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, f32)> {
+    use std::os::unix::fs::FileExt;
+    check_nvfp4_group_size(header, key)?;
+    let read = |meta: &crate::safetensors_ollama::BlobTensorMeta| -> std::io::Result<Vec<u8>> {
+        let (offset, len) = header.range_from_shape(meta)?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact_at(&mut bytes, offset)?;
+        Ok(bytes)
+    };
+    let meta = |suffix: &str| {
+        let name = format!("{key}{suffix}");
+        header.tensors.get(&name).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {name}")))
+    };
+    let scale_meta = meta(".scale")?;
+    let gs_meta = meta(".global_scale")?;
+    let global_scale =
+        crate::safetensors_ollama::read_global_scale_f32(file, header, &format!("{key}.global_scale"), gs_meta)?;
+    if !global_scale.is_finite() {
+        return Err(invalid_data(format!("{key}.global_scale is not finite")));
+    }
+    Ok((read(codes_meta)?, read(scale_meta)?, global_scale))
+}
+
+/// The ANE decode assumes NVFP4's 16-element scale groups; a blob declaring another `group_size` is refused.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn check_nvfp4_group_size(
+    header: &crate::safetensors_ollama::BlobHeader,
+    key: &str,
+) -> std::io::Result<()> {
+    match header.metadata.get("group_size").map(|value| value.trim()) {
+        None | Some("16") => Ok(()),
+        Some(other) => Err(invalid_data(format!("{key}: nvfp4 group_size {other} is not supported on the ANE (needs 16)"))),
+    }
+}
+
+/// How the ANE reads token embedding rows from `key`, and the file offset of its row data. BF16 `[vocab, hidden]`
+/// rows are read as is; NVFP4 (`U32 [vocab, hidden / 8]` codes with `.scale` and `.global_scale`) rows are decoded.
+/// Anything else is an error, so the caller falls back to Metal instead of misreading the rows.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+fn ane_embed_rows(
+    header: &crate::safetensors_ollama::BlobHeader,
+    key: &str,
+    hidden: usize,
+    vocab: usize,
+) -> std::io::Result<(crate::engine::language_model::AneEmbedRows, u64)> {
+    use crate::engine::language_model::AneEmbedRows;
+    let meta =
+        header.tensors.get(key).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {key}")))?;
+    let quant_type = header.metadata.get("quant_type").map(String::as_str).unwrap_or("");
+    let (offset, _) = header.range_from_shape(meta)?;
+    match (meta.dtype.as_str(), quant_type, meta.shape.as_slice()) {
+        ("BF16", _, &[rows, cols]) if rows >= vocab && cols == hidden => Ok((AneEmbedRows::Bf16, offset)),
+        ("U32", "nvfp4", &[rows, cols]) if rows >= vocab && cols.checked_mul(8) == Some(hidden) && hidden % 16 == 0 => {
+            check_nvfp4_group_size(header, key)?;
+            let scale_name = format!("{key}.scale");
+            let scale_meta = header
+                .tensors
+                .get(&scale_name)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {scale_name}")))?;
+            if scale_meta.shape.as_slice() != [rows, hidden / 16] {
+                return Err(invalid_data(format!(
+                    "{scale_name} has shape {:?}, expected [{rows}, {}]",
+                    scale_meta.shape,
+                    hidden / 16
+                )));
+            }
+            let (scale_offset, _) = header.range_from_shape(scale_meta)?;
+            let gs_name = format!("{key}.global_scale");
+            let gs_meta = header
+                .tensors
+                .get(&gs_name)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing {gs_name}")))?;
+            let file = std::fs::File::open(&header.path)?;
+            let global_scale = crate::safetensors_ollama::read_global_scale_f32(&file, header, &gs_name, gs_meta)?;
+            if !global_scale.is_finite() {
+                return Err(invalid_data(format!("{gs_name} is not finite")));
+            }
+            Ok((
+                AneEmbedRows::Nvfp4 {
+                    scale_offset,
+                    global_scale,
+                },
+                offset,
+            ))
+        },
+        (dtype, quant_type, shape) => Err(invalid_data(format!(
+            "{key}: ANE embeddings support BF16 [vocab, {hidden}] or nvfp4, got dtype={dtype} quant_type={quant_type:?} \
+             shape={shape:?}"
+        ))),
     }
 }
 
@@ -2214,6 +2351,35 @@ fn read_ollama_linear_parts_raw(
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         if !copied {
             return Err(invalid_data(format!("ANE surface for {key} is smaller than {elements} FP16 values")));
+        }
+        Ok((rows, cols, vals))
+    } else if t.dtype == "U32" && quant_type == "nvfp4" {
+        let (codes, scales, global_scale) = read_nvfp4_parts(&header, &file, key, t)?;
+        let code_row = cols / 2;
+        let scale_row = cols / 16;
+        if codes.len() != rows * code_row || scales.len() != rows * scale_row {
+            return Err(invalid_data(format!(
+                "{key}: nvfp4 codes/scales hold {}/{} bytes, a {rows}x{cols} weight needs {}/{}",
+                codes.len(),
+                scales.len(),
+                rows * code_row,
+                rows * scale_row
+            )));
+        }
+        let mut row = vec![0.0f32; cols];
+        let mut vals = Vec::with_capacity(elements);
+        for r in 0..rows {
+            nvfp4_row_to_f32(
+                &codes[r * code_row..(r + 1) * code_row],
+                &scales[r * scale_row..(r + 1) * scale_row],
+                global_scale,
+                &mut row,
+            )
+            .map_err(|error| invalid_data(format!("{key} row {r}: {error}")))?;
+            vals.extend(row.iter().map(|&v| half::f16::from_f32(v)));
+            if let Some(col) = vals[r * cols..].iter().position(|value| !value.is_finite()) {
+                return Err(invalid_data(format!("{key} row {r} col {col} overflows FP16")));
+            }
         }
         Ok((rows, cols, vals))
     } else {
@@ -2350,10 +2516,17 @@ fn build_ollama_ane_lfm3(
         eprintln!("[ane] LFM3 embed_tokens header missing; falling back to Metal");
         return None;
     };
-    let embed_meta = embed_header.tensors.get("model.embed_tokens.weight")?;
-    let Ok((embed_offset, _)) = embed_header.range_from_shape(embed_meta) else {
-        eprintln!("[ane] LFM3 embed_tokens data range invalid; falling back to Metal");
-        return None;
+    let (embed_rows, embed_offset) = match ane_embed_rows(
+        &embed_header,
+        "model.embed_tokens.weight",
+        hf.hidden_size as usize,
+        hf.vocab_size as usize,
+    ) {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!("[ane] LFM3 embed_tokens not usable on the ANE ({error}); falling back to Metal");
+            return None;
+        },
     };
     let embed_path = embed_header.path.clone();
     let Ok(output_norm) = read_ollama_f32_vector(manifest, "model.embedding_norm.weight") else {
@@ -2533,6 +2706,7 @@ fn build_ollama_ane_lfm3(
         coprocessor: coproc,
         embed_path,
         embed_offset,
+        embed_rows,
         model_dim: hf.hidden_size as usize,
         vocab_size: hf.vocab_size as usize,
         prefill_count: std::sync::atomic::AtomicUsize::new(0),
