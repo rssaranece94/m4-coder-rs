@@ -2888,6 +2888,165 @@ fn gate6c_live_stream_ane_prefill_metal_decode_parity() {
     });
 }
 
+/// Default prompt lengths for [`gate9_ane_long_prompt_parity_and_timing`]; `UZU_GATE9_LENS` (comma-separated)
+/// overrides them.
+const ANE_LONG_DEFAULT_LENS: [usize; 5] = [4096, 6144, 8192, 12288, 16384];
+
+/// Parses `UZU_GATE9_LENS`; unset, blank or unparsable values give the defaults.
+fn ane_long_lens(raw: Option<&str>) -> Vec<usize> {
+    let parsed = raw
+        .map(|raw| raw.split(',').map(|part| part.trim().parse::<usize>()).collect::<Result<Vec<_>, _>>())
+        .and_then(Result::ok)
+        .filter(|lens| !lens.is_empty() && lens.iter().all(|&len| len >= 64));
+    parsed.unwrap_or_else(|| ANE_LONG_DEFAULT_LENS.to_vec())
+}
+
+#[uzu_test]
+fn ane_long_lens_parsing() {
+    assert_eq!(ane_long_lens(None), ANE_LONG_DEFAULT_LENS);
+    assert_eq!(ane_long_lens(Some("")), ANE_LONG_DEFAULT_LENS);
+    assert_eq!(ane_long_lens(Some("6144, 16384")), [6144, 16384]);
+    assert_eq!(ane_long_lens(Some("4096,8192,")), ANE_LONG_DEFAULT_LENS, "trailing comma");
+    assert_eq!(ane_long_lens(Some("8192,x")), ANE_LONG_DEFAULT_LENS);
+    assert_eq!(ane_long_lens(Some("32")), ANE_LONG_DEFAULT_LENS, "below the ANE minimum batch");
+}
+
+/// ANE prefill above the default 4096-token cap: the prompt's K/V is imported into Metal in several 4096-token
+/// ranges (`ane_import_ranges`), a path the other gates never reach. For each length the live stream (ANE prefill,
+/// Metal decode) must emit the same first greedy token as pure Metal and at least 14 of 16 (as `gate6c_live_stream`),
+/// and the time to first token of both is reported so the cap can be chosen from data. Both models are warmed up
+/// first so pipeline and ANE template compiles do not land in the first measured length.
+/// Named `gate9` (not `gate6*`) so the `real-weights` step's `gate6` filter, which runs at the default cap, does not
+/// select it; `verify-m4.sh --only ane-long` runs it with the cap raised.
+///
+/// Opt-in: it runs only when `UZU_ANE_PREFILL_MAX_TOKENS` is at least the longest length (default lengths
+/// 4096, 6144, 8192, 12288, 16384; `UZU_GATE9_LENS` overrides), otherwise it prints why and passes. Example:
+/// `UZU_ANE_PREFILL_MAX_TOKENS=16384 cargo test -p uzu-engine --features ane --lib -- gate9 --test-threads=1 --nocapture`
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn gate9_ane_long_prompt_parity_and_timing() {
+    let lens = ane_long_lens(std::env::var("UZU_GATE9_LENS").ok().as_deref());
+    let longest = *lens.iter().max().expect("at least one length");
+    let cap = crate::backends::ane::prefill_max_tokens() as usize;
+    if cap < longest {
+        eprintln!(
+            "[gate9] skipped: UZU_ANE_PREFILL_MAX_TOKENS is {cap}, below the longest length {longest}; \
+             set it to at least {longest} to run this gate"
+        );
+        return;
+    }
+    // Assert ANE use regardless of a developer-exported UZU_SIDECAR_ROUTING.
+    crate::engine::sidecar_routing::set_sidecar_routing_mode(
+        crate::engine::sidecar_routing::SidecarRoutingMode::Static,
+    );
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !Path::new(LFM3_MANIFEST).exists() {
+        skip_or_fail("gate9", "LFM3 manifest not present");
+        return;
+    }
+    assert!(crate::backends::ane::is_available(), "gate9 requires the Apple Neural Engine");
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        use crate::engine::language_model::{
+            LanguageModel,
+            stream::{LanguageModelInput, LanguageModelStreamOptions},
+        };
+
+        /// Greedy-decodes 16 tokens; returns them and the seconds until the first one (prefill + one step).
+        async fn generate_16(
+            model: &LanguageModel<Metal>,
+            prompt: &[u64],
+        ) -> (Vec<u64>, f64) {
+            let options = LanguageModelStreamOptions {
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
+                timestamps: None,
+                grammar: None,
+                max_thinking_tokens: None,
+                anchor_c0_tokens: None,
+            };
+            let context_length = prompt.len() as u32 + 64;
+            let mut state = model.create_empty_state(Some(context_length), 42).expect("create stream state");
+            let started = Instant::now();
+            let mut stream =
+                model.stream(&[LanguageModelInput::Tokens(prompt)], &mut state, options).expect("create stream");
+            let mut tokens = Vec::with_capacity(16);
+            let mut first_token_seconds = 0.0;
+            for i in 0..16 {
+                match stream.generate().await.expect("generate token") {
+                    Some(token) => tokens.push(token),
+                    None => break,
+                }
+                if i == 0 {
+                    first_token_seconds = started.elapsed().as_secs_f64();
+                }
+            }
+            stream.close().await.expect("close stream");
+            (tokens, first_token_seconds)
+        }
+
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let metal = engine
+            .load_language_model_with_options(Path::new(LFM3_MANIFEST), None, false)
+            .await
+            .expect("load pure-Metal LFM3");
+        let ane = engine
+            .load_language_model_with_options(Path::new(LFM3_MANIFEST), None, true)
+            .await
+            .expect("load LFM3 with ANE enabled");
+        let binding = ane.ane_lfm3_binding().expect("ANE binding should be attached").clone();
+
+        // Varied code so attention has real work (no single repeated line); deterministic.
+        let text = (0..longest / 8)
+            .map(|i| {
+                format!(
+                    "fn step_{i}(state: &mut [u32], k: usize) -> u32 {{ let v = state[k % {m}] ^ {x}; state[k % {m}] = v.rotate_left({r}); v }}\n",
+                    m = 7 + i % 13,
+                    x = i.wrapping_mul(2_654_435_761) % 1_000_003,
+                    r = i % 31 + 1,
+                )
+            })
+            .collect::<String>();
+        let encoded = ane.tokenizer().encode(text, false).expect("encode gate9 prompt");
+        let ids = encoded.get_ids();
+        assert!(ids.len() >= longest, "prompt text gives {} tokens, need {longest}", ids.len());
+
+        // Warm-up (not measured): Metal pipelines and every ANE bucket template compile here.
+        let warmup = ids[..256].iter().map(|&id| id as u64).collect::<Vec<_>>();
+        let _ = generate_16(&metal, &warmup).await;
+        let _ = generate_16(&ane, &warmup).await;
+
+        let mut failures = Vec::new();
+        for &len in &lens {
+            let prompt = ids[..len].iter().map(|&id| id as u64).collect::<Vec<_>>();
+            let (metal_tokens, metal_seconds) = generate_16(&metal, &prompt).await;
+            let before = binding.prefill_count();
+            let (ane_tokens, ane_seconds) = generate_16(&ane, &prompt).await;
+            let ane_used = binding.prefill_count() == before + 1;
+            let matched = metal_tokens.iter().zip(&ane_tokens).filter(|(a, b)| a == b).count();
+            let first_match = metal_tokens.first() == ane_tokens.first();
+            eprintln!(
+                "[gate9] len={len} ane_used={ane_used} match={matched}/16 first_token_match={first_match} \
+                 metal_ttft={metal_seconds:.2}s ({:.0} tok/s) ane_ttft={ane_seconds:.2}s ({:.0} tok/s) \
+                 ane/metal time={:.1}x",
+                len as f64 / metal_seconds,
+                len as f64 / ane_seconds,
+                ane_seconds / metal_seconds,
+            );
+            if !ane_used {
+                failures.push(format!("len={len}: ANE prefill did not run (fell back to Metal)"));
+            } else if metal_tokens.len() != 16 || ane_tokens.len() != 16 {
+                failures.push(format!("len={len}: short output metal={} ane={}", metal_tokens.len(), ane_tokens.len()));
+            } else if !first_match || matched < 14 {
+                failures.push(format!(
+                    "len={len}: greedy match {matched}/16\n  metal={metal_tokens:?}\n  ane={ane_tokens:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "gate9 failures:\n{}", failures.join("\n"));
+    });
+}
+
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {

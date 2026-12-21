@@ -34,9 +34,9 @@ fn effective_test_threads(
 
 /// Heavy tests (real model weights and the speed/bandwidth gates) are timing-sensitive: they run alone, after the
 /// parallel batch. Same set as the nextest `real-weights` group in `.config/nextest.toml`
-/// (`real_weights|gate3|gate5|gate6|gate7|gate8`). gate3 asserts a wall-clock checkpoint restore time.
+/// (`real_weights|gate3|gate5|gate6|gate7|gate8|gate9`). gate3 asserts a wall-clock checkpoint restore time.
 pub(crate) fn is_heavy_test_name(name: &str) -> bool {
-    ["real_weights", "gate3", "gate5", "gate6", "gate7", "gate8"].iter().any(|marker| name.contains(marker))
+    ["real_weights", "gate3", "gate5", "gate6", "gate7", "gate8", "gate9"].iter().any(|marker| name.contains(marker))
 }
 
 /// Sums two phase results into one run result (exit code and summary).

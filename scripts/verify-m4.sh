@@ -23,6 +23,8 @@
 #   VERIFY_REQUIRE_DROP=1     compactor-contention: assert the drop limit on battery too (also sets UZU_GATE6C_REQUIRE_DROP=1)
 #   VERIFY_ENGINE_FEATURES    cargo features for every uzu-engine test run (default "ane", so gate6c ANE tests compile)
 #   UZU_GATE6B_MIN_TOKS       force the gate6b tok/s floor (default 75 on AC; on battery the speed assert is skipped unless this is set)
+#   UZU_GATE9_LENS            ane-long: comma-separated prompt lengths (default 4096,6144,8192,12288,16384); the step raises
+#                             UZU_ANE_PREFILL_MAX_TOKENS to the longest for that run only
 #   UZU_GOVERNOR_PER_ENGINE=1 kill switch: isolated per-engine governor (do not set when verifying the governor)
 set -euo pipefail
 
@@ -44,7 +46,7 @@ SIDECAR_MODEL="lfm3-sidecar"
 SERVER_TIMEOUT="${VERIFY_SERVER_TIMEOUT:-900}"
 export RUSTC_BOOTSTRAP="${RUSTC_BOOTSTRAP:-1}"
 
-STEPS="metal-build unit server-crates real-weights gate7-lookup ane-cap server-smoke governor-double-load compactor-contention"
+STEPS="metal-build unit server-crates real-weights gate7-lookup ane-cap ane-long server-smoke governor-double-load compactor-contention"
 describe_step() {
   case "$1" in
     metal-build) echo "Metal compile of cli (--features ane) + engine test binary (icb.rs removal)";;
@@ -53,6 +55,7 @@ describe_step() {
     real-weights) echo "real-weight tests serial: real_weights, gate5, gate6, gate7, gate8 (lookup deep verify)";;
     gate7-lookup) echo "prompt-lookup greedy/stochastic parity + speedup (UZU_GATE7_REQUIRE_SPEEDUP=1)";;
     ane-cap) echo "ANE prefill cap: 4096 inclusive on ANE, 4097 and ~4920 fall back to Metal";;
+    ane-long) echo "ANE prefill above 4096 (gate9): multi-range K/V import greedy parity + ANE vs Metal prefill speed";;
     server-smoke) echo "server: blocking/stream/stop, usage spec fields, 2nd-turn prefix-cache reuse, sidecar routing, SIGINT shutdown";;
     governor-double-load) echo "process-wide governor: unit tests (+ opt-in second server)";;
     compactor-contention) echo "coder decode tok/s with and without a concurrent sidecar request";;
@@ -291,7 +294,7 @@ step_metal_build() {
 step_unit() {
   command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
   # Heavy tests load the real models (tens of GiB, minutes each); real-weights and gate7-lookup run them alone.
-  local heavy_skip="--skip real_weights --skip gate5 --skip gate6 --skip gate7 --skip gate8"
+  local heavy_skip="--skip real_weights --skip gate5 --skip gate6 --skip gate7 --skip gate8 --skip gate9"
   if [[ "${VERIFY_UNIT_HEAVY:-0}" == "1" ]]; then heavy_skip=""; note "VERIFY_UNIT_HEAVY=1: heavy model tests included"
   else note "heavy model tests skipped here (real-weights and gate7-lookup run them); VERIFY_UNIT_HEAVY=1 includes them"; fi
   # shellcheck disable=SC2086 # heavy_skip is a fixed list of words
@@ -429,6 +432,19 @@ step_ane_cap() {
   grep "lfm3 prefill fallback" "$log" | sort | uniq -c | sed 's/^/      /' || true
   stop_server "$log" || rc=1
   return "$rc"
+}
+
+# gate9 is opt-in inside the test (it skips unless the ANE cap covers its lengths), so this step raises the cap for
+# its own cargo run only; the server and every other step keep the default 4096.
+step_ane_long() {
+  need_macos || return "$SKIP_RC"
+  need_models "$LFM3_MANIFEST" || return "$SKIP_RC"
+  command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
+  local lens="${UZU_GATE9_LENS:-4096,6144,8192,12288,16384}" longest
+  [[ "$lens" =~ ^[0-9]+(,[0-9]+)*$ ]] || { note "FAIL: UZU_GATE9_LENS='$lens' is not a comma-separated list of numbers"; return 1; }
+  longest="$(tr ',' '\n' <<<"$lens" | sort -n | tail -n 1)"
+  note "lengths: $lens (UZU_ANE_PREFILL_MAX_TOKENS=$longest for this run)"
+  UZU_REQUIRE_REAL_WEIGHTS=1 UZU_GATE9_LENS="$lens" UZU_ANE_PREFILL_MAX_TOKENS="$longest" run_filters ane-long gate9
 }
 
 step_server_smoke() {
