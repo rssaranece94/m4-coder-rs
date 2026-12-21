@@ -13,8 +13,8 @@ pub const WARMUP_PASSES: u64 = 8;
 /// so a bad first selection is corrected quickly.
 pub const PROBE_INTERVAL: u32 = 4;
 /// Upper bound of the probe backoff. A probe that did not change the selection doubles the interval; at the cap a
-/// stable selection pays one probe per 512 passes.
-pub const PROBE_INTERVAL_MAX: u32 = 512;
+/// stable selection pays one probe per 64 passes.
+pub const PROBE_INTERVAL_MAX: u32 = 64;
 /// EWMA weight of a new sample (committed tokens and cost): about the last 5 passes dominate, like `LookupGate`.
 pub const EWMA_ALPHA: f64 = 0.2;
 /// A cost sample is clamped to this multiple of the arm's current cost EWMA, so one host stall (a page-in, a

@@ -180,3 +180,35 @@ fn summary_and_stats_report_counts() {
     assert_eq!(stats.arm_passes.iter().sum::<u64>(), 50);
     assert!(controller.summary().contains("arm"));
 }
+
+/// Whatever phase the probe schedule is in when acceptance improves, the controller returns to the tree arm within
+/// two capped probe intervals (one probe may be spent on the stale estimate), not after hundreds of passes.
+#[uzu_test]
+fn probing_recovers_promptly_at_any_switch_point() {
+    const MAX_RECOVERY_PASSES: usize = 160;
+    let mut worst = 0;
+    for pre in (2000..3100).step_by(7) {
+        let mut controller = DepthController::new(2);
+        simulate(&mut controller, pre, 0, &two_arm(2));
+        assert_eq!(controller.stats().selected, 0, "pre={pre}: plain decode should be selected");
+        let mut recovered = None;
+        let mut previous: Option<usize> = None;
+        for i in 0..2000 {
+            let arm = controller.next_arm();
+            let (committed, seconds) = two_arm(3)(arm, pre + i);
+            controller.record(arm, committed, seconds, previous == Some(arm));
+            previous = Some(arm);
+            if controller.stats().selected == 1 {
+                recovered = Some(i + 1);
+                break;
+            }
+        }
+        let passes = recovered.unwrap_or(usize::MAX);
+        worst = worst.max(passes);
+        assert!(
+            passes <= MAX_RECOVERY_PASSES,
+            "pre={pre}: took {passes} passes to switch back (max {MAX_RECOVERY_PASSES})"
+        );
+    }
+    assert!(worst > 0);
+}
