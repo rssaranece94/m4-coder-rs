@@ -669,6 +669,188 @@ fn run_attention(
     });
 }
 
+/// Environment variable selecting the Accelerate (AMX) attention path for ANE prefill. Default off.
+pub(crate) const ANE_ATTN_ACCELERATE_ENV: &str = "UZU_ANE_ATTN_ACCELERATE";
+
+/// Which CPU implementation runs GQA attention during ANE prefill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttentionBackend {
+    /// Per-row scalar/SIMD loop (`AttnParams::run_range`); the reference.
+    Scalar,
+    /// Per-head `cblas_sgemm` (AMX) for scores and the value mix (`run_attention_accelerate`).
+    Accelerate,
+}
+
+/// Pure parser for [`ANE_ATTN_ACCELERATE_ENV`]. Unset, blank and off values select `Scalar` silently; on values
+/// select `Accelerate`; anything else selects `Scalar` with a warning to print once.
+pub(crate) fn parse_attention_backend(raw: Option<&str>) -> (AttentionBackend, Option<String>) {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (AttentionBackend::Scalar, None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => (AttentionBackend::Scalar, None),
+        "1" | "true" | "on" | "yes" => (AttentionBackend::Accelerate, None),
+        _ => (
+            AttentionBackend::Scalar,
+            Some(format!("[ane] ignoring invalid {ANE_ATTN_ACCELERATE_ENV}={raw:?}; using the scalar attention path")),
+        ),
+    }
+}
+
+/// Effective attention backend (env parsed once per process; any warning printed once).
+fn attention_backend() -> AttentionBackend {
+    static BACKEND: std::sync::OnceLock<AttentionBackend> = std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        let (backend, warning) = parse_attention_backend(std::env::var(ANE_ATTN_ACCELERATE_ENV).ok().as_deref());
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        backend
+    })
+}
+
+/// Query rows per score tile in `run_attention_accelerate`: bounds the score buffer to
+/// `ATTN_ROW_TILE x keys` and skips most of the causally masked upper triangle.
+const ATTN_ROW_TILE: usize = 64;
+
+/// Same result as `run_attention` (to float rounding), computed per head with Accelerate GEMMs:
+/// `S = scale * Q_h K_g^T` over a row tile's key range, a masked softmax per row scaled by the head's sigmoid gate,
+/// then `O_h = P V_g`. Heads are split across the pool when the chunk is large enough (same rule as the scalar path).
+/// Must not be called from inside a pool job. Output is deterministic for a given input.
+fn run_attention_accelerate(
+    pool: &WorkerPool,
+    params: &AttnParams<'_>,
+    out: &mut [f32],
+) -> Result<(), AneError> {
+    use super::accelerate::{exp_shifted_in_place, scale_in_place, sgemm};
+    let (q_dim, kv_dim, nh, hd) = (params.q_dim, params.kv_dim, params.nh, params.hd);
+    let bad = |what: String| Err(AneError::ShapeMismatch(format!("accelerate attention: {what}")));
+    if q_dim == 0 || hd == 0 || nh * hd != q_dim || params.gqa_ratio == 0 || nh % params.gqa_ratio != 0 {
+        return bad(format!("q_dim={q_dim} nh={nh} hd={hd} gqa_ratio={}", params.gqa_ratio));
+    }
+    if (nh / params.gqa_ratio) * hd > kv_dim || out.len() % q_dim != 0 {
+        return bad(format!("kv_dim={kv_dim} out={} q_dim={q_dim}", out.len()));
+    }
+    let chunk_len = out.len() / q_dim;
+    let total = params.prev_len + chunk_len;
+    let gate_end = q_dim + 2 * kv_dim + nh;
+    if params.q_chunk.len() < chunk_len * q_dim
+        || params.k.len() < total * kv_dim
+        || params.v.len() < total * kv_dim
+        || params.total_qkvg < gate_end
+        || params.proj.len() < chunk_len * params.total_qkvg
+    {
+        return bad(format!(
+            "chunk={chunk_len} prev={} q={} k={} v={} proj={} total_qkvg={}",
+            params.prev_len,
+            params.q_chunk.len(),
+            params.k.len(),
+            params.v.len(),
+            params.proj.len(),
+            params.total_qkvg
+        ));
+    }
+    if chunk_len == 0 {
+        return Ok(());
+    }
+    // The P*V GEMM multiplies masked (zero) probabilities by every V row in a tile's key range, so one Inf/NaN V
+    // row would turn rows the scalar path never reads into NaN. Reject non-finite K/V instead (the caller then
+    // falls back to Metal). Rows before `prev_len` were checked when their own chunk ran.
+    let new_kv = params.prev_len * kv_dim..total * kv_dim;
+    if !params.k[new_kv.clone()].iter().chain(&params.v[new_kv]).all(|x| x.is_finite()) {
+        return Err(AneError::NonFinite {
+            stage: "attention k/v",
+        });
+    }
+    let window_start =
+        |q_pos: usize| params.sliding_window.map(|w| q_pos.saturating_sub((w as usize).saturating_sub(1))).unwrap_or(0);
+
+    // One head into `dst` ([chunk_len, hd], row-major), tiling query rows so scores stay small.
+    let one_head = |h: usize, dst: &mut [f32], scores: &mut Vec<f32>| -> Result<(), AneError> {
+        let g = h / params.gqa_ratio;
+        let head_gate = |t: usize| {
+            let gate = params.proj[t * params.total_qkvg + q_dim + 2 * kv_dim + h];
+            1.0f32 / (1.0f32 + (-gate).exp())
+        };
+        for r0 in (0..chunk_len).step_by(ATTN_ROW_TILE) {
+            let r1 = (r0 + ATTN_ROW_TILE).min(chunk_len);
+            let rows = r1 - r0;
+            let k_lo = window_start(params.prev_len + r0);
+            let n_keys = params.prev_len + r1 - k_lo;
+            scores.resize(rows * n_keys, 0.0);
+            sgemm(
+                true,
+                rows,
+                n_keys,
+                hd,
+                params.scale,
+                &params.q_chunk[r0 * q_dim + h * hd..],
+                q_dim,
+                &params.k[k_lo * kv_dim + g * hd..],
+                kv_dim,
+                0.0,
+                scores,
+                n_keys,
+            )?;
+            for dt in 0..rows {
+                let q_pos = params.prev_len + r0 + dt;
+                let (lo, hi) = (window_start(q_pos) - k_lo, q_pos + 1 - k_lo);
+                let row = &mut scores[dt * n_keys..(dt + 1) * n_keys];
+                row[..lo].fill(0.0);
+                row[hi..].fill(0.0);
+                let sum = exp_shifted_in_place(&mut row[lo..hi])?;
+                scale_in_place(&mut row[lo..hi], head_gate(r0 + dt) / sum);
+            }
+            sgemm(
+                false,
+                rows,
+                hd,
+                n_keys,
+                1.0,
+                scores,
+                n_keys,
+                &params.v[k_lo * kv_dim + g * hd..],
+                kv_dim,
+                0.0,
+                &mut dst[r0 * hd..r1 * hd],
+                hd,
+            )?;
+        }
+        Ok(())
+    };
+
+    // Head-major staging buffer, then scatter to the row-major `[chunk_len, q_dim]` layout the caller expects.
+    let mut staged = vec![0.0f32; nh * chunk_len * hd];
+    let head_len = chunk_len * hd;
+    if attention_workers(chunk_len, params.prev_len) <= 1 {
+        let mut scores = Vec::new();
+        for (h, dst) in staged.chunks_mut(head_len).enumerate() {
+            one_head(h, dst, &mut scores)?;
+        }
+    } else {
+        let heads_per_worker = nh.div_ceil(POOL_WORKERS);
+        let first_err: std::sync::Mutex<Option<AneError>> = std::sync::Mutex::new(None);
+        pool.for_each_chunk_mut(&mut staged, heads_per_worker * head_len, |w_idx, block| {
+            let mut scores = Vec::new();
+            for (i, dst) in block.chunks_mut(head_len).enumerate() {
+                if let Err(e) = one_head(w_idx * heads_per_worker + i, dst, &mut scores) {
+                    first_err.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
+                    return;
+                }
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+    }
+    for (h, head) in staged.chunks(head_len).enumerate() {
+        for (t, src) in head.chunks(hd).enumerate() {
+            out[t * q_dim + h * hd..t * q_dim + (h + 1) * hd].copy_from_slice(src);
+        }
+    }
+    Ok(())
+}
+
 /// `SiLU(gate) * up` for channels `ch_base..ch_base + local_ch`, writing `[local_ch, chunk_len]` products into
 /// `dst_blk` and updating the per-token peak. Returns `false` if any product is NaN/inf.
 fn swiglu_block(
@@ -1386,12 +1568,17 @@ impl AneLfm3Coprocessor {
                             total_qkvg: total_qkvg_sz,
                             sliding_window: *sliding_window,
                         };
-                        run_attention(
-                            &self.pool,
-                            &attn,
-                            attention_workers(chunk_len, prev_len),
-                            &mut chunk_attn_out[..chunk_len * q_dim],
-                        );
+                        match attention_backend() {
+                            AttentionBackend::Accelerate => {
+                                run_attention_accelerate(&self.pool, &attn, &mut chunk_attn_out[..chunk_len * q_dim])?
+                            },
+                            AttentionBackend::Scalar => run_attention(
+                                &self.pool,
+                                &attn,
+                                attention_workers(chunk_len, prev_len),
+                                &mut chunk_attn_out[..chunk_len * q_dim],
+                            ),
+                        }
 
                         out_proj_token_scales(&chunk_attn_out, d, chunk_len, &mut token_scales)?;
                         round_bf16_slice(&mut chunk_attn_out[..chunk_len * d]);

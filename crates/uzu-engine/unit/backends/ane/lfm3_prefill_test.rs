@@ -538,3 +538,164 @@ fn ane_prefill_reports_timing_breakdown() {
     assert_eq!(t.cpu() + t.ane + t.io, t.total);
     assert!((0.0..=100.0).contains(&t.ane_share_percent()));
 }
+
+// ---- Accelerate (AMX) attention -------------------------------------------------------------------
+
+/// Random GQA attention inputs with the qkvg row layout the prefill uses.
+fn attn_case(
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    chunk_len: usize,
+    prev_len: usize,
+    seed: u64,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (q_dim, kv_dim) = (nh * hd, nkv * hd);
+    let total_qkvg = q_dim + 2 * kv_dim + nh;
+    let mut seed = seed;
+    // Scale like RMS-normed q/k so scores have a realistic spread.
+    let q = rand_vec(chunk_len * q_dim, &mut seed).into_iter().map(|x| x * 0.5).collect();
+    let proj = rand_vec(chunk_len * total_qkvg, &mut seed);
+    let k = rand_vec((prev_len + chunk_len) * kv_dim, &mut seed).into_iter().map(|x| x * 0.5).collect();
+    let v = rand_vec((prev_len + chunk_len) * kv_dim, &mut seed);
+    (q, proj, k, v)
+}
+
+fn attn_max_rel_err(
+    reference: &[f32],
+    candidate: &[f32],
+) -> f32 {
+    let scale = reference.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-6);
+    reference.iter().zip(candidate).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / scale
+}
+
+#[uzu_test]
+fn accelerate_attention_matches_reference() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    // (nh, nkv, hd, chunk_len, prev_len, window): LFM3 shapes (16/4/128) for full and sliding layers, a cold
+    // start, an odd tail chunk, a chunk shorter than the window, and a small odd geometry.
+    let cases = [
+        (16usize, 4usize, 128usize, 512usize, 1536usize, None),
+        (16, 4, 128, 512, 1536, Some(256u32)),
+        (16, 4, 128, 64, 0, None),
+        (16, 4, 128, 37, 4096, None),
+        (16, 4, 128, 100, 300, Some(256)),
+        (4, 2, 16, 130, 400, Some(48)),
+        (4, 1, 32, 1, 0, None),
+        // GQA ratio 1, heads not divisible by the worker count (pooled), window 1 and window 0 (both one key).
+        (6, 6, 16, 100, 300, Some(1)),
+        (6, 3, 16, 80, 200, Some(0)),
+    ];
+    for (nh, nkv, hd, chunk_len, prev_len, window) in cases {
+        let (q, proj, k, v) = attn_case(nh, nkv, hd, chunk_len, prev_len, 7 + chunk_len as u64);
+        let (q_dim, kv_dim) = (nh * hd, nkv * hd);
+        let params = AttnParams {
+            q_chunk: &q,
+            proj: &proj,
+            k: &k,
+            v: &v,
+            q_dim,
+            kv_dim,
+            nh,
+            hd,
+            gqa_ratio: nh / nkv,
+            scale: 1.0 / (hd as f32).sqrt(),
+            prev_len,
+            total_qkvg: q_dim + 2 * kv_dim + nh,
+            sliding_window: window,
+        };
+        let mut reference = vec![0.0f32; chunk_len * q_dim];
+        run_attention(&pool, &params, 1, &mut reference);
+        let mut fast = vec![f32::NAN; chunk_len * q_dim];
+        run_attention_accelerate(&pool, &params, &mut fast).unwrap();
+        let err = attn_max_rel_err(&reference, &fast);
+        assert!(
+            err < 2e-5,
+            "nh={nh} nkv={nkv} hd={hd} chunk={chunk_len} prev={prev_len} window={window:?}: max rel err {err:e}"
+        );
+        // Deterministic: the same inputs give bit-identical output.
+        let mut again = vec![f32::NAN; chunk_len * q_dim];
+        run_attention_accelerate(&pool, &params, &mut again).unwrap();
+        assert_eq!(bits(&fast), bits(&again), "non-deterministic for chunk={chunk_len} prev={prev_len}");
+    }
+}
+
+#[uzu_test]
+fn accelerate_attention_rejects_non_finite_kv() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    let (nh, nkv, hd, chunk_len, prev_len) = (4usize, 2usize, 16usize, 70usize, 200usize);
+    let (q, proj, k, mut v) = attn_case(nh, nkv, hd, chunk_len, prev_len, 3);
+    let (q_dim, kv_dim) = (nh * hd, nkv * hd);
+    // A non-finite value in the last key row: every query row's tile range includes it via masking only.
+    v[(prev_len + chunk_len - 1) * kv_dim] = f32::INFINITY;
+    let params = AttnParams {
+        q_chunk: &q,
+        proj: &proj,
+        k: &k,
+        v: &v,
+        q_dim,
+        kv_dim,
+        nh,
+        hd,
+        gqa_ratio: nh / nkv,
+        scale: 1.0 / (hd as f32).sqrt(),
+        prev_len,
+        total_qkvg: q_dim + 2 * kv_dim + nh,
+        sliding_window: None,
+    };
+    let mut out = vec![0.0f32; chunk_len * q_dim];
+    let err = run_attention_accelerate(&pool, &params, &mut out).unwrap_err();
+    assert!(matches!(err, AneError::NonFinite { .. }), "{err}");
+}
+
+#[uzu_test]
+fn ane_attention_backend_env_parsing() {
+    assert_eq!(parse_attention_backend(None), (AttentionBackend::Scalar, None));
+    assert_eq!(parse_attention_backend(Some("")), (AttentionBackend::Scalar, None));
+    assert_eq!(parse_attention_backend(Some("0")), (AttentionBackend::Scalar, None));
+    assert_eq!(parse_attention_backend(Some(" 1 ")), (AttentionBackend::Accelerate, None));
+    assert_eq!(parse_attention_backend(Some("true")), (AttentionBackend::Accelerate, None));
+    let (backend, warning) = parse_attention_backend(Some("fast"));
+    assert_eq!(backend, AttentionBackend::Scalar);
+    assert!(warning.unwrap().contains(ANE_ATTN_ACCELERATE_ENV));
+}
+
+/// Reports reference vs Accelerate time for one LFM3 full-attention chunk late in a 16K prompt (no assertion on
+/// speed: timing depends on load; run with --nocapture to see it).
+#[uzu_test]
+fn accelerate_attention_speed_report() {
+    let pool = WorkerPool::new(POOL_WORKERS).unwrap();
+    let (nh, nkv, hd, chunk_len, prev_len) = (16usize, 4usize, 128usize, 512usize, 15872usize);
+    let (q, proj, k, v) = attn_case(nh, nkv, hd, chunk_len, prev_len, 99);
+    let (q_dim, kv_dim) = (nh * hd, nkv * hd);
+    let params = AttnParams {
+        q_chunk: &q,
+        proj: &proj,
+        k: &k,
+        v: &v,
+        q_dim,
+        kv_dim,
+        nh,
+        hd,
+        gqa_ratio: nh / nkv,
+        scale: 1.0 / (hd as f32).sqrt(),
+        prev_len,
+        total_qkvg: q_dim + 2 * kv_dim + nh,
+        sliding_window: None,
+    };
+    let mut reference = vec![0.0f32; chunk_len * q_dim];
+    let started = std::time::Instant::now();
+    run_attention(&pool, &params, attention_workers(chunk_len, prev_len), &mut reference);
+    let scalar = started.elapsed();
+    let mut fast = vec![0.0f32; chunk_len * q_dim];
+    let started = std::time::Instant::now();
+    run_attention_accelerate(&pool, &params, &mut fast).unwrap();
+    let accelerate = started.elapsed();
+    eprintln!(
+        "[ane-attn] chunk={chunk_len} prev={prev_len}: scalar {:.1} ms, accelerate {:.1} ms ({:.1}x), max rel err {:e}",
+        scalar.as_secs_f64() * 1e3,
+        accelerate.as_secs_f64() * 1e3,
+        scalar.as_secs_f64() / accelerate.as_secs_f64(),
+        attn_max_rel_err(&reference, &fast)
+    );
+}

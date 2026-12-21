@@ -8,6 +8,8 @@
 //!   sequence length is below `ANE_PREFILL_MIN_BATCH`.
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
+pub(crate) mod accelerate;
+#[cfg(all(feature = "ane", target_os = "macos"))]
 pub mod iosurface_bridge;
 #[cfg(all(feature = "ane", target_os = "macos"))]
 pub mod lfm3_prefill;
