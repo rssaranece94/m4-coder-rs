@@ -59,10 +59,28 @@ impl MetalSdk {
 
 const METAL_STD: &str = "metal4.1";
 const METAL_MIN_OS: &str = "27.0";
+/// Build-time overrides of [`METAL_STD`] / [`METAL_MIN_OS`], for running on an older macOS (e.g. `metal4.0` / `26.0`
+/// on macOS 26). Unset means the defaults; kernels that need the newer language then fail to compile, loudly.
+const METAL_STD_ENV: &str = "UZU_METAL_STD";
+const METAL_MIN_OS_ENV: &str = "UZU_METAL_MIN_OS";
+
+/// `name`'s value when set and non-blank, else `default`; cargo re-runs the build script when it changes.
+fn env_or(
+    name: &str,
+    default: &str,
+) -> String {
+    println!("cargo::rerun-if-env-changed={name}");
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default.to_owned())
+}
 
 #[derive(Debug)]
 pub struct MetalToolchain {
     sdk: MetalSdk,
+    metal_std: String,
     use_metal_toolchain: bool,
     opt_flags: Box<[OsString]>,
     extra_options: Box<[OsString]>,
@@ -110,15 +128,22 @@ impl MetalToolchain {
             }
         }
 
+        let metal_std = env_or(METAL_STD_ENV, METAL_STD);
+        let metal_min_os = env_or(METAL_MIN_OS_ENV, METAL_MIN_OS);
+        if metal_std != METAL_STD || metal_min_os != METAL_MIN_OS {
+            println!(
+                "cargo::warning=Metal kernels built with -std={metal_std}, min OS {metal_min_os} ({METAL_STD_ENV}/{METAL_MIN_OS_ENV} override)"
+            );
+        }
         let extra_options: Box<[OsString]> =
-            Box::new([OsString::from(format!("-m{}-version-min={METAL_MIN_OS}", sdk.os()))]);
+            Box::new([OsString::from(format!("-m{}-version-min={metal_min_os}", sdk.os()))]);
 
         let cache_key = {
             let mut hasher = blake3::Hasher::new();
 
             hasher.update(sdk.to_str().as_bytes());
             hasher.update(b"\0");
-            hasher.update(METAL_STD.as_bytes());
+            hasher.update(metal_std.as_bytes());
             hasher.update(b"\0");
             for flag in opt_flags.iter().chain(extra_options.iter()) {
                 hasher.update(flag.as_encoded_bytes());
@@ -142,6 +167,7 @@ impl MetalToolchain {
 
         Ok(Self {
             sdk,
+            metal_std,
             use_metal_toolchain,
             opt_flags,
             extra_options,
@@ -195,7 +221,10 @@ impl MetalToolchain {
         let depfile_path = NamedTempFile::new().context("cannot create temporary file")?;
 
         let mut cmd = self.xcrun();
-        cmd.arg("metal").args(["-x", "metal"]).arg(format!("-std={METAL_STD}")).args(self.extra_options.as_ref());
+        cmd.arg("metal")
+            .args(["-x", "metal"])
+            .arg(format!("-std={}", self.metal_std))
+            .args(self.extra_options.as_ref());
 
         self.add_common_args(&mut cmd);
 
@@ -254,7 +283,10 @@ impl MetalToolchain {
         let source = NamedTempFile::new().context("cannot create intrinsic probe")?;
         fs::write(source.path(), probe).context("cannot write intrinsic probe")?;
         let mut cmd = self.xcrun();
-        cmd.arg("metal").args(["-x", "metal"]).arg(format!("-std={METAL_STD}")).args(self.extra_options.as_ref());
+        cmd.arg("metal")
+            .args(["-x", "metal"])
+            .arg(format!("-std={}", self.metal_std))
+            .args(self.extra_options.as_ref());
         self.add_common_args(&mut cmd);
         let result = cmd
             .arg("-I")
@@ -300,7 +332,7 @@ impl MetalToolchain {
         let mut cmd = self.xcrun();
         cmd.arg("metal")
             .args(["-x", "metal"])
-            .arg(format!("-std={METAL_STD}"))
+            .arg(format!("-std={}", self.metal_std))
             .args(self.extra_options.as_ref())
             .args(self.opt_flags.as_ref());
 

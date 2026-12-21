@@ -190,7 +190,7 @@ struct MxuMmaCore {
           const short2 position = FragmentOps::get_position(lane);
           // Release each W2 stripe as it is transformed to avoid extra spills with output bias.
           const bool store_stripe = Right::BITS == 2 && apply_bias;
-          const auto* factors = rht_factors + block_col + tile_col_offset;
+          const device int32_t* factors = rht_factors + block_col + tile_col_offset;
           const auto output_value = [&](float4 value, short column) {
             const float4 sign = float4(load_vec4(factors + column));
             return apply_bias ? fma(value, sign, float4(load_vec4(bias_simdgroup + column))) : value * sign;

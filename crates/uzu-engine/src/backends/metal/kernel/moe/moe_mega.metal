@@ -298,7 +298,7 @@ METAL_FUNC void route_matrix_batch(
     if (sg == 0 && lane == 0) {
       while (atomic_load_explicit(arrived, memory_order_relaxed) != expected) {
       }
-      atomic_thread_fence(mem_flags::mem_device, memory_order_acquire, thread_scope_device);
+      mega_device_acquire_fence();
     }
     threadgroup_barrier(mem_flags::mem_device);
     if (token < sh.batch) {
@@ -350,7 +350,7 @@ rotate_trellis_input(MoeCtx ctx, device atomic_uint* done, uint workers, uint wo
 METAL_FUNC void rotate_trellis_hidden_chunk(MoeCtx ctx, WorkChunk w, device atomic_uint* done, uint sg, uint lane) {
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   if (sg == 0 && lane == 0)
-    ctx.tgm[0] = as_type<float>(atomic_fetch_add_explicit(done, 1u, memory_order_acq_rel, mem_flags::mem_device));
+    ctx.tgm[0] = as_type<float>(mega_fetch_add_acq_rel(done, 1u));
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   bool last = as_type<uint>(ctx.tgm[0]) + 1u == ctx.sh.hidden_blocks();
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1535,7 +1535,7 @@ KERNEL(MoeMega)(
   uint tiles = router_side == 1 ? div_ceil(num_routed_total_experts, 4u) + (has_shared_gate ? 1u : 0u)
                                 : div_ceil(row_tiles, 4u) * token_tiles;
   RouterSchedule rs{workers, row_tiles, token_tiles, tiles, router_parts};
-  auto& sync = *reinterpret_cast<device BatchSync*>(arrivals + (router_side == 1 ? batch_dim : token_tiles) * 16);
+  device BatchSync& sync = *reinterpret_cast<device BatchSync*>(arrivals + (router_side == 1 ? batch_dim : token_tiles) * 16);
   clear_down_accum(ctx, sync, workers, MOE_SIMDGROUPS, worker, simdgroup, lane);
   uint rotators = 0u;
   if constexpr (TRELLIS)

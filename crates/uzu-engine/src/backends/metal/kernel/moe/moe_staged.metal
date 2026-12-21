@@ -236,7 +236,7 @@ KERNEL(MoeGroupExperts)(
   uint expert = expert_group * 4u + sg;
   if (expert >= num_routed)
     return;
-  auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
+  device StagedSync& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
   device atomic_uint* counts = sync_raw + sizeof(StagedSync) / sizeof(atomic_uint);
   uint count = atomic_load_explicit(counts + expert, memory_order_relaxed);
   if (count == 0)
@@ -267,7 +267,7 @@ KERNEL(MoeSortChunksLpt)(
     uint tg GROUPS(1)
 ) {
   const uint tid = sg * 32u + lane;
-  auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
+  device StagedSync& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
   const uint n = atomic_load_explicit(&sync.chunk_count, memory_order_relaxed);
   if (n == 0u)
     return;
@@ -535,7 +535,7 @@ KERNEL(MoeGateUp)(
   constexpr bool MXU = staged_is_mxu(MATMUL);
   constexpr uint CHUNK = MXU ? 32u : 16u;
   const uint blocks = int8_mxu ? (hidden_dim / 64u) : (hidden_dim / 32u);
-  auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
+  device StagedSync& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
   const device StagedChunk* chunks = reinterpret_cast<const device StagedChunk*>(chunks_raw);
   uint total_chunks =
       grouped
@@ -739,7 +739,7 @@ KERNEL(MoeDown)(
   constexpr uint CHUNK = MXU ? 32u : 16u;
   const uint tile_rows = int8_mxu ? 32u : 16u;
   const uint n_tiles = div_ceil(model_dim, tile_rows);
-  auto& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
+  device StagedSync& sync = *reinterpret_cast<device StagedSync*>(sync_raw);
   const device StagedChunk* chunks = reinterpret_cast<const device StagedChunk*>(chunks_raw);
   uint total_chunks =
       grouped
