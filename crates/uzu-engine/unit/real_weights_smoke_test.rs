@@ -3053,6 +3053,103 @@ fn gate9_ane_long_prompt_parity_and_timing() {
     });
 }
 
+/// Battery rule of `auto` sidecar routing on real weights, through the real routing call site: with the coder idle,
+/// an eligible prompt at or above the battery minimum goes to the ANE only while the Mac is on battery; shorter
+/// prompts, AC power, or the rule switched off keep today's Metal routing; an active coder still uses the ANE.
+/// Checks against whatever power source the machine is on now (never skips); run once unplugged and once plugged in.
+#[cfg(all(feature = "ane", target_os = "macos"))]
+#[uzu_test]
+fn gate6e_battery_routing_follows_power_source() {
+    use crate::engine::{power_source, sidecar_routing as routing};
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !Path::new(LFM3_MANIFEST).exists() {
+        skip_or_fail("gate6e_battery_routing", "LFM3 manifest not present");
+        return;
+    }
+    assert!(crate::backends::ane::is_available(), "gate6e requires the Apple Neural Engine");
+    let source = power_source::current_power_source();
+    assert_ne!(source, power_source::PowerSource::Unknown, "could not read the power source");
+    let on_battery = source.is_battery();
+    eprintln!("[gate6e] power source: {source:?}");
+
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        use crate::engine::language_model::stream::{LanguageModelInput, LanguageModelStreamOptions};
+        let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+        let lfm3 = engine
+            .load_language_model_with_options(Path::new(LFM3_MANIFEST), None, true)
+            .await
+            .expect("load LFM3 with ANE enabled");
+        let binding = lfm3.ane_lfm3_binding().expect("ANE binding should be attached").clone();
+        let text = (0..600)
+            .map(|i| format!("fn route_{i}(x: u64) -> u64 {{ x.rotate_left({}) ^ {} }}\n", i % 31 + 1, i * 7919))
+            .collect::<String>();
+        let ids = lfm3.tokenizer().encode(text, false).expect("encode").get_ids().to_vec();
+        // The rule's minimum for this test: the default, or the ANE window if someone lowered it below that.
+        let min = routing::BATTERY_MIN_TOKENS_DEFAULT.min(crate::backends::ane::prefill_max_tokens() as usize);
+        assert!(ids.len() >= min, "prompt gives {} tokens, need {min}", ids.len());
+        assert!(min / 2 >= crate::backends::ane::ANE_PREFILL_MIN_BATCH as usize, "ANE window too small for gate6e");
+
+        // Runs one 2-token generation and reports whether the ANE prefill ran.
+        let used_ane = async |len: usize| -> bool {
+            let prompt = ids[..len].iter().map(|&id| id as u64).collect::<Vec<_>>();
+            let options = LanguageModelStreamOptions {
+                sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
+                timestamps: None,
+                grammar: None,
+                max_thinking_tokens: None,
+                anchor_c0_tokens: None,
+            };
+            let mut state = lfm3.create_empty_state(Some(len as u32 + 16), 42).expect("state");
+            let before = binding.prefill_count();
+            let mut stream = lfm3.stream(&[LanguageModelInput::Tokens(&prompt)], &mut state, options).expect("stream");
+            for _ in 0..2 {
+                assert!(stream.generate().await.expect("generate").is_some());
+            }
+            stream.close().await.expect("close");
+            binding.prefill_count() == before + 1
+        };
+
+        // Restores the process-wide routing state on every exit, including a panic part-way.
+        struct RestoreRouting(routing::SidecarRoutingMode);
+        impl Drop for RestoreRouting {
+            fn drop(&mut self) {
+                routing::set_battery_routing(None);
+                routing::set_sidecar_routing_mode(self.0);
+            }
+        }
+        let _restore = RestoreRouting(routing::sidecar_routing_mode());
+        routing::set_sidecar_routing_mode(routing::SidecarRoutingMode::Auto);
+        let rule_on = routing::BatteryRouting {
+            enabled: true,
+            min_tokens: min,
+        };
+        routing::set_battery_routing(Some(rule_on));
+        let long = used_ane(min).await;
+        let short = used_ane(min / 2).await;
+        routing::set_battery_routing(Some(routing::BatteryRouting {
+            enabled: false,
+            ..rule_on
+        }));
+        let rule_off = used_ane(min).await;
+        routing::set_battery_routing(Some(rule_on));
+        let coder_busy = {
+            let _coder = engine.governor().arbiter().acquire_coder();
+            used_ane(min / 2).await
+        };
+        drop(_restore);
+
+        eprintln!(
+            "[gate6e] on_battery={on_battery}: {min} tokens ane={long}, {} tokens ane={short}, rule off ane={rule_off}, coder busy ane={coder_busy}",
+            min / 2
+        );
+        assert_eq!(long, on_battery, "{min}-token prompt, coder idle, rule on: ANE only on battery");
+        assert!(!short, "a prompt below the battery minimum stays on Metal");
+        assert!(!rule_off, "with the rule off, an idle coder keeps Metal routing");
+        assert!(coder_busy, "an active coder still routes to the ANE");
+    });
+}
+
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn gate6c_concurrent_4k_ane_prefill_and_qwen4_tg128() {

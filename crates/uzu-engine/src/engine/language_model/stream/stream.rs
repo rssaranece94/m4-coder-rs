@@ -835,15 +835,32 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
 
         let arbiter = self.model.engine.governor().arbiter();
-        if crate::engine::sidecar_routing::choose_sidecar_prefill_device(
-            crate::engine::sidecar_routing::sidecar_routing_mode(),
-            true,
-            arbiter.active_coder_count() > 0,
-        ) == crate::engine::sidecar_routing::PrefillDevice::Metal
         {
-            arbiter.record_sidecar_prefill_on_metal_by_routing();
-            eprintln!("[ane] lfm3 prefill routed to Metal: GPU idle (auto routing)");
-            return Ok(None);
+            use crate::engine::sidecar_routing as routing;
+            let mode = routing::sidecar_routing_mode();
+            let coder_active = arbiter.active_coder_count() > 0;
+            let battery = routing::battery_routing();
+            // The power source is only queried when the opt-in rule could use it.
+            let on_battery = battery.enabled
+                && mode == routing::SidecarRoutingMode::Auto
+                && !coder_active
+                && crate::engine::power_source::current_power_source().is_battery();
+            let (device, reason) = routing::choose_sidecar_prefill_device_with_battery(
+                mode,
+                true,
+                coder_active,
+                battery,
+                on_battery,
+                tokens.len(),
+            );
+            if device == routing::PrefillDevice::Metal {
+                arbiter.record_sidecar_prefill_on_metal_by_routing();
+                eprintln!("[ane] lfm3 prefill routed to Metal: {}", reason.describe());
+                return Ok(None);
+            }
+            if reason == routing::RouteReason::OnBattery {
+                eprintln!("[ane] lfm3 prefill routed to ANE: {}", reason.describe());
+            }
         }
 
         let started = std::time::Instant::now();
