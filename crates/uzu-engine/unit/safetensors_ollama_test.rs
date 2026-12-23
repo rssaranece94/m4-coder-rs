@@ -237,6 +237,34 @@ fn ple_fast_lookup_second_call_hits_decoded_cache() {
 }
 
 #[uzu_test]
+fn ple_clear_row_caches_empties_both_caches_and_bytes_are_unchanged() {
+    let (root, slow, fast) = varied_tables("ple-clear-caches");
+    let ids: Vec<u32> = (0..100u32).map(|i| i * 2 + 1).collect();
+    let expected = slow_rows(&slow, &ids);
+    // Warm both caches: the fast path fills the decoded cache and the packed cache.
+    assert_fast_matches(&fast, &ids, &expected);
+    let warm = assert_fast_matches(&fast, &ids, &expected);
+    assert_eq!(warm.decoded_hits, ids.len() as u64);
+    assert!(fast.cache_stats().entries > 0);
+    fast.clear_row_caches();
+    assert_eq!((fast.cache_stats().entries, fast.cache_stats().resident_bytes), (0, 0));
+    assert_eq!(fast.decoded_cache.get().unwrap().stats().entries, 0);
+    // Decoded cache is empty too: every row is a miss again and goes to mmap, bytes unchanged.
+    let cold = assert_fast_matches(&fast, &ids, &expected);
+    assert_eq!((cold.decoded_hits, cold.packed_hits, cold.mmap_reads), (0, 0, ids.len() as u64));
+    // The scalar path's packed cache is cleared as well, and still returns identical bytes.
+    fast.clear_row_caches();
+    let mut row = vec![0u8; ROW_ELEMS * 2];
+    let scalar = fast.lookup_global_bf16_row_stats(ids[0], ROW_ELEMS, &mut row).unwrap();
+    assert_eq!(row, expected[0]);
+    assert_eq!((scalar.mmap_reads, scalar.packed_hits), (1, 0));
+    assert_eq!(fast.decoded_cache.get().unwrap().stats().entries, 0);
+    // Clearing a table whose decoded cache was never created is fine.
+    slow.clear_row_caches();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
 fn ple_fast_lookup_out_of_range_id_errors_like_slow() {
     let (root, slow, fast) = varied_tables("ple-fast-oob");
     let ids = [5u32, 240, 7, u32::MAX];

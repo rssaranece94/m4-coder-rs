@@ -320,6 +320,12 @@ impl<B: Backend> Decoder<B> {
         })
     }
 
+    /// Test-facing: empties the in-process PLE row caches (packed and decoded); the OS page cache is untouched.
+    #[allow(dead_code)]
+    pub(crate) fn clear_ple_row_caches(&self) {
+        self.transformer.clear_ple_row_caches();
+    }
+
     pub fn has_ngram_embeddings(&self) -> bool {
         self.transformer.has_ngram_embeddings()
     }

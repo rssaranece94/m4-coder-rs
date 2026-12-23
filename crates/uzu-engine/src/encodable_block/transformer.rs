@@ -673,6 +673,14 @@ impl<B: Backend> Transformer<B> {
         })
     }
 
+    /// Test-facing: empties the in-process PLE row caches of every layer.
+    #[allow(dead_code)]
+    pub(crate) fn clear_ple_row_caches(&self) {
+        for layer in self.layers.iter() {
+            layer.clear_ple_row_caches();
+        }
+    }
+
     pub fn has_ngram_embeddings(&self) -> bool {
         self.schedule.first_ngram_step.is_some()
     }

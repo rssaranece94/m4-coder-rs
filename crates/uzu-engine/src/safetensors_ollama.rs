@@ -921,6 +921,15 @@ impl OllamaShardedPleTable {
         })
     }
 
+    /// Test-facing: empties the packed and decoded row caches (not the OS page cache). Counters are cumulative and
+    /// untouched; a no-op unless called.
+    pub(crate) fn clear_row_caches(&self) {
+        self.hot_cache.clear();
+        if let Some(decoded) = self.decoded_cache.get() {
+            decoded.clear();
+        }
+    }
+
     fn decoded_cache(&self) -> &HotRowLruCache {
         self.decoded_cache.get_or_init(|| HotRowLruCache::new(self.hot_cache.stats().max_bytes, None))
     }

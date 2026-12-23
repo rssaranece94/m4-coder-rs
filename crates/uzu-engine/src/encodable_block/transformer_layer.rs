@@ -526,6 +526,14 @@ impl<B: Backend> TransformerLayer<B> {
         self.prologue.iter().chain(self.epilogue.iter()).any(|op| op.as_ngram_injection().is_some())
     }
 
+    /// Test-facing: empties the in-process PLE row caches of this layer's n-gram tables.
+    #[allow(dead_code)]
+    pub(crate) fn clear_ple_row_caches(&self) {
+        for op in self.prologue.iter().chain(self.epilogue.iter()).filter_map(|op| op.as_ngram_injection()) {
+            op.ngram_embedding().clear_ple_row_caches();
+        }
+    }
+
     pub fn ngram_injections<'a, 's>(
         &'a self,
         states: &'s mut StreamOpStates<B>,

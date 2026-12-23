@@ -448,6 +448,11 @@ impl EmbeddingTableDisk {
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
         Err(EmbeddingTableDiskError::UnsupportedPlatform)
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_ple_row_caches(&self) {
+        match *self {}
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -526,6 +531,14 @@ impl EmbeddingTableDisk {
     #[allow(dead_code)]
     pub fn hot_cache(&self) -> &Arc<HotRowLruCache> {
         &self.hot_cache
+    }
+
+    /// Test-facing: empties the in-process row caches of a sharded PLE table (no-op for other tables).
+    #[allow(dead_code)]
+    pub(crate) fn clear_ple_row_caches(&self) {
+        if let Some(ple) = &self.sharded_ple {
+            ple.clear_row_caches();
+        }
     }
 
     #[allow(dead_code)]

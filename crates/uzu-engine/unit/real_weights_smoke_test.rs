@@ -3463,6 +3463,16 @@ fn gate5_prompt_restore_point_two_turn_retry() {
     });
 }
 
+/// Headline numbers of one [`gate10_measure`] run, for cross-run summary lines.
+#[derive(Clone, Copy, Default)]
+struct Gate10Metrics {
+    tok_s: f64,
+    gpu_idle_ms: Option<f64>,
+    ple_wall_ms_per_pass: Option<f64>,
+    ple_mmap_reads_per_pass: Option<f64>,
+    ple_unique_per_pass: Option<f64>,
+}
+
 /// Decodes `timed_tokens` tokens after `warmup_tokens` with an in-process timestamp collector, then prints one
 /// `[gate10]` line per span name (digits in names are folded to `#`): count, total ms, mean ms per pass and per token.
 /// Measurement only: the only assertions are sanity checks.
@@ -3472,7 +3482,8 @@ async fn gate10_measure(
     prompt_ids: &[u64],
     warmup_tokens: usize,
     timed_tokens: usize,
-) -> Vec<u64> {
+    clear_before_timing: bool,
+) -> (Vec<u64>, Gate10Metrics) {
     use crate::{
         backends::common::{TimestampSource, TimestampSpan},
         utils::timestamps::TimestampSender,
@@ -3501,6 +3512,10 @@ async fn gate10_measure(
             },
             None => break,
         }
+    }
+    // Prefill and warm-up refill the PLE row caches, so a "cold" run empties them again right before timing.
+    if clear_before_timing {
+        model.decoder().clear_ple_row_caches();
     }
     // Sharded-PLE counters cover the timed region only (warm-up lookups are discarded).
     let _ = crate::encodable_block::embedding_table_disk::ple_lookup_stats_take();
@@ -3549,6 +3564,10 @@ async fn gate10_measure(
         entry.1 += (s.end - s.start).as_secs_f64() * 1e3;
     }
     let passes = agg.get(&(false, "encode layers".to_string())).map_or(0, |e| e.0).max(1);
+    let mut metrics = Gate10Metrics {
+        tok_s: timed as f64 / (wall_ms / 1e3),
+        ..Default::default()
+    };
     eprintln!(
         "[gate10] {label}: {timed} tokens in {wall_ms:.1} ms = {:.2} tok/s, ~{passes} forward passes (count of 'encode layers')",
         timed as f64 / (wall_ms / 1e3)
@@ -3556,6 +3575,9 @@ async fn gate10_measure(
     if ple.calls > 0 {
         let n = ple.calls as f64;
         let ms = |ns: u64| ns as f64 / 1e6 / n;
+        metrics.ple_wall_ms_per_pass = Some(ms(ple.wall_ns));
+        metrics.ple_mmap_reads_per_pass = Some(ple.mmap_reads as f64 / n);
+        metrics.ple_unique_per_pass = Some(ple.unique as f64 / n);
         eprintln!(
             "[gate10] {label} ple (per pass, {} lookups): ids={:.1} unique={:.1} decoded_hits={:.1} packed_hits={:.1} \
              mmap_reads={:.1} fetch={:.3} ms dequant={:.3} ms (thread-summed) wall={:.3} ms",
@@ -3603,6 +3625,7 @@ async fn gate10_measure(
         busy_ms += (ce - cs).as_secs_f64() * 1e3;
     }
     if busy_ms > 0.0 {
+        metrics.gpu_idle_ms = Some((wall_ms - busy_ms).max(0.0));
         eprintln!(
             "[gate10] {label}: GPU busy={busy_ms:.1} ms of wall={wall_ms:.1} ms; GPU idle ~= {:.1} ms ({:.1}%), {:.3} ms/token",
             (wall_ms - busy_ms).max(0.0),
@@ -3612,7 +3635,7 @@ async fn gate10_measure(
     } else {
         eprintln!("[gate10] {label}: no GPU spans recorded, GPU idle unavailable");
     }
-    tokens
+    (tokens, metrics)
 }
 
 /// Restores the process-global PLE fast-lookup flag when dropped, also while unwinding from a failed assert.
@@ -3649,16 +3672,56 @@ fn gate10_decode_pass_timing() {
             );
             let ids: Vec<u64> =
                 model.tokenizer().encode(prompt.as_str(), false).expect("encode").get_ids().iter().map(|&id| id as u64).collect();
-            // Same model for all runs, so the packed-row cache is warm after the first: compare the fast run against
-            // the second slow run ("warm"), which starts from the same cache state.
-            crate::engine::ple_lookup_config::set_ple_fast_lookup(false);
-            let slow = gate10_measure("qwen4+dflash2", &model, &ids, 32, 256).await;
-            crate::engine::ple_lookup_config::set_ple_fast_lookup(true);
-            let fast = gate10_measure("qwen4+dflash2 +ple-fast", &model, &ids, 32, 256).await;
-            crate::engine::ple_lookup_config::set_ple_fast_lookup(false);
-            let slow_warm = gate10_measure("qwen4+dflash2 warm", &model, &ids, 32, 256).await;
-            assert_eq!(slow, fast, "[gate10] qwen4+dflash2: fast PLE lookup changed the generated tokens");
-            assert_eq!(slow, slow_warm, "[gate10] qwen4+dflash2: a repeated run changed the generated tokens");
+            // The in-process PLE row caches (packed + decoded) are emptied before each cold run, so the fast path's
+            // parallel-miss path is actually exercised. The OS page cache cannot be dropped without sudo and stays
+            // warm after the first run: "cold#1" may include first-touch file I/O for slow only (pages can already be
+            // resident from an earlier process), and "cold#2" compares
+            // in-process-cold, OS-warm. The two warm runs follow without clearing.
+            eprintln!(
+                "[gate10] note: OS page cache stays warm after the first run (cannot drop it without sudo); slow cold#1 \
+                 may include first-touch file I/O, cold#2 pair compares in-process-cold, OS-warm"
+            );
+            let clear = || model.decoder().clear_ple_row_caches();
+            let run = |label: &'static str, fast: bool, clear_first: bool| {
+                if clear_first {
+                    clear();
+                }
+                crate::engine::ple_lookup_config::set_ple_fast_lookup(fast);
+                // Cold runs also clear after warm-up, right before timing.
+                gate10_measure(label, &model, &ids, 32, 256, clear_first)
+            };
+            let (t_slow1, _) = run("qwen4+dflash2 slow cold#1", false, true).await;
+            let (t_fast1, _) = run("qwen4+dflash2 fast cold#1", true, true).await;
+            let (t_slow2, m_slow2) = run("qwen4+dflash2 slow cold#2", false, true).await;
+            let (t_fast2, m_fast2) = run("qwen4+dflash2 fast cold#2", true, true).await;
+            let (t_fast_w, m_fast_w) = run("qwen4+dflash2 fast warm", true, false).await;
+            let (t_slow_w, m_slow_w) = run("qwen4+dflash2 slow warm", false, false).await;
+            for (name, tokens) in [
+                ("fast cold#1", &t_fast1),
+                ("slow cold#2", &t_slow2),
+                ("fast cold#2", &t_fast2),
+                ("fast warm", &t_fast_w),
+                ("slow warm", &t_slow_w),
+            ] {
+                assert_eq!(&t_slow1, tokens, "[gate10] qwen4+dflash2: {name} changed the generated tokens vs slow cold#1");
+            }
+            let fmt = |v: Option<f64>| v.map_or("n/a".to_string(), |x| format!("{x:.1}"));
+            for (pair, fast, slow) in [("cold#2", m_fast2, m_slow2), ("warm", m_fast_w, m_slow_w)] {
+                eprintln!(
+                    "[gate10] summary {pair}: fast {:.2} vs slow {:.2} tok/s ({:+.1}%); GPU idle ms fast {} vs slow {}; ple wall ms/pass fast {} vs slow {}; mmap_reads/pass fast {} vs slow {}; unique/pass fast {} vs slow {}",
+                    fast.tok_s,
+                    slow.tok_s,
+                    100.0 * (fast.tok_s / slow.tok_s - 1.0),
+                    fmt(fast.gpu_idle_ms),
+                    fmt(slow.gpu_idle_ms),
+                    fmt(fast.ple_wall_ms_per_pass),
+                    fmt(slow.ple_wall_ms_per_pass),
+                    fmt(fast.ple_mmap_reads_per_pass),
+                    fmt(slow.ple_mmap_reads_per_pass),
+                    fmt(fast.ple_unique_per_pass),
+                    fmt(slow.ple_unique_per_pass)
+                );
+            }
         });
     } else {
         skip_or_fail("gate10", "qwen4 base or dflash2 Ollama manifest not present");
@@ -3674,7 +3737,7 @@ fn gate10_decode_pass_timing() {
                 331, 2251, 72, 1492, 40238, 20, 415, 267, 8771, 2982, 6581, 22, 124900, 207, 124899, 63514, 207,
                 124901,
             ];
-            gate10_measure("lfm3", &model, &ids, 16, 128).await;
+            gate10_measure("lfm3", &model, &ids, 16, 128, false).await;
         });
     } else {
         skip_or_fail("gate10", "lfm3 Ollama manifest not present");
