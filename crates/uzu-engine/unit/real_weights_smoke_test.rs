@@ -4791,24 +4791,29 @@ fn gate12_screened_head() {
 
     if Path::new(QWEN4_MANIFEST).exists() {
         runtime.block_on(async {
-            let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
             let prompt = format!(
                 "<|im_start|>system\nYou are a precise coding assistant. Output only code.<|im_end|>\n<|im_start|>user\n\
                  Here is a Rust file:\n\n```rust\n{GATE7_SOURCE}\n```\n\nWrite a `#[cfg(test)] mod tests` block with new \
                  unit tests for this file. Output only the tests module.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n"
             );
-            let plain = engine.load_language_model(Path::new(QWEN4_MANIFEST)).await.expect("load Qwen4");
-            let ids: Vec<u64> = plain
-                .tokenizer()
-                .encode(prompt.as_str(), false)
-                .expect("encode")
-                .get_ids()
-                .iter()
-                .map(|&id| id as u64)
-                .collect();
-            gate12_compare("qwen4", &plain, &ids, 32, 256).await;
-            drop(plain);
+            // Plain Qwen4 in its own engine: the governor counts the device's allocated bytes, so the plain model's
+            // buffers must be gone (engine dropped, as in the other gates) before Qwen4 + DFlash2 is loaded.
+            let ids: Vec<u64> = {
+                let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+                let plain = engine.load_language_model(Path::new(QWEN4_MANIFEST)).await.expect("load Qwen4");
+                let ids: Vec<u64> = plain
+                    .tokenizer()
+                    .encode(prompt.as_str(), false)
+                    .expect("encode")
+                    .get_ids()
+                    .iter()
+                    .map(|&id| id as u64)
+                    .collect();
+                gate12_compare("qwen4", &plain, &ids, 32, 256).await;
+                ids
+            };
             if Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
+                let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine for spec");
                 let model = engine
                     .load_language_model_with_drafter(
                         Path::new(QWEN4_MANIFEST),
