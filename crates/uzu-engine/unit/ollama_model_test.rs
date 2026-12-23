@@ -501,6 +501,7 @@ fn l9_ane_preflight_bytes_match_real_load_bytes() {
 // ---- NVFP4 weights and embeddings for the ANE LFM3 loader ----
 
 /// E4M3 0x38 = 1.0, 0x40 = 2.0; FP4 E2M1 nibbles 1 = 0.5, 2 = 1.0, 7 = 6.0, 9 = -0.5.
+#[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn ane_nvfp4_row_decode_matches_reference() {
     // 16 elements: one scale group. Byte j holds element 2j (low nibble) and 2j+1 (high nibble).
@@ -522,6 +523,7 @@ fn ane_nvfp4_row_decode_matches_reference() {
     }
 }
 
+#[cfg(all(feature = "ane", target_os = "macos"))]
 #[uzu_test]
 fn ane_nvfp4_row_decode_rejects_mismatched_lengths() {
     let mut out = [0.0f32; 16];
