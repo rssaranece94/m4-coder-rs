@@ -301,7 +301,7 @@
 
 ## ADR-021: Background Pre-Warm of the Sharded PLE Table (`UZU_PLE_PREWARM`)
 - **Date:** 2026-12-23
-- **Status:** Accepted as an opt-in experiment. Unit-tested on the M3 Pro with synthetic shards; the cold-cache speed is unmeasured (Qwen4 is not on the M3, and dropping the OS page cache needs `sudo purge`).
+- **Status:** Accepted, opt-in. Unit-tested on the M3 Pro with synthetic shards; measured on the M4 Pro after `sudo purge` (see Result): +13% on the first answer after the cache went cold.
 - **Context:** Qwen4's n-gram PLE table is 128 shards, 10.73 GiB, memory-mapped with `MADV_RANDOM` from files opened with `F_NOCACHE` and read-ahead off, so each row is read from disk the first time it is needed. gate10 measured about 6.7 ms of file reads per speculative pass on the first run after load (62.7 against 71.5 tok/s), but only 0.08-0.12 ms per pass once the OS page cache holds the files, which it keeps across processes. The cost is therefore the first request after a reboot or after macOS evicts the pages. The rows are hashed n-grams spread over the whole table, so there is no small hot set to warm instead.
 - **Decision:** with `UZU_PLE_PREWARM=1|true|on|yes` at load (default off; `set_ple_prewarm` wins), `OllamaShardedPleTable::start_prewarm` starts one `QOS_CLASS_UTILITY` thread after `validate_layout`. It reads the shards in order with `MmapRegion::prewarm`: switch the mapping to `MADV_NORMAL` (clustered read-in instead of one page per fault), `MADV_WILLNEED`, read one byte per page, restore `MADV_RANDOM`. It logs one `[ple-prewarm] warmed N shards, X GiB ... in Y s (Z GiB/s)` line.
   - *Why not `MADV_SEQUENTIAL`:* the kernel may drop pages behind a sequential reader early, which defeats the purpose.
@@ -309,4 +309,17 @@
   - Lookups can run during the pre-warm; it only reads, so row bytes are unchanged (unit-tested).
 - **Cost:** about 10.73 GiB of SSD reads at load (a few seconds, in the background) and up to 10.73 GiB of evictable page cache next to about 22 GiB of wired model memory on a 48 GB machine, which can push other apps' pages out. For a gain of about 6.7 ms per pass on the first request after the cache went cold (about 0.6 s over a 256-token answer). Hence opt-in.
 - **Verification:** unit tests cover the flag parser, `MmapRegion::prewarm` (unaligned offset, empty mapping, bytes unchanged), every shard read with lookups unchanged afterwards, the thread's summary, and stopping when the table is already dropped. gate10 prints `ple prewarm: on|off`. Measuring the gain on the M4 Pro: `sudo purge`, gate10 with the flag off; `sudo purge`, gate10 with `UZU_PLE_PREWARM=1`; compare slow cold#1 tok/s and PLE fetch ms per pass, and check that the `[ple-prewarm]` line came before slow cold#1.
+- **Result (M4 Pro, 48 GB, gate10, Qwen4 + DFlash2, 256 tokens, cold OS page cache):**
+
+  | slow cold#1 | Pre-warm off | Pre-warm on |
+  |---|---|---|
+  | Speed | 64.29 tok/s (3982 ms) | 72.71 tok/s (3521 ms), +13.1% |
+  | PLE fetch per pass | 6.54 ms | 1.31 ms (-80%) |
+  | GPU idle | 533 ms (13.4%) | 68 ms (1.9%) |
+
+  - The pre-warm logged `warmed 128 shards, 10.73 GiB of 10.73 GiB mapped, in 4.9 s (2.2 GiB/s)` before decode started, so it finished during load.
+  - Steady state is unchanged: the OS-warm passes ran 73.5-73.8 tok/s in both runs, so the first answer is now within 1.3% of warm.
+  - A residual 1.31 ms per pass is left (OS-warm cold#2 is 0.03 ms), so some pre-warmed pages were gone again by the first request. The likely cause is reclaim while the rest of the model loaded; not verified.
+  - The off run's 6.54 ms per pass matches the earlier cold measurements, so its cache was cold too.
+- **Decision (after the result):** keep the default off. The gain applies only to the first answer after a reboot or eviction, and the 10.73 GiB read plus page-cache pressure is a poor trade on smaller machines (the PLE table alone is 60% of an 18 GB Mac's memory). Turn it on for a 48 GB machine that serves soon after boot.
 - **Rollback:** leave `UZU_PLE_PREWARM` unset (default off) or revert the commit.
