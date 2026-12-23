@@ -3633,3 +3633,916 @@ fn gate10_decode_pass_timing() {
         skip_or_fail("gate10", "lfm3 Ollama manifest not present");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// gate11: CPU feasibility of an exact screened LM head (4-bit screen + Cauchy-Schwarz bound + exact rescoring).
+// ---------------------------------------------------------------------------------------------------------------------
+
+const GATE11_POSITIONS: usize = 128;
+const GATE11_MAX_CHUNKS: usize = 8;
+const FP4_GRID: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+/// The readout matrix as stored on disk, dequantized row by row on demand.
+enum Gate11Head {
+    Bf16 {
+        bytes: Vec<u8>,
+    },
+    Mxfp8 {
+        codes: Vec<u8>,
+        scales: Vec<u8>,
+        group: usize,
+    },
+}
+
+struct Gate11Weights {
+    label: &'static str,
+    rows: usize,
+    cols: usize,
+    head: Gate11Head,
+}
+
+impl Gate11Weights {
+    /// Bytes the exact kernel reads per vocabulary row.
+    fn exact_bytes_per_row(&self) -> f64 {
+        match &self.head {
+            Gate11Head::Bf16 {
+                ..
+            } => 2.0 * self.cols as f64,
+            Gate11Head::Mxfp8 {
+                group,
+                ..
+            } => self.cols as f64 + (self.cols / group) as f64,
+        }
+    }
+
+    fn row_f32(
+        &self,
+        row: usize,
+        out: &mut [f32],
+    ) {
+        let cols = self.cols;
+        match &self.head {
+            Gate11Head::Bf16 {
+                bytes,
+            } => {
+                let base = row * cols * 2;
+                for (c, o) in out.iter_mut().enumerate() {
+                    *o = bf16::from_le_bytes([bytes[base + 2 * c], bytes[base + 2 * c + 1]]).to_f32();
+                }
+            },
+            Gate11Head::Mxfp8 {
+                codes,
+                scales,
+                group,
+            } => {
+                let groups = cols / group;
+                for (c, o) in out.iter_mut().enumerate() {
+                    let scale = cpu_e8m0_to_f32(scales[row * groups + c / group]);
+                    *o = cpu_e4m3_to_f32(codes[row * cols + c]) * scale;
+                }
+            },
+        }
+    }
+}
+
+fn gate11_read_tensor(
+    header: &crate::safetensors_ollama::BlobHeader,
+    key: &str,
+) -> (Vec<usize>, String, Vec<u8>) {
+    use std::os::unix::fs::FileExt;
+    let meta = header.tensors.get(key).unwrap_or_else(|| panic!("missing tensor {key}"));
+    let (offset, len) = header.range_from_shape(meta).expect("tensor range");
+    let file = std::fs::File::open(&header.path).expect("open blob");
+    let mut bytes = vec![0u8; len];
+    file.read_exact_at(&mut bytes, offset).expect("read tensor");
+    (meta.shape.clone(), meta.dtype.clone(), bytes)
+}
+
+fn gate11_load_head(
+    manifest: &OllamaManifest,
+    key: &str,
+    label: &'static str,
+) -> Gate11Weights {
+    let header = manifest.read_blob_header(key).expect("read head blob header");
+    let quant = header.metadata.get("quant_type").cloned();
+    let (shape, dtype, bytes) = gate11_read_tensor(&header, key);
+    assert_eq!(shape.len(), 2, "head {key} must be 2D");
+    match (dtype.as_str(), quant.as_deref()) {
+        ("BF16", None) => Gate11Weights {
+            label,
+            rows: shape[0],
+            cols: shape[1],
+            head: Gate11Head::Bf16 {
+                bytes,
+            },
+        },
+        ("U32", Some("mxfp8")) => {
+            let group: usize = header.metadata.get("group_size").and_then(|s| s.parse().ok()).unwrap_or(32);
+            let cols = shape[1] * 4;
+            let (scale_shape, scale_dtype, scales) = gate11_read_tensor(&header, &format!("{key}.scale"));
+            assert_eq!(scale_dtype, "U8", "mxfp8 head scales must be E8M0 bytes");
+            assert_eq!(scale_shape, vec![shape[0], cols / group], "mxfp8 head scale shape");
+            Gate11Weights {
+                label,
+                rows: shape[0],
+                cols,
+                head: Gate11Head::Mxfp8 {
+                    codes: bytes,
+                    scales,
+                    group,
+                },
+            }
+        },
+        other => panic!("gate11: unsupported head format {other:?} for {key}"),
+    }
+}
+
+/// Round-to-nearest-even onto the signed E2M1 grid (ties go to the even code, saturating at 6).
+fn gate11_fp4_rne(v: f64) -> f64 {
+    let a = v.abs().min(6.0);
+    let mut best = 0usize;
+    let mut best_d = f64::INFINITY;
+    for (i, &g) in FP4_GRID.iter().enumerate() {
+        let d = (a - g).abs();
+        if d < best_d || (d == best_d && i % 2 == 0 && best % 2 == 1) {
+            best = i;
+            best_d = d;
+        }
+    }
+    FP4_GRID[best].copysign(v)
+}
+
+/// Round-to-nearest-even onto the positive finite E4M3 values (`table[code]`, code 0..=126), saturating at 448.
+fn gate11_e4m3_rne(
+    v: f64,
+    table: &[f64],
+) -> f64 {
+    let v = v.clamp(0.0, *table.last().unwrap());
+    let hi = table.partition_point(|&t| t < v).min(table.len() - 1);
+    let lo = hi.saturating_sub(1);
+    let (dl, dh) = (v - table[lo], table[hi] - v);
+    if dl < dh || (dl == dh && lo % 2 == 0) {
+        table[lo]
+    } else {
+        table[hi]
+    }
+}
+
+/// `sum_i a[i]*b[i]` for three vectors against one `x`, with independent lanes so the loop vectorizes.
+fn gate11_dot3(
+    w: &[f64],
+    mx: &[f64],
+    nv: &[f64],
+    x: &[f64],
+) -> (f64, f64, f64) {
+    let mut a = [0.0f64; 4];
+    let mut b = [0.0f64; 4];
+    let mut c = [0.0f64; 4];
+    for (((w, mx), nv), x) in
+        w.as_chunks::<4>().0.iter().zip(mx.as_chunks::<4>().0).zip(nv.as_chunks::<4>().0).zip(x.as_chunks::<4>().0)
+    {
+        for i in 0..4 {
+            a[i] += w[i] * x[i];
+            b[i] += mx[i] * x[i];
+            c[i] += nv[i] * x[i];
+        }
+    }
+    (a.iter().sum(), b.iter().sum(), c.iter().sum())
+}
+
+fn gate11_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
+/// Splits `0..count` into contiguous ranges, runs `f` on each in its own scoped thread, returns results in order.
+fn gate11_par_ranges<T: Send>(
+    count: usize,
+    f: impl Fn(std::ops::Range<usize>) -> T + Sync,
+) -> Vec<T> {
+    let per = count.div_ceil(gate11_threads()).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..count)
+            .step_by(per)
+            .map(|start| {
+                let f = &f;
+                scope.spawn(move || f(start..(start + per).min(count)))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
+}
+
+fn gate11_par_map<T: Send>(
+    count: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    gate11_par_ranges(count, |range| range.map(&f).collect::<Vec<_>>()).into_iter().flatten().collect()
+}
+
+fn gate11_bf16(v: f64) -> bf16 {
+    bf16::from_f32(v as f32)
+}
+
+fn gate11_pcts(values: &mut [usize]) -> (usize, usize, usize) {
+    values.sort_unstable();
+    let n = values.len();
+    (values[n / 2], values[(n * 9 / 10).min(n - 1)], values[n - 1])
+}
+
+fn gate11_median_f64(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.total_cmp(b));
+    values[values.len() / 2]
+}
+
+/// Runs `ids` through the decoder in `positions`-sized prefill chunks and returns the final-normalized hidden rows of
+/// the last chunk (the exact buffer the readout matmul consumes) plus the GPU logits for those rows.
+async fn gate11_hidden_states(
+    model: &crate::engine::language_model::LanguageModel<Metal>,
+    ids: &[u32],
+    hidden_dim: usize,
+    vocab: usize,
+    keep: Option<usize>,
+) -> (usize, Vec<f32>, Vec<bf16>) {
+    use crate::{
+        backends::common::{CommandBufferExecutable, CommandBufferPending},
+        encodable_block::batch_topology::BatchTopology,
+    };
+    let decoder = model.decoder();
+    let ctx = model.engine().context();
+    let capacity = decoder.transformer().prefill_chunk_capacity() as usize;
+    let cap_rows = GATE11_POSITIONS.min(capacity);
+    // `keep == None`: the first `chunks * cap_rows` prompt tokens, measuring the last chunk. `Some(k)`: every token,
+    // measuring the last `k` positions (the final chunk has exactly `k` rows).
+    let (ids, keep) = match keep {
+        None => {
+            let chunks = (ids.len() / cap_rows).clamp(1, GATE11_MAX_CHUNKS);
+            assert!(ids.len() >= chunks * cap_rows, "gate11 prompt has only {} tokens, need {cap_rows}", ids.len());
+            (&ids[..chunks * cap_rows], cap_rows)
+        },
+        Some(k) => {
+            assert!(k >= 1 && k <= cap_rows && k <= ids.len(), "gate11: bad keep {k}");
+            (ids, k)
+        },
+    };
+    let lead = ids.len() - keep;
+    let mut bounds: Vec<(usize, usize)> =
+        (0..lead).step_by(cap_rows).map(|start| (start, (start + cap_rows).min(lead))).collect();
+    bounds.push((lead, ids.len()));
+    let pool = ctx.create_allocation_pool();
+    let mut state = decoder.create_empty_state(Some((ids.len() + 64) as u32), ctx.as_ref()).expect("create state");
+    let mut out_hidden = Vec::new();
+    let mut out_logits = Vec::new();
+    for (chunk, &(start, end)) in bounds.iter().enumerate() {
+        let tokens = &ids[start..end];
+        let rows = end - start;
+        let last = chunk + 1 == bounds.len();
+        state.prepare(start as u32, rows as u32).expect("prepare state");
+        let mut cb = ctx.create_command_buffer(Some("gate11 prefill"), Some(pool.clone())).expect("command buffer");
+        let mut token_ids = cb.allocate_constant_from_slice(tokens).expect("token ids");
+        let batch = BatchTopology::flat(rows as u32);
+        let output_range = last.then(|| (0..rows as u32).into());
+        let mut pass = decoder.begin(&token_ids, &batch, output_range, &mut cb).expect("decoder begin");
+        let mut pendings = Vec::new();
+        if decoder.has_pre_ngram_steps() {
+            pass = decoder.encode_pre_ngram(pass, &batch, &mut state, &mut cb).expect("encode pre n-gram");
+            let next =
+                ctx.create_command_buffer(Some("gate11 prefill (n-gram layers)"), Some(pool.clone())).expect("cb");
+            drop(token_ids);
+            pendings.push(std::mem::replace(&mut cb, next).end_encoding().submit());
+            token_ids = cb.allocate_constant_from_slice(tokens).expect("token ids");
+        }
+        let ngram_read =
+            decoder.has_ngram_embeddings().then(|| decoder.start_ngram_read(&mut state, tokens, None, None));
+        let output = decoder.finish(pass, &batch, &mut state, &mut cb).expect("decoder finish");
+        if let Some(read) = ngram_read {
+            decoder.finish_ngram_read(&mut state, read).expect("finish n-gram read");
+        }
+        state.encode_accept(&batch, &(0..rows as u32).collect::<Vec<_>>(), &mut cb).expect("accept prefill chunk");
+        let mut readbacks = None;
+        if last {
+            let hidden = output.final_hidden.as_ref().expect("final hidden");
+            let logits = output.logits.as_ref().expect("logits");
+            let hidden_bytes = rows * hidden_dim * std::mem::size_of::<bf16>();
+            let logits_bytes = rows * vocab * std::mem::size_of::<bf16>();
+            let mut hidden_out = ctx.create_buffer_gpu(hidden_bytes).expect("hidden readback");
+            let mut logits_out = ctx.create_buffer_gpu(logits_bytes).expect("logits readback");
+            cb.encode_copy(hidden.subrange(..hidden_bytes), &mut hidden_out);
+            cb.encode_copy(logits.subrange(..logits_bytes), &mut logits_out);
+            readbacks = Some((hidden_out, logits_out));
+        }
+        drop(output);
+        drop(token_ids);
+        pendings.push(cb.end_encoding().submit());
+        for pending in pendings {
+            pending.wait_until_completed().await.expect("wait gate11 prefill");
+        }
+        if let Some((hidden_out, logits_out)) = readbacks {
+            out_hidden =
+                ctx.copyout::<bf16>(&hidden_out).await.expect("copyout hidden").into_iter().map(bf16::to_f32).collect();
+            out_logits = ctx.copyout::<bf16>(&logits_out).await.expect("copyout logits");
+        }
+    }
+    (keep, out_hidden, out_logits)
+}
+
+#[derive(Default, Clone)]
+struct Gate11Stat {
+    exact_rule: usize,
+    bf16_rule: usize,
+}
+
+/// Soundness-checked survivor counts for one (format, bound) pair at one position.
+fn gate11_survivors(
+    n: usize,
+    label: &str,
+    l: &dyn Fn(usize) -> f64,
+    s: &dyn Fn(usize) -> f64,
+    bound: &dyn Fn(usize) -> f64,
+    vocab: usize,
+    lmax_bf16: bf16,
+    argmax_row: usize,
+) -> Gate11Stat {
+    let mut floor = f64::NEG_INFINITY;
+    for r in 0..vocab {
+        floor = floor.max(s(r) - bound(r));
+    }
+    let floor_bf16 = gate11_bf16(floor);
+    let mut stat = Gate11Stat::default();
+    for r in 0..vocab {
+        let hi = s(r) + bound(r);
+        let keep_exact = hi >= floor;
+        let keep_bf16 = gate11_bf16(hi) >= floor_bf16;
+        stat.exact_rule += keep_exact as usize;
+        stat.bf16_rule += keep_bf16 as usize;
+        let ties_max = gate11_bf16(l(r)) == lmax_bf16;
+        assert!(
+            keep_exact || r != argmax_row,
+            "[gate11] UNSOUND ({label}, pos {n}): exact argmax row {r} pruned: l={} s={} B={} floor={floor}",
+            l(r),
+            s(r),
+            bound(r)
+        );
+        assert!(
+            keep_bf16 || !ties_max,
+            "[gate11] UNSOUND bf16 rule ({label}, pos {n}): row {r} ties the bf16 max but is pruned: l={} s={} B={} \
+             floor={floor}",
+            l(r),
+            s(r),
+            bound(r)
+        );
+    }
+    stat
+}
+
+fn gate11_report_model(
+    name: &str,
+    weights: &Gate11Weights,
+    x: &[f32],
+    positions: usize,
+    gpu_logits: &[bf16],
+) {
+    let (vocab, hidden) = (weights.rows, weights.cols);
+    assert_eq!(x.len(), positions * hidden);
+    assert_eq!(gpu_logits.len(), positions * vocab, "{name}: GPU logits shape vs head rows");
+    let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+    let x_norm: Vec<f64> =
+        (0..positions).map(|n| x64[n * hidden..(n + 1) * hidden].iter().map(|v| v * v).sum::<f64>().sqrt()).collect();
+
+    let started = Instant::now();
+    // Pass 1: tensor amax for the NVFP4 global scale.
+    let tensor_amax = gate11_par_ranges(vocab, |range| {
+        let mut buf = vec![0f32; hidden];
+        let mut amax = 0.0f32;
+        for r in range {
+            weights.row_f32(r, &mut buf);
+            amax = buf.iter().fold(amax, |m, v| m.max(v.abs()));
+        }
+        amax as f64
+    })
+    .into_iter()
+    .fold(0.0, f64::max);
+    let global = tensor_amax / (6.0 * 448.0);
+    let e4m3_table: Vec<f64> = (0u8..127).map(|c| cpu_e4m3_to_f32(c) as f64).collect();
+
+    // Pass 2: per row quantize both screens, errors and all dot products. Row layout: l[N], s_mx[N], s_nv[N], e_mx, e_nv, |w|.
+    // Extra per-row data: block (32 col) error norms per format, the same with the top-k outlier columns removed, and
+    // the screen scores corrected to score the outlier columns exactly.
+    const KS: [usize; 3] = [16, 64, 256];
+    assert!(hidden % 32 == 0 && hidden >= 256, "gate11 needs H % 32 == 0");
+    let nb = hidden / 32;
+    let blk_off = 3 * positions + 3;
+    let blkk_off = blk_off + 2 * nb;
+    let sk_off = blkk_off + 6 * nb;
+    let stride = sk_off + 6 * positions;
+    let mut col_mean = vec![0f64; hidden];
+    for n in 0..positions {
+        for (c, m) in col_mean.iter_mut().enumerate() {
+            *m += x64[n * hidden + c].abs() / positions as f64;
+        }
+    }
+    let mut outl: Vec<usize> = (0..hidden).collect();
+    outl.sort_by(|&a, &b| col_mean[b].total_cmp(&col_mean[a]).then(a.cmp(&b)));
+    outl.truncate(KS[2]);
+    let outl = &outl;
+    let masks: Vec<Vec<bool>> = KS
+        .iter()
+        .map(|&k| {
+            let mut m = vec![false; hidden];
+            for &j in &outl[..k] {
+                m[j] = true;
+            }
+            m
+        })
+        .collect();
+    let block_norm = |v: &[f64], skip: Option<&[bool]>| -> Vec<f64> {
+        (0..nb)
+            .map(|b| {
+                (b * 32..(b + 1) * 32).filter(|&c| !skip.is_some_and(|m| m[c])).map(|c| v[c] * v[c]).sum::<f64>().sqrt()
+            })
+            .collect()
+    };
+    let xb: Vec<Vec<f64>> = (0..positions).map(|n| block_norm(&x64[n * hidden..(n + 1) * hidden], None)).collect();
+    let xbk: Vec<Vec<Vec<f64>>> = masks
+        .iter()
+        .map(|m| (0..positions).map(|n| block_norm(&x64[n * hidden..(n + 1) * hidden], Some(m))).collect())
+        .collect();
+    let x_frac: Vec<f64> = KS
+        .iter()
+        .map(|&k| {
+            gate11_median_f64(
+                &mut (0..positions)
+                    .map(|n| {
+                        let xs = &x64[n * hidden..(n + 1) * hidden];
+                        outl[..k].iter().map(|&j| xs[j] * xs[j]).sum::<f64>() / xs.iter().map(|v| v * v).sum::<f64>()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let mut table = vec![0f64; vocab * stride];
+    let per_thread = vocab.div_ceil(gate11_threads()).max(1);
+    let (x64_ref, table_ref) = (&x64, &e4m3_table);
+    let (masks_ref, block_norm_ref) = (&masks, &block_norm);
+    std::thread::scope(|scope| {
+        for (t, slab) in table.chunks_mut(per_thread * stride).enumerate() {
+            scope.spawn(move || {
+                let (mut buf, mut w, mut mx, mut nv) =
+                    (vec![0f32; hidden], vec![0f64; hidden], vec![0f64; hidden], vec![0f64; hidden]);
+                let (x64, e4m3_table) = (x64_ref, table_ref);
+                let (masks, block_norm) = (masks_ref, block_norm_ref);
+                for (i, out) in slab.chunks_mut(stride).enumerate() {
+                    let r = t * per_thread + i;
+                    let buf = &mut buf;
+                    let (w, mx, nv) = (&mut w, &mut mx, &mut nv);
+                    weights.row_f32(r, buf);
+                    for (d, &s) in w.iter_mut().zip(buf.iter()) {
+                        *d = s as f64;
+                    }
+                    // MXFP4: E8M0 scale per 32, 2^ceil(log2(amax/6)).
+                    for (wb, mb) in w.chunks(32).zip(mx.chunks_mut(32)) {
+                        let amax = wb.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                        let scale = if amax == 0.0 {
+                            1.0
+                        } else {
+                            2f64.powi(((amax / 6.0).log2().ceil() as i32).clamp(-127, 127))
+                        };
+                        for (d, &v) in mb.iter_mut().zip(wb) {
+                            *d = gate11_fp4_rne(v / scale) * scale;
+                        }
+                    }
+                    // NVFP4: E4M3 scale per 16 (relative to the per-tensor global scale), f32 global.
+                    for (wb, nb) in w.chunks(16).zip(nv.chunks_mut(16)) {
+                        let amax = wb.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                        let mut sq = gate11_e4m3_rne(amax / 6.0 / global, e4m3_table);
+                        if sq == 0.0 {
+                            sq = e4m3_table[1];
+                        }
+                        let scale = sq * global;
+                        for (d, &v) in nb.iter_mut().zip(wb) {
+                            *d = gate11_fp4_rne(v / scale) * scale;
+                        }
+                    }
+                    let (mut e_mx, mut e_nv, mut wn) = (0.0f64, 0.0f64, 0.0f64);
+                    for c in 0..hidden {
+                        e_mx += (w[c] - mx[c]) * (w[c] - mx[c]);
+                        e_nv += (w[c] - nv[c]) * (w[c] - nv[c]);
+                        wn += w[c] * w[c];
+                    }
+                    for n in 0..positions {
+                        let (l, smx, snv) = gate11_dot3(w, mx, nv, &x64[n * hidden..(n + 1) * hidden]);
+                        out[n] = l;
+                        out[positions + n] = smx;
+                        out[2 * positions + n] = snv;
+                    }
+                    let dmx: Vec<f64> = w.iter().zip(mx.iter()).map(|(a, b)| a - b).collect();
+                    let dnv: Vec<f64> = w.iter().zip(nv.iter()).map(|(a, b)| a - b).collect();
+                    for (f, d) in [&dmx, &dnv].into_iter().enumerate() {
+                        out[blk_off + f * nb..blk_off + (f + 1) * nb].copy_from_slice(&block_norm(d, None));
+                        for (ki, &k) in KS.iter().enumerate() {
+                            let o = blkk_off + (ki * 2 + f) * nb;
+                            out[o..o + nb].copy_from_slice(&block_norm(d, Some(&masks[ki])));
+                            for n in 0..positions {
+                                let xs = &x64[n * hidden..(n + 1) * hidden];
+                                let corr: f64 = outl[..k].iter().map(|&j| d[j] * xs[j]).sum();
+                                out[sk_off + (ki * 2 + f) * positions + n] = out[(1 + f) * positions + n] + corr;
+                            }
+                        }
+                    }
+                    out[3 * positions] = e_mx.sqrt();
+                    out[3 * positions + 1] = e_nv.sqrt();
+                    out[3 * positions + 2] = wn.sqrt();
+                }
+            });
+        }
+    });
+    eprintln!(
+        "[gate11] {name}: head {} V={vocab} H={hidden}, quantized + {positions} x 3 dots in {:.1}s",
+        weights.label,
+        started.elapsed().as_secs_f64()
+    );
+
+    let e = |r: usize, f: usize| table[r * stride + 3 * positions + f];
+    let l_at = |n: usize, r: usize| table[r * stride + n];
+    let s_at = |n: usize, f: usize, r: usize| table[r * stride + (1 + f) * positions + n];
+    let rel_err = |f: usize| {
+        let (sum, count) = (0..vocab)
+            .filter(|&r| e(r, 2) > 0.0)
+            .fold((0.0f64, 0usize), |(sum, count), r| (sum + e(r, f) / e(r, 2), count + 1));
+        sum / count as f64
+    };
+    let median_e = |f: usize| gate11_median_f64(&mut (0..vocab).map(|r| e(r, f)).collect::<Vec<_>>());
+
+    // Exact argmax, gap, GPU agreement and bf16 tie statistics per position.
+    struct Pos {
+        argmax: usize,
+        gap: f64,
+        lmax_bf16: bf16,
+        tie_rows: usize,
+        gpu_match: bool,
+        gpu_max_abs: f64,
+    }
+    let pos: Vec<Pos> = gate11_par_map(positions, |n| {
+        let (mut a, mut best, mut second) = (0usize, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for r in 0..vocab {
+            let v = l_at(n, r);
+            if v > best {
+                second = best;
+                best = v;
+                a = r;
+            } else if v > second {
+                second = v;
+            }
+        }
+        let lmax_bf16 = gate11_bf16(best);
+        let tie_rows = (0..vocab).filter(|&r| gate11_bf16(l_at(n, r)) == lmax_bf16).count();
+        let g = &gpu_logits[n * vocab..(n + 1) * vocab];
+        let gmax = g.iter().map(|v| v.to_f32()).fold(f32::NEG_INFINITY, f32::max);
+        let gpu_arg = g.iter().position(|v| v.to_f32() == gmax).unwrap();
+        let cpu_arg = (0..vocab).find(|&r| gate11_bf16(l_at(n, r)) == lmax_bf16).unwrap();
+        let gpu_max_abs = (0..vocab).map(|r| (g[r].to_f32() as f64 - l_at(n, r)).abs()).fold(0.0f64, f64::max);
+        Pos {
+            argmax: a,
+            gap: best - second,
+            lmax_bf16,
+            tie_rows,
+            gpu_match: gpu_arg == cpu_arg,
+            gpu_max_abs,
+        }
+    });
+    let ties = pos.iter().filter(|p| p.tie_rows > 1).count();
+    let gpu_matches = pos.iter().filter(|p| p.gpu_match).count();
+    let gpu_max_abs = pos.iter().map(|p| p.gpu_max_abs).fold(0.0f64, f64::max);
+    let median_gap = gate11_median_f64(&mut pos.iter().map(|p| p.gap).collect::<Vec<_>>());
+    let median_xn = gate11_median_f64(&mut x_norm.clone());
+    eprintln!(
+        "[gate11] {name}: logit transform: none (translate config has logit_scale=None, logit_soft_cap=None); \
+         median exact top1-top2 gap {median_gap:.4}, median |x| {median_xn:.3}; bf16 argmax ties (>1 row at max): \
+         {ties}/{positions}; GPU bf16 argmax == CPU bf16 argmax (lowest index): {gpu_matches}/{positions}, max |gpu logit \
+         - cpu f64 logit| = {gpu_max_abs:.4}"
+    );
+    // The CPU dequantisation and the sampled x must reproduce the GPU readout, or every number below is meaningless
+    // (e.g. a wrong MXFP8 code order on Qwen4). Loose limits: f64 vs the kernel's f32/bf16 rounding, rare near-ties.
+    assert!(
+        gpu_max_abs < 1.0 && gpu_matches * 100 >= positions * 95,
+        "[gate11] {name}: CPU head/x do not match the GPU readout (max |diff| {gpu_max_abs:.4}, argmax matches \
+         {gpu_matches}/{positions})"
+    );
+
+    let full_bytes = vocab as f64 * weights.exact_bytes_per_row();
+    eprintln!(
+        "[gate11] {name}: fraction of |x|^2 held by the top-k columns (by mean |x_j|), median over positions: k=16 {:.3}, \
+         k=64 {:.3}, k=256 {:.3}",
+        x_frac[0], x_frac[1], x_frac[2]
+    );
+    // Bytes ratio (screen + p90 survivors + k exact columns) / full head, under a BF16 and an MXFP8 exact head.
+    let dual = |screen_bytes: f64, survivors: f64, k: usize| {
+        let ratio = |per_row: f64| {
+            let per_weight = per_row / hidden as f64;
+            (screen_bytes + survivors * per_row + k as f64 * vocab as f64 * per_weight) / (vocab as f64 * per_row)
+        };
+        (ratio(2.0 * hidden as f64), ratio(hidden as f64 + (hidden / 32) as f64))
+    };
+    // Mean bytes ratio per pass when a pass with more than T*V survivors falls back to screen + the full exact head.
+    let fallback = |screen_bytes: f64, counts: &[usize], k: usize| -> String {
+        let mut out = String::new();
+        for t in [0.01f64, 0.05, 0.20] {
+            let limit = t * vocab as f64;
+            let fell_back = counts.iter().filter(|&&c| c as f64 > limit).count();
+            let mean = |per_row: f64| {
+                let per_weight = per_row / hidden as f64;
+                let full = vocab as f64 * per_row;
+                counts
+                    .iter()
+                    .map(|&c| {
+                        if c as f64 > limit {
+                            screen_bytes + full
+                        } else {
+                            screen_bytes + c as f64 * per_row + k as f64 * vocab as f64 * per_weight
+                        }
+                    })
+                    .sum::<f64>()
+                    / counts.len() as f64
+                    / full
+            };
+            out += &format!(
+                " T={:.0}%: bf16 {:.3} mxfp8 {:.3} (fallback {:.0}%);",
+                t * 100.0,
+                mean(2.0 * hidden as f64),
+                mean(hidden as f64 + (hidden / 32) as f64),
+                100.0 * fell_back as f64 / counts.len() as f64
+            );
+        }
+        out
+    };
+    for (f, fmt) in ["MXFP4", "NVFP4"].into_iter().enumerate() {
+        let screen_bytes = vocab as f64 * hidden as f64 / 2.0
+            + if f == 0 {
+                vocab as f64 * hidden as f64 / 32.0
+            } else {
+                vocab as f64 * hidden as f64 / 16.0
+            };
+        eprintln!(
+            "[gate11] {name} {fmt}: mean e_r/|w_r| = {:.4}, median e_r = {:.5}, typical bound B = median e_r * median |x| \
+             = {:.4}, screen bytes / full head bytes = {:.3}",
+            rel_err(f),
+            median_e(f),
+            median_e(f) * median_xn,
+            screen_bytes / full_bytes
+        );
+        for oracle in [false, true] {
+            let stats: Vec<Gate11Stat> = gate11_par_map(positions, |n| {
+                let slack = x_norm[n] * (1.0 + 1e-6);
+                let bound = |r: usize| {
+                    if oracle {
+                        (l_at(n, r) - s_at(n, f, r)).abs() * (1.0 + 1e-9) + 1e-12
+                    } else {
+                        e(r, f) * slack
+                    }
+                };
+                gate11_survivors(
+                    n,
+                    &format!(
+                        "{name} {fmt} {}",
+                        if oracle {
+                            "oracle"
+                        } else {
+                            "bound"
+                        }
+                    ),
+                    &|r| l_at(n, r),
+                    &|r| s_at(n, f, r),
+                    &bound,
+                    vocab,
+                    pos[n].lmax_bf16,
+                    pos[n].argmax,
+                )
+            });
+            for (rule, pick) in [("exact", true), ("bf16-rounded", false)] {
+                let mut counts: Vec<usize> = stats
+                    .iter()
+                    .map(|s| {
+                        if pick {
+                            s.exact_rule
+                        } else {
+                            s.bf16_rule
+                        }
+                    })
+                    .collect();
+                let (median, p90, max) = gate11_pcts(&mut counts);
+                let pct = |c: usize| 100.0 * c as f64 / vocab as f64;
+                let ratio = (screen_bytes + p90 as f64 * weights.exact_bytes_per_row()) / full_bytes;
+                eprintln!(
+                    "[gate11] {name} {fmt} {:6} {rule:12}: survivors median {median} ({:.3}%) p90 {p90} ({:.3}%) max {max} \
+                     ({:.3}%) | est bytes/pass ratio at p90 = {ratio:.3}",
+                    if oracle {
+                        "oracle"
+                    } else {
+                        "bound"
+                    },
+                    pct(median),
+                    pct(p90),
+                    pct(max)
+                );
+                if !pick {
+                    eprintln!(
+                        "[gate11] {name} {fmt} {:6} mean bytes ratio with fallback:{}",
+                        if oracle {
+                            "oracle"
+                        } else {
+                            "bound"
+                        },
+                        fallback(screen_bytes, &counts, 0)
+                    );
+                    let (r_bf16, r_mxfp8) = dual(screen_bytes, p90 as f64, 0);
+                    eprintln!(
+                        "[gate11] {name} {fmt} {:6} bytes ratio at p90 (bf16-rounded) under bf16 exact head = {r_bf16:.3}, \
+                         under mxfp8 exact head = {r_mxfp8:.3}",
+                        if oracle {
+                            "oracle"
+                        } else {
+                            "bound"
+                        }
+                    );
+                }
+            }
+        }
+
+        // Per-block bound (32-column blocks) and outlier-channel split variants, bf16-rounded rule.
+        let variants: Vec<(String, usize, Option<usize>)> = std::iter::once(("per-block".to_owned(), 0usize, None))
+            .chain(KS.iter().enumerate().map(|(ki, &k)| (format!("outlier k={k} per-block"), k, Some(ki))))
+            .collect();
+        for (label, k, ki) in variants {
+            let stats: Vec<Gate11Stat> = gate11_par_map(positions, |n| {
+                let xbv: &[f64] = match ki {
+                    None => &xb[n],
+                    Some(ki) => &xbk[ki][n],
+                };
+                let off = match ki {
+                    None => blk_off + f * nb,
+                    Some(ki) => blkk_off + (ki * 2 + f) * nb,
+                };
+                let bound = |r: usize| {
+                    let row = &table[r * stride + off..r * stride + off + nb];
+                    row.iter().zip(xbv).map(|(a, b)| a * b).sum::<f64>() * (1.0 + 1e-6)
+                };
+                let s_of = |r: usize| match ki {
+                    None => s_at(n, f, r),
+                    Some(ki) => table[r * stride + sk_off + (ki * 2 + f) * positions + n],
+                };
+                gate11_survivors(
+                    n,
+                    &format!("{name} {fmt} {label}"),
+                    &|r| l_at(n, r),
+                    &s_of,
+                    &bound,
+                    vocab,
+                    pos[n].lmax_bf16,
+                    pos[n].argmax,
+                )
+            });
+            let mut counts: Vec<usize> = stats.iter().map(|s| s.bf16_rule).collect();
+            let (median, p90, max) = gate11_pcts(&mut counts);
+            let pct = |c: usize| 100.0 * c as f64 / vocab as f64;
+            eprintln!(
+                "[gate11] {name} {fmt} {label}: mean bytes ratio with fallback:{}",
+                fallback(screen_bytes, &counts, k)
+            );
+            let (r_bf16, r_mxfp8) = dual(screen_bytes, p90 as f64, k);
+            eprintln!(
+                "[gate11] {name} {fmt} {label}: survivors median {median} ({:.3}%) p90 {p90} ({:.3}%) max {max} ({:.3}%) | \
+                 bytes ratio at p90 (outlier columns scored exactly: {k}): bf16 exact head {r_bf16:.3}, mxfp8 exact head \
+                 {r_mxfp8:.3}",
+                pct(median),
+                pct(p90),
+                pct(max)
+            );
+        }
+
+        // Approximate draft head: recall of the exact top-32 within the screen's top-M.
+        const MS: [usize; 4] = [32, 64, 256, 1024];
+        let recalls: Vec<([f64; 4], [bool; 4])> = gate11_par_map(positions, |n| {
+            let order = |score: &dyn Fn(usize) -> f64| {
+                let mut idx: Vec<usize> = (0..vocab).collect();
+                idx.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+                idx
+            };
+            let screen_order = order(&|r| s_at(n, f, r));
+            let mut rank = vec![0usize; vocab];
+            for (i, &r) in screen_order.iter().enumerate() {
+                rank[r] = i;
+            }
+            let exact_top = &order(&|r| l_at(n, r))[..32];
+            let mut recall = [0.0; 4];
+            let mut top1 = [false; 4];
+            for (i, &m) in MS.iter().enumerate() {
+                recall[i] = exact_top.iter().filter(|&&r| rank[r] < m).count() as f64 / 32.0;
+                top1[i] = rank[exact_top[0]] < m;
+            }
+            (recall, top1)
+        });
+        for (i, &m) in MS.iter().enumerate() {
+            let mut rec: Vec<f64> = recalls.iter().map(|r| r.0[i]).collect();
+            let min = rec.iter().copied().fold(f64::INFINITY, f64::min);
+            let median = gate11_median_f64(&mut rec);
+            let top1 = recalls.iter().filter(|r| r.1[i]).count();
+            eprintln!(
+                "[gate11] {name} {fmt} draft head top-M={m}: recall of exact top-32 median {median:.3} min {min:.3}; exact \
+                 top-1 inside screen top-M at {top1}/{positions} positions"
+            );
+        }
+    }
+}
+
+#[uzu_test]
+fn gate11_screened_head_feasibility() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let rust_source_prompt = |think: bool, head: &str, tail: &str| {
+        format!(
+            "{head}<|im_start|>system\nYou are a precise coding assistant. Output only code.<|im_end|>\n<|im_start|>user\n\
+             Here is a Rust file:\n\n```rust\n{GATE7_SOURCE}\n```\n\nRewrite the file exactly as it is, but rename the \
+             struct `Ledger` to `Bank`. Output the whole file.<|im_end|>\n<|im_start|>assistant\n{}{tail}",
+            if think {
+                "<think>\n</think>\n\n"
+            } else {
+                ""
+            }
+        )
+    };
+    // (name, manifest, head tensor, prompt)
+    let models: [(&str, &str, &str, String); 2] = [
+        ("lfm3", LFM3_MANIFEST, "model.embed_tokens.weight", rust_source_prompt(false, "<|startoftext|>", "```rust\n")),
+        ("qwen4", QWEN4_MANIFEST, "lm_head.weight", rust_source_prompt(true, "", "```rust\n")),
+    ];
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    for (name, manifest_path, head_key, prompt) in models {
+        if !Path::new(manifest_path).exists() {
+            skip_or_fail("gate11", &format!("{name} manifest not present"));
+            continue;
+        }
+        let manifest = OllamaManifest::open(manifest_path, None).expect("open manifest");
+        let weights = gate11_load_head(
+            &manifest,
+            head_key,
+            if name == "lfm3" {
+                "BF16 (tied embedding)"
+            } else {
+                "MXFP8"
+            },
+        );
+        let samples = runtime.block_on(async {
+            use crate::engine::language_model::stream::{LanguageModelInput, LanguageModelStreamOptions};
+            let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+            let model = engine.load_language_model(Path::new(manifest_path)).await.expect("load model");
+            let ids: Vec<u32> = model.tokenizer().encode(prompt.as_str(), false).expect("encode").get_ids().to_vec();
+            eprintln!("[gate11] {name}: prompt has {} tokens", ids.len());
+            let mut samples =
+                vec![("prompt", gate11_hidden_states(&model, &ids, weights.cols, weights.rows, None).await)];
+
+            // Greedy continuation through a normal stream.
+            let prompt_u64: Vec<u64> = ids.iter().map(|&id| id as u64).collect();
+            let generated: Vec<u32> = {
+                let mut state = model
+                    .create_empty_state(Some((ids.len() + GATE11_POSITIONS + 64) as u32), 42)
+                    .expect("stream state");
+                let mut stream = model
+                    .stream(
+                        &[LanguageModelInput::Tokens(&prompt_u64)],
+                        &mut state,
+                        LanguageModelStreamOptions {
+                            sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
+                            timestamps: None,
+                            grammar: None,
+                            max_thinking_tokens: None,
+                            anchor_c0_tokens: None,
+                        },
+                    )
+                    .expect("create generation stream");
+                let mut generated = Vec::with_capacity(GATE11_POSITIONS);
+                while generated.len() < GATE11_POSITIONS {
+                    match stream.generate().await.expect("generate token") {
+                        Some(token) => generated.push(token as u32),
+                        None => break,
+                    }
+                }
+                stream.close().await.expect("close generation stream");
+                generated
+            };
+            eprintln!("[gate11] {name}: generated {} greedy tokens", generated.len());
+            if generated.len() >= 16 {
+                // Positions P-1 .. P+G-2 predict the G generated tokens: feed prompt + all but the last token.
+                let mut full = ids.clone();
+                full.extend_from_slice(&generated[..generated.len() - 1]);
+                samples.push((
+                    "decode",
+                    gate11_hidden_states(&model, &full, weights.cols, weights.rows, Some(generated.len())).await,
+                ));
+            } else {
+                eprintln!("[gate11] {name}: too few generated tokens for the decode measurement");
+            }
+            samples
+        });
+        for (mode, (positions, hidden, gpu_logits)) in samples {
+            gate11_report_model(&format!("{name} {mode}"), &weights, &hidden, positions, &gpu_logits);
+        }
+    }
+}
