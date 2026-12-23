@@ -3685,6 +3685,12 @@ fn gate10_decode_pass_timing() {
                 "[gate10] note: OS page cache stays warm after the first run (cannot drop it without sudo); slow cold#1 \
                  may include first-touch file I/O, cold#2 pair compares in-process-cold, OS-warm"
             );
+            // ADR-021: with UZU_PLE_PREWARM on, a background thread reads the PLE shards in after load; its
+            // `[ple-prewarm] warmed ...` line shows whether that finished before slow cold#1. Compare after `sudo purge`.
+            eprintln!(
+                "[gate10] ple prewarm: {}",
+                if crate::engine::ple_prewarm_config::ple_prewarm_enabled() { "on" } else { "off" }
+            );
             let clear = || model.decoder().clear_ple_row_caches();
             let run = |label: &'static str, fast: bool, clear_first: bool| {
                 if clear_first {

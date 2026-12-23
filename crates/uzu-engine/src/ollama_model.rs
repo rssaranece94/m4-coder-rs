@@ -1006,6 +1006,12 @@ fn translate_qwen4<B: Backend>(
             )?);
             // The declared `[total_rows, row_dim * 2]` byte table must match what the shards actually hold.
             sharded_ple.validate_layout(total_rows as usize, row_dim as usize)?;
+            // Opt-in (UZU_PLE_PREWARM): read the shards into the OS page cache in the background (ADR-021).
+            if crate::engine::ple_prewarm_config::ple_prewarm_enabled()
+                && let Err(error) = sharded_ple.start_prewarm()
+            {
+                eprintln!("[ple-prewarm] could not start the pre-warm thread: {error}");
+            }
             let ngram_spec = AnyWeightMatrixSpec::InterleavedRowsSpec(InterleavedRowsSpec {
                 ty: Default::default(),
                 quantization_spec: None,

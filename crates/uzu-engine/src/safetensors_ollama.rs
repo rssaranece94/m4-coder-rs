@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
     time::Instant,
@@ -677,7 +677,69 @@ const FAST_MIN_ROWS_PER_THREAD: usize = 16;
 /// Upper bound on worker threads for the fast batch lookup.
 const FAST_MAX_THREADS: usize = 6;
 
+/// Outcome of one PLE pre-warm pass (see [`OllamaShardedPleTable::start_prewarm`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlePrewarmSummary {
+    /// Shards whose code and scale mappings were read in.
+    pub shards: usize,
+    /// Mapped bytes covered (code + scale regions, including page-alignment pads).
+    pub bytes: u64,
+    /// The table was dropped before every shard was read in.
+    pub stopped: bool,
+}
+
 impl OllamaShardedPleTable {
+    /// Starts a low-priority background thread that reads every shard into the OS page cache, one shard at a time
+    /// (see [`MmapRegion::prewarm`]), and logs one `[ple-prewarm]` line when done. The thread holds only a weak
+    /// reference between shards, so dropping the table stops it after the shard in progress (it never blocks the
+    /// drop; the last shard's read can delay the actual free by that one shard). Lookups may run meanwhile; it only
+    /// reads. The returned handle may be dropped to detach the thread.
+    pub fn start_prewarm(self: &Arc<Self>) -> io::Result<std::thread::JoinHandle<PlePrewarmSummary>> {
+        let table = Arc::downgrade(self);
+        let total = self.total_mapped_bytes;
+        std::thread::Builder::new().name("ple-prewarm".into()).spawn(move || {
+            #[cfg(target_vendor = "apple")]
+            unsafe {
+                let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+            }
+            let started = Instant::now();
+            let summary = Self::prewarm_shards(&table);
+            let secs = started.elapsed().as_secs_f64();
+            let gib = summary.bytes as f64 / (1u64 << 30) as f64;
+            if summary.stopped {
+                eprintln!(
+                    "[ple-prewarm] stopped after {} shards ({gib:.2} GiB in {secs:.1} s): the table was dropped",
+                    summary.shards
+                );
+            } else {
+                eprintln!(
+                    "[ple-prewarm] warmed {} shards, {gib:.2} GiB of {:.2} GiB mapped, in {secs:.1} s ({:.1} GiB/s)",
+                    summary.shards,
+                    total as f64 / (1u64 << 30) as f64,
+                    gib / secs.max(1e-9)
+                );
+            }
+            summary
+        })
+    }
+
+    /// Reads the shards in order while the table is alive; the strong reference is held for one shard at a time.
+    pub(crate) fn prewarm_shards(table: &Weak<Self>) -> PlePrewarmSummary {
+        let mut summary = PlePrewarmSummary::default();
+        loop {
+            let Some(table) = table.upgrade() else {
+                summary.stopped = true;
+                break;
+            };
+            let Some(shard) = table.shards.get(summary.shards) else {
+                break;
+            };
+            summary.bytes += (shard.codes_mmap.prewarm() + shard.scales_mmap.prewarm()) as u64;
+            summary.shards += 1;
+        }
+        summary
+    }
+
     pub fn open_qwen4_shards(
         manifest: &OllamaManifest,
         prefix: &str,

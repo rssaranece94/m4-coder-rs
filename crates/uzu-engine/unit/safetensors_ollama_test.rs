@@ -10,8 +10,8 @@ use crate::{
     backends::cpu::Cpu,
     encodable_block::embedding_table_disk::{DEFAULT_HOT_ROW_CACHE_BYTES, HotRowLruCache},
     safetensors_ollama::{
-        MappedPleShard, OllamaManifest, OllamaShardedPleTable, PleLookupStats, ple_lookup_stats_record,
-        ple_lookup_stats_take,
+        MappedPleShard, OllamaManifest, OllamaShardedPleTable, PleLookupStats, PlePrewarmSummary,
+        ple_lookup_stats_record, ple_lookup_stats_take,
     },
     tests::helpers::create_context,
     utils::file::MmapRegion,
@@ -786,5 +786,88 @@ fn l5_microfloat_nvfp4_bf16_global_scale_is_widened_to_f32() {
     let context = create_context::<Cpu>();
     let loaded = manifest.load_microfloat_tensor::<Cpu>("w", &context).expect("nvfp4 with BF16 global scale");
     assert_eq!(loaded.total_weight_bytes, 32 + 4 + 4);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn mapped_bytes(table: &OllamaShardedPleTable) -> u64 {
+    table.shards.iter().map(|shard| (shard.codes_mmap.mapped_len() + shard.scales_mmap.mapped_len()) as u64).sum()
+}
+
+fn all_rows(table: &OllamaShardedPleTable) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut row = vec![0u8; ROW_ELEMS * 2];
+    for global in 0..table.num_rows() {
+        table.lookup_global_bf16_row(global as u32, ROW_ELEMS, &mut row).unwrap();
+        out.extend_from_slice(&row);
+    }
+    out
+}
+
+#[uzu_test]
+fn ple_prewarm_reads_every_shard_and_leaves_rows_unchanged() {
+    let (root, slow, fast) = varied_tables("ple-prewarm-all");
+    let expected = all_rows(&slow);
+    let table = Arc::new(fast);
+    let summary = OllamaShardedPleTable::prewarm_shards(&Arc::downgrade(&table));
+    assert_eq!(
+        summary,
+        PlePrewarmSummary {
+            shards: SHARD_ROWS.len(),
+            bytes: mapped_bytes(&table),
+            stopped: false,
+        }
+    );
+    // Lookups still work after the advice flips and return the same rows (the mapping is read-only, so this guards
+    // against a broken mapping, not changed bytes).
+    assert_eq!(all_rows(&table), expected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_prewarm_stops_once_the_table_is_dropped() {
+    let (root, slow, fast) = varied_tables("ple-prewarm-stop");
+    drop(slow);
+    let table = Arc::new(fast);
+    let weak = Arc::downgrade(&table);
+    drop(table);
+    let summary = OllamaShardedPleTable::prewarm_shards(&weak);
+    assert_eq!(
+        summary,
+        PlePrewarmSummary {
+            shards: 0,
+            bytes: 0,
+            stopped: true,
+        }
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_prewarm_thread_reports_the_full_table() {
+    let (root, slow, fast) = varied_tables("ple-prewarm-thread");
+    drop(slow);
+    let table = Arc::new(fast);
+    let summary = table.start_prewarm().unwrap().join().unwrap();
+    assert_eq!(summary.shards, SHARD_ROWS.len());
+    assert_eq!(summary.bytes, mapped_bytes(&table));
+    assert!(!summary.stopped);
+    drop(table);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn mmap_prewarm_covers_the_mapping_and_handles_empty() {
+    let root = temp_root("mmap-prewarm");
+    let path = root.join("blob");
+    let bytes = varied_bytes(7, 100_000, false);
+    fs::write(&path, &bytes).unwrap();
+    let file = File::open(&path).unwrap();
+    // An unaligned offset exercises the page-alignment pad.
+    let region = MmapRegion::map_random_access(&file, 1_000, 90_000).unwrap();
+    assert_eq!(region.prewarm(), region.mapped_len());
+    assert!(region.mapped_len() >= 90_000);
+    assert_eq!(region.as_slice(), &bytes[1_000..91_000]);
+    let empty = MmapRegion::map_random_access(&file, 0, 0).unwrap();
+    assert_eq!(empty.prewarm(), 0);
     fs::remove_dir_all(root).unwrap();
 }

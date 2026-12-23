@@ -20,6 +20,7 @@ pub mod language_model;
 pub mod moe_load_transient;
 pub mod power_source;
 pub mod ple_lookup_config;
+pub mod ple_prewarm_config;
 pub mod prompt_lookup_config;
 pub mod radix_cache;
 pub mod restore_point_config;

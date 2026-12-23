@@ -127,6 +127,47 @@ impl MmapRegion {
         }
     }
 
+    /// Mapped length in bytes, including the page-alignment pad before the requested offset.
+    pub fn mapped_len(&self) -> usize {
+        self.map_len
+    }
+
+    /// Reads the whole mapping into the OS page cache and returns the bytes covered (the mapped length).
+    ///
+    /// The mapping is switched to `MADV_NORMAL` (so faults use the kernel's clustered read-in instead of one page at a
+    /// time), asked to read ahead with `MADV_WILLNEED`, one byte per page is read, and `MADV_RANDOM` (how
+    /// [`Self::map_random_access`] maps) is restored. Not `MADV_SEQUENTIAL`: that lets the kernel drop pages behind
+    /// the reader early, which defeats the purpose. Only reads: the mapped bytes are unchanged. Advice errors are
+    /// ignored (it is advisory).
+    pub fn prewarm(&self) -> usize {
+        if self.map_len == 0 || self.base.is_null() {
+            return 0;
+        }
+        let page_size_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = if page_size_raw > 0 {
+            page_size_raw as usize
+        } else {
+            4096
+        };
+        unsafe {
+            let _ = libc::madvise(self.base, self.map_len, libc::MADV_NORMAL);
+            let _ = libc::madvise(self.base, self.map_len, libc::MADV_WILLNEED);
+        }
+        let base = self.base as *const u8;
+        let mut checksum = 0u8;
+        let mut offset = 0usize;
+        while offset < self.map_len {
+            // SAFETY: `offset < map_len`, and `[base .. base + map_len]` is a live `PROT_READ` mapping.
+            checksum = checksum.wrapping_add(unsafe { std::ptr::read_volatile(base.add(offset)) });
+            offset += page_size;
+        }
+        std::hint::black_box(checksum);
+        unsafe {
+            let _ = libc::madvise(self.base, self.map_len, libc::MADV_RANDOM);
+        }
+        self.mapped_len()
+    }
+
     /// Copies `[rel_offset .. rel_offset + dst.len()]` out of the mapping.
     pub fn read_slice(
         &self,
