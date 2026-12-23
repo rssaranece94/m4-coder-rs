@@ -3,7 +3,7 @@ use std::{mem::size_of, time::Instant};
 use futures::executor::block_on;
 use uzu_engine_macros::uzu_test;
 
-use super::{LookupGate, LookupStats, PromptLookup, build_chain, deep_ask_max, plan_lookup_draft};
+use super::{DeepRamp, LookupGate, LookupStats, PromptLookup, build_chain, deep_ask_max, plan_lookup_draft};
 use crate::{
     backends::common::{
         Backend, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context, Kernels,
@@ -551,4 +551,95 @@ fn lookup_stats_record_and_summarise() {
     let summary = stats.summary().unwrap();
     assert!(summary.contains("passes=3") && summary.contains("deep_passes=2"), "{summary}");
     assert!(summary.contains("run_histogram[0..=8+]=[0,0,0,1,0,0,0,1,1]"), "{summary}");
+}
+
+fn ramp_caps(
+    max_draft: usize,
+    steps: usize,
+) -> Vec<usize> {
+    let mut ramp = DeepRamp::new(max_draft);
+    let mut caps = vec![ramp.cap()];
+    for _ in 0..steps {
+        ramp.observe(ramp.cap(), ramp.cap());
+        caps.push(ramp.cap());
+    }
+    caps
+}
+
+#[uzu_test]
+fn deep_ramp_grows_to_max_and_stays() {
+    assert_eq!(ramp_caps(127, 6), vec![7, 15, 31, 63, 127, 127, 127]);
+}
+
+#[uzu_test]
+fn deep_ramp_clamps_to_max() {
+    assert_eq!(ramp_caps(40, 4), vec![7, 15, 31, 40, 40]);
+}
+
+#[uzu_test]
+fn deep_ramp_max_below_start() {
+    assert_eq!(ramp_caps(5, 2), vec![5, 5, 5]);
+    let mut ramp = DeepRamp::new(5);
+    ramp.observe(ramp.cap(), 0);
+    assert_eq!(ramp.cap(), 5);
+}
+
+#[uzu_test]
+fn deep_ramp_resets_after_miss_from_any_level() {
+    for grows in 0..6 {
+        let mut ramp = DeepRamp::new(127);
+        for _ in 0..grows {
+            ramp.observe(ramp.cap(), ramp.cap());
+        }
+        ramp.observe(ramp.cap(), 0);
+        assert_eq!(ramp.cap(), 7, "after {grows} growth steps");
+    }
+}
+
+#[uzu_test]
+fn deep_ramp_resets_on_partial_short_or_non_lookup_pass() {
+    // (draft_len, accepted) observed at cap 15: partial accept, full accept of a draft shorter than the cap (the copy
+    // span ran out), and a pass without lookup (DFlash): each resets to the start.
+    for (draft_len, accepted) in [(15, 14), (9, 9), (0, 0)] {
+        let mut ramp = DeepRamp::new(127);
+        ramp.observe(7, 7);
+        assert_eq!(ramp.cap(), 15);
+        ramp.observe(draft_len, accepted);
+        assert_eq!(ramp.cap(), 7, "after ({draft_len}, {accepted})");
+    }
+}
+
+#[uzu_test]
+fn deep_ramp_grows_when_normal_limit_covers_the_cap() {
+    // With a large DFlash budget (normal draft limit >= 7) a pass at cap 7 is not deep; it must still grow the cap,
+    // or deep verify could never engage. A draft longer than the cap (the normal limit) counts too.
+    let mut ramp = DeepRamp::new(127);
+    ramp.observe(9, 9);
+    assert_eq!(ramp.cap(), 15);
+    ramp.observe(15, 15);
+    assert_eq!(ramp.cap(), 31);
+}
+
+#[uzu_test]
+fn deep_ramp_config_keeps_min_match() {
+    let base = DeepVerifyConfig {
+        max_draft: 63,
+        min_match: 6,
+    };
+    let mut ramp = DeepRamp::new(base.max_draft);
+    assert_eq!(
+        ramp.config(&base),
+        DeepVerifyConfig {
+            max_draft: 7,
+            min_match: 6
+        }
+    );
+    ramp.observe(ramp.cap(), ramp.cap());
+    assert_eq!(
+        ramp.config(&base),
+        DeepVerifyConfig {
+            max_draft: 15,
+            min_match: 6
+        }
+    );
 }

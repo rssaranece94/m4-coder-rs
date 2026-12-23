@@ -33,7 +33,7 @@ use crate::{
             state::LanguageModelState,
             stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
         },
-        prompt_lookup_config::{DeepVerifyConfig, deep_verify_config, prompt_lookup_config},
+        prompt_lookup_config::{DeepVerifyConfig, deep_verify_adaptive, deep_verify_config, prompt_lookup_config},
         radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
         restore_point_config::{prompt_restore_boundary, prompt_restore_point_enabled},
         spec_depth_config::spec_depth_control_enabled,
@@ -41,7 +41,9 @@ use crate::{
     speculators::{
         depth_controller::{DepthController, DepthStats},
         dflash_tfm::{DFlashTfmTreeShape, TreeDraft},
-        prompt_lookup::{LookupGate, LookupStats, PromptLookup, build_chain, deep_ask_max, plan_lookup_draft},
+        prompt_lookup::{
+            DeepRamp, LookupGate, LookupStats, PromptLookup, build_chain, deep_ask_max, plan_lookup_draft,
+        },
     },
     trie,
     utils::{
@@ -219,6 +221,8 @@ struct StreamEnqueuer<'a, B: Backend> {
     lookup_gate: Option<LookupGate>,
     /// Opt-in deep verify (`UZU_LOOKUP_DEEP_VERIFY`), read once when the stream starts; `None` = off.
     deep_verify: Option<DeepVerifyConfig>,
+    /// Adaptive deep cap (`UZU_LOOKUP_DEEP_ADAPTIVE`); `Some` only when deep verify is on and the flag is set.
+    deep_ramp: Option<DeepRamp>,
     /// Per-request lookup counters (passes, accepted run lengths), logged by `close()`.
     lookup_stats: LookupStats,
     /// Adaptive speculative depth (`UZU_SPEC_DEPTH_CONTROL`). `Some` only when enabled process-wide, a DFlash
@@ -627,6 +631,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         };
 
         let deep_verify = lookup_gate.as_ref().and_then(|_| deep_verify_config());
+        let deep_ramp = deep_verify.filter(|_| deep_verify_adaptive()).map(|c| DeepRamp::new(c.max_draft));
 
         let depth_controller = model
             .speculator
@@ -646,6 +651,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             propose_trie: true,
             lookup_gate,
             deep_verify,
+            deep_ramp,
             lookup_stats: LookupStats::default(),
             depth_controller,
             last_recorded_arm: None,
@@ -1035,6 +1041,11 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         if !resolved.gate_observed {
             resolved.gate_observed = true;
             let emitted = resolved.output_tokens.len();
+            // Runs before the next pass is planned (`generate` resolves a pass before queuing the next one), so the
+            // next lookup chain already uses the updated cap.
+            if let Some(ramp) = self.deep_ramp.as_mut() {
+                ramp.observe(resolved.lookup_draft_len, emitted.saturating_sub(1));
+            }
             if resolved.lookup_draft_len > 0 {
                 // Accepted-in-pass: the path is the root plus the accepted draft tokens and ends with the target's
                 // bonus sample, so accepted draft tokens = `path - 1`. Counted when the pass resolves, even if the
@@ -1502,6 +1513,10 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             // span's continuation as a chain INSTEAD of running the DFlash draft for this pass. Needs the root
             // (previous sampled token) on the CPU, which is only already the case after a trie job resolved
             // (`cpu_token`); otherwise it is skipped rather than adding a CPU bubble.
+            let effective_deep = match (self.deep_ramp.as_ref(), self.deep_verify.as_ref()) {
+                (Some(ramp), Some(base)) => Some(ramp.config(base)),
+                _ => self.deep_verify,
+            };
             let lookup_pass = match (self.lookup_gate.as_mut(), self.model_state.prompt_lookup.as_mut(), cpu_token) {
                 (Some(gate), Some(lookup), Some(root)) => lookup_pass::<B>(
                     lookup,
@@ -1513,7 +1528,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                     root,
                     &shape,
                     context_length,
-                    self.deep_verify.as_ref(),
+                    effective_deep.as_ref(),
                     self.model_state
                         .max_context_length
                         .map(|max_context_length| max_context_length.saturating_sub(context_length)),

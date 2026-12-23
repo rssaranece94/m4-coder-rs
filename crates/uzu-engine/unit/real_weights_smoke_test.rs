@@ -2042,9 +2042,20 @@ async fn gate8_decode(
 /// Correctness (asserted, per prompt): greedy output with deep verify on (4 to 127 draft tokens, match >= 8) equals
 /// deep verify off, since the target still verifies every token. Whether it pays is printed: tok/s, speedup over
 /// deep verify off, passes, mean accepted run and the accepted-run histogram of the lookup passes, per mode.
+/// Adaptive modes (`UZU_LOOKUP_DEEP_ADAPTIVE`, ADR-017) grow the cap from 7 only while lookup passes at the cap are fully accepted;
+/// asserted: on the copy prompt adaptive 127 has longer accepted runs than fixed 7 (the cap grows), and on the
+/// low-copy prompt it keeps at least 0.95x of deep verify off (a timing check, so allow for run-to-run noise).
 #[uzu_test]
 fn gate8_lookup_deep_verify_parity_and_runs() {
-    use crate::engine::prompt_lookup_config::{DeepVerifyConfig, deep_verify_config, set_deep_verify_config};
+    use crate::engine::prompt_lookup_config::{
+        DeepVerifyConfig, deep_verify_adaptive, deep_verify_config, set_deep_verify_adaptive, set_deep_verify_config,
+    };
+    struct AdaptiveRestore(bool);
+    impl Drop for AdaptiveRestore {
+        fn drop(&mut self) {
+            set_deep_verify_adaptive(self.0);
+        }
+    }
 
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !Path::new(QWEN4_MANIFEST).exists() || !Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
@@ -2053,6 +2064,7 @@ fn gate8_lookup_deep_verify_parity_and_runs() {
     }
     let _restore_lookup = PromptLookupRestore(crate::engine::prompt_lookup_config::prompt_lookup_config());
     let _restore_deep = DeepVerifyRestore(deep_verify_config());
+    let _restore_adaptive = AdaptiveRestore(deep_verify_adaptive());
     gate7_set_lookup(true);
 
     let copy_prompt = format!(
@@ -2068,9 +2080,20 @@ fn gate8_lookup_deep_verify_parity_and_runs() {
     );
     const MAX_TOKENS: usize = 256;
     // None is the reference. 31, 63 and 127 exercise chunked GDN chain verify (more than 16 rows, ADR-016);
-    // 127 is the largest accepted value (128-row verify).
-    const MODES: [Option<usize>; 7] = [None, Some(4), Some(5), Some(7), Some(31), Some(63), Some(127)];
-    let set_mode = |max_draft: Option<usize>| {
+    // 127 is the largest accepted value (128-row verify). `(max_draft, adaptive)`.
+    const MODES: [(Option<usize>, bool); 9] = [
+        (None, false),
+        (Some(4), false),
+        (Some(5), false),
+        (Some(7), false),
+        (Some(31), false),
+        (Some(63), false),
+        (Some(127), false),
+        (Some(63), true),
+        (Some(127), true),
+    ];
+    let set_mode = |(max_draft, adaptive): (Option<usize>, bool)| {
+        set_deep_verify_adaptive(adaptive);
         set_deep_verify_config(max_draft.map(|max_draft| DeepVerifyConfig {
             max_draft,
             min_match: 8,
@@ -2090,47 +2113,59 @@ fn gate8_lookup_deep_verify_parity_and_runs() {
 
         // Warm-up, untimed: every mode once on the copy prompt (the one that reaches the widest verify rounds), then
         // the reference mode once on the low-copy prompt, since its run is the speedup baseline for that prompt.
-        for max_draft in MODES {
-            set_mode(max_draft);
+        for mode in MODES {
+            set_mode(mode);
             let _ = gate8_decode(&model, &prompts[0].1, MAX_TOKENS).await;
         }
-        set_mode(None);
+        set_mode((None, false));
         let _ = gate8_decode(&model, &prompts[1].1, MAX_TOKENS).await;
 
         let mut deep7_copy = None;
+        let mut adaptive_low_copy_speedup = None;
+        let mut adaptive_copy = None;
         for (name, ids) in &prompts {
-            let mut runs: Vec<(Option<usize>, _)> = Vec::new();
+            let mut runs: Vec<((Option<usize>, bool), _)> = Vec::new();
             let mut reference_tok_s = 0.0;
-            for max_draft in MODES {
-                set_mode(max_draft);
+            for mode in MODES {
+                set_mode(mode);
+                let (max_draft, adaptive) = mode;
                 let run = gate8_decode(&model, ids, MAX_TOKENS).await;
                 let tok_s = run.0.len().saturating_sub(1) as f64 / run.2;
                 if max_draft.is_none() {
                     reference_tok_s = tok_s;
                 }
+                let speedup = tok_s / reference_tok_s;
+                if *name == "low-copy" && mode == (Some(127), true) {
+                    adaptive_low_copy_speedup = Some(speedup);
+                }
                 eprintln!(
-                    "[gate8] prompt={name} deep={max_draft:?}: {} tok, {tok_s:.2} tok/s ({:.2}x), {}",
+                    "[gate8] prompt={name} deep={max_draft:?}{}: {} tok, {tok_s:.2} tok/s ({speedup:.2}x), {}",
+                    if adaptive {
+                        " adaptive"
+                    } else {
+                        ""
+                    },
                     run.0.len(),
-                    tok_s / reference_tok_s,
                     run.1.summary().unwrap_or_else(|| "no lookup passes".to_string())
                 );
-                runs.push((max_draft, run));
+                runs.push((mode, run));
             }
 
             let reference = &runs[0].1;
             assert_eq!(reference.1.deep_passes, 0, "{name}: no deep passes with the flag off");
-            for (max_draft, run) in &runs {
+            for (mode, run) in &runs {
                 let matched = reference.0.iter().zip(&run.0).take_while(|(a, b)| a == b).count();
                 assert_eq!(
                     run.0,
                     reference.0,
-                    "{name}: deep verify {max_draft:?} changed greedy output (first {matched} of {} tokens match)",
+                    "{name}: deep verify {mode:?} changed greedy output (first {matched} of {} tokens match)",
                     reference.0.len()
                 );
             }
             if *name == "copy" {
-                let deep_run = runs.iter().find(|(max_draft, _)| *max_draft == Some(7)).unwrap().1.1.clone();
+                let deep_run = runs.iter().find(|(mode, _)| *mode == (Some(7), false)).unwrap().1.1.clone();
                 deep7_copy = Some((deep_run, reference.1.clone()));
+                adaptive_copy = Some(runs.iter().find(|(mode, _)| *mode == (Some(127), true)).unwrap().1.1.clone());
             }
         }
 
@@ -2139,6 +2174,19 @@ fn gate8_lookup_deep_verify_parity_and_runs() {
         assert!(
             deep_run.mean_accepted_run() >= reference.mean_accepted_run(),
             "deep verify shortened the accepted runs: {deep_run:?} vs {reference:?}"
+        );
+        // The ramp must actually grow on a copy task (otherwise the low-copy guard below would pass trivially).
+        let adaptive_copy = adaptive_copy.expect("copy adaptive 127 ran");
+        assert!(
+            adaptive_copy.mean_accepted_run() > deep_run.mean_accepted_run(),
+            "adaptive deep cap never grew past 7 on a copy task: {adaptive_copy:?} vs fixed 7 {deep_run:?}"
+        );
+        // Timing guard with slack for run-to-run noise: the adaptive cap must not reintroduce the 0.68-0.80x
+        // regression of fixed 63/127 caps on a prompt whose lookup matches diverge early.
+        let adaptive_speedup = adaptive_low_copy_speedup.expect("low-copy adaptive 127 ran");
+        assert!(
+            adaptive_speedup >= 0.95,
+            "adaptive deep cap 127 lost to deep verify off on the low-copy prompt: {adaptive_speedup:.2}x"
         );
     });
 }

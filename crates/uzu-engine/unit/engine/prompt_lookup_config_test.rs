@@ -1,8 +1,8 @@
 use uzu_engine_macros::uzu_test;
 
 use super::{
-    DeepVerifyConfig, PromptLookupConfig, deep_verify_config, parse_deep_verify_config, parse_prompt_lookup_config,
-    prompt_lookup_config, set_deep_verify_config, set_prompt_lookup_config,
+    DeepVerifyConfig, PromptLookupConfig, deep_verify_config, parse_deep_adaptive, parse_deep_verify_config,
+    parse_prompt_lookup_config, prompt_lookup_config, set_deep_verify_config, set_prompt_lookup_config,
 };
 
 #[uzu_test]
@@ -146,4 +146,25 @@ fn deep_verify_setter_wins_and_round_trips() {
     set_deep_verify_config(None);
     assert_eq!(deep_verify_config(), None);
     set_deep_verify_config(before);
+}
+
+#[uzu_test]
+fn deep_adaptive_parser_spellings() {
+    assert_eq!(parse_deep_adaptive(None), (false, vec![]));
+    assert_eq!(parse_deep_adaptive(Some("")), (false, vec![]));
+    assert_eq!(parse_deep_adaptive(Some("  ")), (false, vec![]));
+    for raw in ["1", "true", "on", "yes", "TRUE", "On", "YeS", "  1 ", " true\t"] {
+        assert_eq!(parse_deep_adaptive(Some(raw)), (true, vec![]), "{raw:?}");
+    }
+    for raw in ["0", "false", "off", "no", "FALSE", "Off", "nO", " 0 "] {
+        assert_eq!(parse_deep_adaptive(Some(raw)), (false, vec![]), "{raw:?}");
+    }
+}
+
+#[uzu_test]
+fn deep_adaptive_parser_invalid_warns_once() {
+    let (enabled, warnings) = parse_deep_adaptive(Some("maybe"));
+    assert!(!enabled);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].starts_with("[prompt-lookup] ignoring invalid UZU_LOOKUP_DEEP_ADAPTIVE"));
 }

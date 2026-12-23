@@ -20,7 +20,7 @@ use std::{
 use crate::{
     backends::common::gpu_types::trie::TrieNode,
     encodable_block::sampling::PRng,
-    engine::prompt_lookup_config::{DeepVerifyConfig, PromptLookupConfig},
+    engine::prompt_lookup_config::{DEEP_ADAPTIVE_START_DRAFT, DeepVerifyConfig, PromptLookupConfig},
 };
 
 const NONE: u32 = u32::MAX;
@@ -427,6 +427,56 @@ pub fn deep_ask_max(
     };
     let fits = remaining_context.map_or(usize::MAX, |remaining| (remaining as usize).saturating_sub(1));
     normal_max.max(deep.max_draft.min(fits))
+}
+
+/// Adaptive deep cap: starts at `DEEP_ADAPTIVE_START_DRAFT` (bounded by `max_draft`) and grows `c -> 2c + 1` after
+/// each lookup pass that drafted at least `cap` tokens and had all of them accepted, up to `max_draft`; any other
+/// pass resets it. "At least `cap`" rather than "was deep": when the normal draft limit is already `>= cap` a pass at
+/// the cap is not deep, and the cap must still be able to grow past it. Pure state, no I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeepRamp {
+    cap: usize,
+    max_draft: usize,
+}
+
+impl DeepRamp {
+    pub fn new(max_draft: usize) -> Self {
+        Self {
+            cap: DEEP_ADAPTIVE_START_DRAFT.min(max_draft),
+            max_draft,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// The config to plan the next pass with: `base` with `max_draft` = current cap.
+    pub fn config(
+        &self,
+        base: &DeepVerifyConfig,
+    ) -> DeepVerifyConfig {
+        DeepVerifyConfig {
+            max_draft: self.cap,
+            ..*base
+        }
+    }
+
+    /// Called once per resolved pass, before the next pass is planned: `draft_len` = lookup draft tokens the pass
+    /// carried (0 = not a lookup pass), `accepted` = how many of them the target accepted.
+    pub fn observe(
+        &mut self,
+        draft_len: usize,
+        accepted: usize,
+    ) {
+        let full_at_cap = draft_len > 0 && draft_len >= self.cap && accepted >= draft_len;
+        self.cap = if full_at_cap {
+            (2 * self.cap + 1).min(self.max_draft)
+        } else {
+            DEEP_ADAPTIVE_START_DRAFT.min(self.max_draft)
+        };
+    }
 }
 
 /// Number of buckets in [`LookupStats::accepted_run_histogram`]: runs `0..=7`, then `8+`.

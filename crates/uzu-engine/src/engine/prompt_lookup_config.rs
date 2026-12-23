@@ -318,6 +318,78 @@ pub fn deep_verify_config() -> Option<DeepVerifyConfig> {
     }
 }
 
+/// `UZU_LOOKUP_DEEP_ADAPTIVE=1`: when set to a truthy value and deep verify is on, the deep cap starts at
+/// [`DEEP_ADAPTIVE_START_DRAFT`] and grows `c -> 2c + 1` (7, 15, 31, 63, 127) after each lookup pass that drafted at
+/// least the cap and had every draft token accepted, never above `UZU_LOOKUP_DEEP_VERIFY`; any other pass resets it. Default off; no
+/// effect without `UZU_LOOKUP_DEEP_VERIFY`.
+pub const LOOKUP_DEEP_ADAPTIVE_ENV: &str = "UZU_LOOKUP_DEEP_ADAPTIVE";
+/// Initial (and reset) deep cap of the adaptive ramp.
+pub const DEEP_ADAPTIVE_START_DRAFT: usize = 7;
+
+/// Pure parser of [`LOOKUP_DEEP_ADAPTIVE_ENV`]. Unset or empty = off; `1/true/on/yes` and `0/false/off/no`
+/// (trimmed, case-insensitive); anything else is off with one warning.
+pub fn parse_deep_adaptive(raw: Option<&str>) -> (bool, Vec<String>) {
+    let mut warnings = Vec::new();
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (false, warnings);
+    };
+    let enabled = match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "false" | "off" | "no" => false,
+        _ => {
+            warnings.push(format!(
+                "[prompt-lookup] ignoring invalid {LOOKUP_DEEP_ADAPTIVE_ENV}={raw:?} (expected 1/true/on/yes or \
+                 0/false/off/no); adaptive deep cap disabled"
+            ));
+            false
+        },
+    };
+    (enabled, warnings)
+}
+
+// Process-wide adaptive flag: 0 = unset, 1 = off, 2 = on.
+static DEEP_ADAPTIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the process-wide adaptive deep-cap flag, overriding the environment.
+pub fn set_deep_verify_adaptive(enabled: bool) {
+    DEEP_ADAPTIVE.store(
+        if enabled {
+            2
+        } else {
+            1
+        },
+        Ordering::SeqCst,
+    );
+}
+
+/// Effective process-wide adaptive deep-cap flag. Until [`set_deep_verify_adaptive`] is called it is read once from
+/// the environment (an invalid value warns once).
+pub fn deep_verify_adaptive() -> bool {
+    let state = DEEP_ADAPTIVE.load(Ordering::SeqCst);
+    if state != 0 {
+        return state == 2;
+    }
+    let (enabled, warnings) = parse_deep_adaptive(std::env::var(LOOKUP_DEEP_ADAPTIVE_ENV).ok().as_deref());
+    match DEEP_ADAPTIVE.compare_exchange(
+        0,
+        if enabled {
+            2
+        } else {
+            1
+        },
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    ) {
+        Ok(_) => {
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+            enabled
+        },
+        Err(current) => current == 2,
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../unit/engine/prompt_lookup_config_test.rs"]
 mod tests;
