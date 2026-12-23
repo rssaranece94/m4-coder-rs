@@ -507,7 +507,7 @@ fn build_lfm3_config_and_weights(
     (config, weights_path)
 }
 
-fn build_qwen4_config_and_weights(tag: &str) -> (TransformerConfig, PathBuf) {
+pub(crate) fn build_qwen4_config_and_weights(tag: &str) -> (TransformerConfig, PathBuf) {
     let model_dim = 256u32;
     let hidden_dim = 512u32;
     let stream_count = 4u32;

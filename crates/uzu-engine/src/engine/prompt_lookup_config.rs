@@ -225,6 +225,18 @@ pub const LOOKUP_DEEP_VERIFY_ENV: &str = "UZU_LOOKUP_DEEP_VERIFY";
 pub const LOOKUP_DEEP_MIN_MATCH_ENV: &str = "UZU_LOOKUP_DEEP_MIN_MATCH";
 pub const DEEP_VERIFY_MIN_DRAFT: usize = 4;
 pub const DEEP_VERIFY_MAX_DRAFT: usize = 127;
+
+/// Longest deep draft that keeps every verify pass on the 16-row GDN tree path (15 drafted tokens plus the root). Deep
+/// verify is capped here when the load-time chain check (`UZU_KERNEL_CHECK`, ADR-022 phase 2) fails.
+pub const DEEP_VERIFY_TREE_MAX_DRAFT: usize = 15;
+
+/// `config` with its longest draft capped at [`DEEP_VERIFY_TREE_MAX_DRAFT`] (min-match unchanged).
+pub fn cap_deep_verify_to_tree(config: DeepVerifyConfig) -> DeepVerifyConfig {
+    DeepVerifyConfig {
+        max_draft: config.max_draft.min(DEEP_VERIFY_TREE_MAX_DRAFT),
+        ..config
+    }
+}
 pub const DEFAULT_DEEP_MIN_MATCH: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

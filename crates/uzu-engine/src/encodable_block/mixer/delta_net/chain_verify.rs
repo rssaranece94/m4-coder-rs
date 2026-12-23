@@ -43,7 +43,8 @@ pub(crate) struct ChainStates<'a, G> {
     pub spare_ssm: &'a mut G,
 }
 
-fn linear_trie(len: u32) -> Vec<TrieNode> {
+/// Trie of a one-branch chain of `len` rows (row `r` is the child of row `r - 1`).
+pub(crate) fn linear_trie(len: u32) -> Vec<TrieNode> {
     (0..len)
         .map(|row| TrieNode {
             trie_start: row,

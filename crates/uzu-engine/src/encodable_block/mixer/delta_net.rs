@@ -35,6 +35,7 @@ use crate::{
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
+pub(crate) mod chain_check;
 pub(crate) mod chain_verify;
 pub(crate) mod tree_verify;
 
@@ -595,6 +596,61 @@ impl<B: Backend> DeltaNet<B> {
             beta,
         });
         Ok(output)
+    }
+
+    /// Whether this layer verifies speculative rows (and so may verify chains over `GDN_MAX_TREE_SIZE` rows).
+    pub(crate) fn has_tree_verify(&self) -> bool {
+        self.tree_verify.is_some()
+    }
+
+    /// Load-time bit check of the chunked chain verify on this layer's weights (see `chain_check`). Records nothing
+    /// when the layer has no tree verifier; records a difference when the check cannot be set up.
+    pub(crate) async fn check_chain_verify(
+        &self,
+        context: &B::Context,
+        layer_index: usize,
+        lengths: &[u32],
+        tally: &mut crate::engine::kernel_choice::CheckTally,
+    ) {
+        let Some(verifier) = self.tree_verify.as_ref() else {
+            return;
+        };
+        let state_advance = match <B::Kernels as Kernels>::StateAdvanceKernel::new(
+            context,
+            self.outer_data_type,
+            self.head_dim,
+            self.num_heads,
+            self.num_groups,
+        ) {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                tally.record_differ(format!("layer {layer_index}: state advance kernel: {error}"));
+                return;
+            },
+        };
+        let layer = chain_check::ChainLayer::<B, _> {
+            verifier,
+            state_advance: &state_advance,
+            geometry: ChainGeometry {
+                data_type: self.outer_data_type,
+                key_dim: self.key_dim,
+                value_dim: self.value_dim,
+                num_heads: self.num_heads,
+                total_proj_dim: self.total_proj_dim,
+                conv_dim: self.conv_dim,
+            },
+            conv_weight: &self.conv_weight,
+            conv_bias: self.conv_bias.as_ref(),
+            a_log: &self.a_log,
+            dt_bias: &self.dt_bias,
+            norm_weight: &self.norm_weight,
+            output_signs: self.out_input_rht.as_ref().map(|rht| &*rht.signs),
+            norm_epsilon: self.norm_epsilon,
+            activation_alpha: self.output_gate_alpha,
+            conv_bytes: size_for_shape(&[self.conv_dim, CONV_STATE_TAPS], INNER_DATA_TYPE),
+            ssm_bytes: size_for_shape(&[self.num_heads, self.value_head_dim, self.head_dim], INNER_DATA_TYPE),
+        };
+        chain_check::check_chain_layer(context, &layer, layer_index, lengths, tally).await;
     }
 
     /// Verifies a linear chain of more than `GDN_MAX_TREE_SIZE` rows in chunks (see `chain_verify`).

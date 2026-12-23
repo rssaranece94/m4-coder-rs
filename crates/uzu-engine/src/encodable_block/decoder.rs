@@ -42,6 +42,9 @@ pub struct Decoder<B: Backend> {
     embedding_norm: Option<Normalization<B>>,
     per_layer_embedding: Option<PerLayerEmbedding<B>>,
     transformer: Transformer<B>,
+    /// False when the load-time check (`UZU_KERNEL_CHECK`) found the chunked GDN chain verify differing from separate
+    /// 16-row verifies: deep prompt-lookup verify is then capped at 15 drafted tokens (ADR-022 phase 2).
+    chain_verify_allowed: bool,
 }
 
 pub struct DecoderEncodeOutput<B: Backend> {
@@ -147,13 +150,21 @@ impl<B: Backend> Decoder<B> {
             context,
         )
         .await?;
+        let chain_verify_allowed = check_chain_verify_at_load(&transformer, context).await;
 
         Ok(Self {
             embedding,
             embedding_norm,
             per_layer_embedding,
             transformer,
+            chain_verify_allowed,
         })
+    }
+
+    /// Whether deep prompt-lookup verify may send chains over 16 rows to the chunked GDN verify (false only after a
+    /// failed load-time check).
+    pub fn chain_verify_allowed(&self) -> bool {
+        self.chain_verify_allowed
     }
 
     pub fn speculation_supported(&self) -> bool {
@@ -369,4 +380,44 @@ impl<B: Backend> Decoder<B> {
     ) -> std::io::Result<()> {
         self.transformer.prepare_ngram_rows(state, token_ids, parents)
     }
+}
+
+/// Runs the chunked GDN chain verify check when `UZU_KERNEL_CHECK` is on and deep verify drafts more than 15 tokens.
+/// Returns false (cap deep verify at 15) only when the check ran and found a difference or an error.
+async fn check_chain_verify_at_load<B: Backend>(
+    transformer: &Transformer<B>,
+    context: &B::Context,
+) -> bool {
+    use crate::{
+        encodable_block::mixer::delta_net::chain_check::chain_check_lengths,
+        engine::{
+            kernel_check_config::kernel_check_mode,
+            prompt_lookup_config::{DEEP_VERIFY_TREE_MAX_DRAFT, deep_verify_config},
+        },
+    };
+
+    if !kernel_check_mode().checks() {
+        return true;
+    }
+    let Some(deep) = deep_verify_config() else {
+        return true;
+    };
+    let lengths = chain_check_lengths(deep.max_draft);
+    if lengths.is_empty() {
+        return true;
+    }
+    let started = std::time::Instant::now();
+    let Some(tally) = transformer.check_chain_verify(context, &lengths).await else {
+        eprintln!("[kernel-check] gdn-chain: no DeltaNet layer verifies speculative rows, skipped");
+        return true;
+    };
+    eprintln!("{}", tally.log_line());
+    let passed = tally.passed();
+    if !passed {
+        eprintln!(
+            "[kernel-check] gdn-chain: deep verify capped at {DEEP_VERIFY_TREE_MAX_DRAFT} drafted tokens (16-row tree path)"
+        );
+    }
+    eprintln!("[kernel-check] gdn-chain: chain lengths {lengths:?} checked in {:.2} s", started.elapsed().as_secs_f64());
+    passed
 }

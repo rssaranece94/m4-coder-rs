@@ -33,7 +33,9 @@ use crate::{
             state::LanguageModelState,
             stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
         },
-        prompt_lookup_config::{DeepVerifyConfig, deep_verify_adaptive, deep_verify_config, prompt_lookup_config},
+        prompt_lookup_config::{
+            DeepVerifyConfig, cap_deep_verify_to_tree, deep_verify_adaptive, deep_verify_config, prompt_lookup_config,
+        },
         radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
         restore_point_config::{prompt_restore_boundary, prompt_restore_point_enabled},
         spec_depth_config::spec_depth_control_enabled,
@@ -630,7 +632,14 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             None
         };
 
-        let deep_verify = lookup_gate.as_ref().and_then(|_| deep_verify_config());
+        // A failed load-time chain check (ADR-022 phase 2) keeps every deep pass on the 16-row tree path.
+        let deep_verify = lookup_gate.as_ref().and_then(|_| deep_verify_config()).map(|config| {
+            if model.decoder().chain_verify_allowed() {
+                config
+            } else {
+                cap_deep_verify_to_tree(config)
+            }
+        });
         let deep_ramp = deep_verify.filter(|_| deep_verify_adaptive()).map(|c| DeepRamp::new(c.max_draft));
 
         let depth_controller = model

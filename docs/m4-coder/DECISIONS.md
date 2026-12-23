@@ -326,7 +326,7 @@
 
 ## ADR-022: Load-Time Kernel Bit Check and Race (`UZU_KERNEL_CHECK`)
 - **Date:** 2026-12-23
-- **Status:** Accepted, opt-in. Phase 1 covers the screened LM head (ADR-019, ADR-020) and through it the shared-list gathered readout. Phase 2 (GDN chunked verify, ADR-016) is not built.
+- **Status:** Accepted, opt-in. Phase 1 covers the screened LM head (ADR-019, ADR-020) and through it the shared-list gathered readout. Phase 2 covers the GDN chunked chain verify (ADR-016).
 - **Context:** the new kernels claim exactness: the screened head says every computed logit equals the full readout's bit for bit and the greedy token never changes. Unit tests check this on synthetic heads only. A mismatch on a real head, or on another GPU or OS, would silently change tokens. The speed side was also tuned by hand: `UZU_SCREENED_HEAD_MAX_ROWS` defaults to 1 because the 8-row screen lost on the M4 Pro.
 - **Decision:** two stages at load, as in the reference engine's KernelChoice:
   1. *Bit check, per feature.* Run the new path and the old path on probe inputs built from the real weights, and compare every output bit for bit. Any difference or encoding error keeps the old path.
@@ -339,7 +339,35 @@
   - A failed bit check at `r` rows disallows `r` and every larger count. A lost race drops only its own count. The result is a row-count mask that `Embedding::screened_head_supports_rows` respects; an empty mask drops the screen. Only row counts up to `UZU_SCREENED_HEAD_MAX_ROWS` are checked (the decoder never screens more rows per pass), so with the default of 1 the check costs one row count. Race trials are rounded up to an even number so both orders run equally often.
   - The race times submit-to-completion only, because during decode the CPU encodes ahead of the GPU.
 - **Why opt-in:** it adds load time (0.58 s on the M3 Pro for LFM3's 128000-row head) and its value is as a safety net when trying new kernels or new machines.
-- **Result (M3 Pro, LFM3, gate12 with `UZU_KERNEL_CHECK=race`):** `screened-head/1: 46 probes, all equal (72.9% pruned)`; race `0.630x over 6 pairs -> selected`; checked in 0.58 s; gate12 tokens identical, 1.12x. Qwen4 (MXFP8 head, 1..=8 rows) is not on the M3 and needs an M4 Pro run.
+- **Result (M3 Pro, LFM3, gate12 with `UZU_KERNEL_CHECK=race`):** `screened-head/1: 46 probes, all equal (72.9% pruned)`; race `0.630x over 6 pairs -> selected`; checked in 0.58 s; gate12 tokens identical, 1.12x.
+- **Result (M4 Pro 48 GB, gate12 with `UZU_KERNEL_CHECK=race UZU_SCREENED_HEAD_MAX_ROWS=8`):**
+
+  | Model | Bit check (1 row) | Race | Check time | gate12 |
+  |---|---|---|---|---|
+  | LFM3 | 46 probes all equal (72.9% pruned) | 0.816x, selected | 0.32 s | tokens identical, 1.07x |
+  | Qwen4 | 46 probes all equal (72.4% pruned) | 0.709x, selected | 0.36 s | tokens identical, 1.03x |
+  | Qwen4 + DFlash | 46 probes all equal (72.4% pruned) | 0.762x, selected | 0.37 s | tokens identical, 1.00x |
+
+  Rows 2..=8 were not checked: gate12 sets the max-rows flag to 1 before it loads each model, and the check only covers row counts up to that value at load. The mask is fixed at load, so gate12's later "max-rows=8" round also served only 1-row screens. A 1..=8-row check on Qwen4 still needs a load with `UZU_SCREENED_HEAD_MAX_ROWS=8` in effect.
 - **Verification:** unit tests for the parsers, the compare (bit-for-bit, signed zero, wrong token, differing second run, short output), the mask fold, probe shape and determinism, and the race statistic with fake timings. A GPU test on synthetic heads checks that exact screens pass every supported row count, that narrowing the mask restricts the screen, and that an empty mask falls back to the full readout bit for bit.
-- **Phase 2 (not built):** check the GDN chunked verify (17..=128 rows) against separate 16-row verifies at load. This needs the delta-net test fixture moved from the unit tests into the engine.
+- **Phase 2, GDN chunked chain verify:**
+  - *Claim checked:* `encode_chain_chunks` / `encode_chain_accept` (ADR-016) compute exactly what consecutive, independent 16-row tree verifies do, each followed by a StateAdvance of its rows (the old tree path). Before building, a temporary bit comparison in `chain_verify_test` on the M3 Pro showed 0 differing bits at 17, 40, 64 and 128 rows for every output and the full-accept state, so the check is strict (bitwise), not the unit test's 1e-6 tolerance.
+  - *When:* at load, only with `UZU_KERNEL_CHECK` on and `UZU_LOOKUP_DEEP_VERIFY` at 16 or more (shorter drafts never leave the tree path). Models without a DeltaNet layer that verifies speculative rows log `skipped`. The check covers the deep config in effect at load: the environment is read once, so in production that is the config every request uses. A test that raises the deep cap with the setter after loading runs the longer chains unchecked.
+  - *What:* every such DeltaNet layer, with its real weights (conv weight and bias, a_log, dt_bias, norm, out-projection signs, epsilon, alpha) and kernels. Inputs are deterministic: in_proj rows uniform in ±1 (seeded per layer) and two starting states (all zeros, and random conv taps with a ±0.05 ssm state). Lengths are 17, 32, 40, 64 and 128 rows, cut at `max_draft + 1`, plus `max_draft + 1` itself.
+  - *Compared bit for bit:*
+    - the chain's o, k, v, beta, log decay, int8 out codes and scales against the separate verifies laid end to end;
+    - the committed state after the chunks against the starting state, since only the spare may move before accept;
+    - the committed conv and ssm state after the chain accept against separate verifies of the accepted rows. Accept points are 0, 1, 15, 16, 17, `boundary / 2`, `boundary - 2` (the longest replay of the committed state), `boundary - 1` (the first spare swap), `boundary`, n-2 and n-1, where `boundary` is the last chunk's first row.
+    
+    The separate side uploads its own in_proj per chunk and writes its own buffers, so it shares no offset logic with the chain. It does share `linear_trie`, so a unit test checks that `linear_trie` is byte-for-byte the trie a real prompt-lookup pass sends (`build_chain`).
+  - *No race:* nothing else verifies chains over 16 rows.
+  - *On a difference or error:* `Decoder::chain_verify_allowed` is false and the stream caps deep verify at 15 drafted tokens (`cap_deep_verify_to_tree`; the adaptive ramp grows only up to that cap), so every pass stays on the 16-row tree path.
+  - *Buffer lifetimes:* on Metal a command buffer does not keep its buffers alive. The first draft dropped per-chunk uploads and spare states before the submit finished, and the GPU test then reported garbage references (74 of 86 probes differ). The check now holds every buffer until completion.
+  - *Result (M3 Pro, synthetic Qwen4-shaped DeltaNet layer built through `Transformer::new`):* `gdn-chain: 104 probes, all equal` in 0.06 s.
+    - Negative controls (temporary edits to `chain_verify.rs`, reverted): a wrong beta/decay chunk offset gave `62 of 86 probes differ (first: layer 0 n=17 state=zero beta byte 128 ...)`. Switching accept to the spare one row early (`accepted_last + 2`) is reached at the new `boundary - 2` point, where it panics in `encode_chain_accept`.
+    - On LFM3, which has no DeltaNet layers, gate12 logs `skipped` and tokens are unchanged.
+    - The synthetic layer has no conv bias and no out-projection signs, so the int8 codes and scales path is only covered on a real model that has them.
+    - Qwen4's real layers, and the check's load time on them, need an M4 Pro run (gate8 with `UZU_KERNEL_CHECK=1 UZU_LOOKUP_DEEP_VERIFY=127`).
+  - *Review (separate agent):* no correctness bugs. Applied: the long-replay accept points, the untouched-committed-state comparison, and the trie test. Not done: an automated negative test inside the suite, since it would need a fault hook in production code; the manual controls above stand in for it.
+  - *Files:* `encodable_block/mixer/delta_net/chain_check.rs`, `DeltaNet::check_chain_verify`, `Transformer::check_chain_verify`, `decoder.rs` (`check_chain_verify_at_load`), `prompt_lookup_config.rs` (`cap_deep_verify_to_tree`), `stream.rs`.
 - **Rollback:** leave `UZU_KERNEL_CHECK` unset (default off) or revert the commit.

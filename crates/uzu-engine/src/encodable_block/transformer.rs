@@ -681,6 +681,29 @@ impl<B: Backend> Transformer<B> {
         }
     }
 
+    /// Load-time bit check of the chunked GDN chain verify on every DeltaNet layer that verifies speculative rows
+    /// (ADR-022 phase 2). `None` when the model has no such layer.
+    pub(crate) async fn check_chain_verify(
+        &self,
+        context: &B::Context,
+        lengths: &[u32],
+    ) -> Option<crate::engine::kernel_choice::CheckTally> {
+        let mut tally = crate::engine::kernel_choice::CheckTally::new("gdn-chain");
+        let mut checked = false;
+        for (layer_index, layer) in self.layers.iter().enumerate() {
+            let mixer: &dyn std::any::Any = layer.mixer.as_ref();
+            let Some(delta_net) = mixer.downcast_ref::<crate::encodable_block::mixer::delta_net::DeltaNet<B>>() else {
+                continue;
+            };
+            if !delta_net.has_tree_verify() {
+                continue;
+            }
+            checked = true;
+            delta_net.check_chain_verify(context, layer_index, lengths, &mut tally).await;
+        }
+        checked.then_some(tally)
+    }
+
     pub fn has_ngram_embeddings(&self) -> bool {
         self.schedule.first_ngram_step.is_some()
     }
