@@ -2044,7 +2044,9 @@ async fn gate8_decode(
 /// deep verify off, passes, mean accepted run and the accepted-run histogram of the lookup passes, per mode.
 /// Adaptive modes (`UZU_LOOKUP_DEEP_ADAPTIVE`, ADR-017) grow the cap from 7 only while lookup passes at the cap are fully accepted;
 /// asserted: on the copy prompt adaptive 127 has longer accepted runs than fixed 7 (the cap grows), and on the
-/// low-copy prompt it keeps at least 0.95x of deep verify off (a timing check, so allow for run-to-run noise).
+/// low-copy prompt it keeps at least 0.92x of deep verify off (a timing check: on the M4 Pro adaptive measured
+/// 0.95-0.98x there with about 2% run-to-run noise, so the margin only catches a real regression such as the
+/// 0.67-0.80x of fixed 63/127 caps).
 #[uzu_test]
 fn gate8_lookup_deep_verify_parity_and_runs() {
     use crate::engine::prompt_lookup_config::{
@@ -2185,7 +2187,7 @@ fn gate8_lookup_deep_verify_parity_and_runs() {
         // regression of fixed 63/127 caps on a prompt whose lookup matches diverge early.
         let adaptive_speedup = adaptive_low_copy_speedup.expect("low-copy adaptive 127 ran");
         assert!(
-            adaptive_speedup >= 0.95,
+            adaptive_speedup >= 0.92,
             "adaptive deep cap 127 lost to deep verify off on the low-copy prompt: {adaptive_speedup:.2}x"
         );
     });

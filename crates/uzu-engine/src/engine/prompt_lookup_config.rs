@@ -320,8 +320,9 @@ pub fn deep_verify_config() -> Option<DeepVerifyConfig> {
 
 /// `UZU_LOOKUP_DEEP_ADAPTIVE=1`: when set to a truthy value and deep verify is on, the deep cap starts at
 /// [`DEEP_ADAPTIVE_START_DRAFT`] and grows `c -> 2c + 1` (7, 15, 31, 63, 127) after each lookup pass that drafted at
-/// least the cap and had every draft token accepted, never above `UZU_LOOKUP_DEEP_VERIFY`; any other pass resets it. Default off; no
-/// effect without `UZU_LOOKUP_DEEP_VERIFY`.
+/// least the cap and had every draft token accepted, never above `UZU_LOOKUP_DEEP_VERIFY`; any other pass resets it.
+/// Default off; no effect without `UZU_LOOKUP_DEEP_VERIFY`. Recommended pairing (ADR-017, M4 Pro gate8):
+/// `UZU_LOOKUP_DEEP_VERIFY=63 UZU_LOOKUP_DEEP_ADAPTIVE=1`.
 pub const LOOKUP_DEEP_ADAPTIVE_ENV: &str = "UZU_LOOKUP_DEEP_ADAPTIVE";
 /// Initial (and reset) deep cap of the adaptive ramp.
 pub const DEEP_ADAPTIVE_START_DRAFT: usize = 7;
