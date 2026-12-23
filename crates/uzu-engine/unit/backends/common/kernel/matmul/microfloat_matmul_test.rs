@@ -662,3 +662,134 @@ fn microfloat_weight_matrix_and_linear_load(
 
     std::fs::remove_file(&path).unwrap();
 }
+
+/// Runs the kernel with an explicit gather list (or none) into an output pre-filled with `fill`.
+fn run_microfloat_prefilled<B: Backend, DT: DataTypeRepr + Float>(
+    context: &B::Context,
+    input: &MicrofloatInput<bf16, bf16>,
+    indices: Option<&[u32]>,
+    fill: DT,
+) -> Vec<DT> {
+    let codes = create_buffer_with_data::<B, u8>(context, &input.codes);
+    let scales = create_buffer_with_data::<B, u8>(context, &input.scales);
+    let global_scale = input.global_scale.map(|g| create_buffer_with_data::<B, f32>(context, &[g]));
+    let a = create_buffer_with_data::<B, bf16>(context, &input.a);
+    let gather_buf = indices.map(|idx| create_buffer_with_data::<B, u32>(context, idx));
+    let mut output = create_buffer_with_data::<B, DT>(context, &vec![fill; (input.m * input.n) as usize]);
+    let mut kernel = <<B as Backend>::Kernels as Kernels>::MatmulKernel::new(
+        context,
+        DataType::BF16,
+        DataType::BF16,
+        DT::data_type(),
+    )
+    .expect("MatmulKernel::new");
+    let mut cb = context.create_command_buffer(None, None).expect("command buffer");
+    let gather = gather_buf.as_ref().map(|buf| MatmulGather {
+        indices: buf,
+        first_row: 0,
+        row_count: input.n,
+    });
+    kernel
+        .encode(
+            MatmulArguments {
+                a: MatmulA::full_precision(&a),
+                b: MatmulB::Microfloat(MicrofloatB {
+                    codes: &codes,
+                    scales: &scales,
+                    global_scale: global_scale.as_ref(),
+                    format: input.format,
+                    group_size: input.group_size,
+                    weights_layout: Default::default(),
+                }),
+                b_leading_dimension: None,
+                b_transpose: true,
+                output: MatmulOutput::new(&mut output, MatmulDOps::none()),
+                gather,
+                m: input.m,
+                n: input.n,
+                k: input.k,
+            },
+            &mut cb,
+        )
+        .expect("MatmulKernel::encode");
+    submit_command_buffer(cb);
+    let readback = buffer_readback::<B>(context, &output);
+    buffer_to_vec::<B, DT>(context, &readback)
+}
+
+fn gathered_mixed_sentinels<B: Backend, DT: DataTypeRepr + Float>(
+    context: &B::Context,
+    format: MicrofloatFormat,
+    fill: DT,
+) {
+    // n spans several threadgroups; whole 64-row blocks are gathered out so entire simdgroups skip their work.
+    let (m, n, k) = (3u32, 300u32, 256u32);
+    let input = MicrofloatInput::<bf16, bf16>::new(format, m, n, k, 0x5C12_0000 ^ (format as u64));
+    // Reference: each batch row on its own (the gathered kernel always processes one input row per tile, so this is
+    // the same accumulation order, including the half-dot path of bf16 NVFP4).
+    let mut full = Vec::new();
+    for b in 0..m as usize {
+        let single = MicrofloatInput::<bf16, bf16> {
+            format: input.format,
+            m: 1,
+            n: input.n,
+            k: input.k,
+            group_size: input.group_size,
+            codes: input.codes.clone(),
+            scales: input.scales.clone(),
+            global_scale: input.global_scale,
+            a: input.a[b * k as usize..(b + 1) * k as usize].to_vec(),
+            ab_scale: 1.0,
+            output_bias: None,
+            rht_factors: None,
+            soft_cap: None,
+            gather: None,
+        };
+        full.extend(run_microfloat_prefilled::<B, DT>(context, &single, None, fill));
+    }
+    let mut rng = SmallRng::seed_from_u64(0x5C12_1000 ^ (format as u64));
+    let mut indices = vec![0u32; (m * n) as usize];
+    for b in 0..m {
+        for r in 0..n {
+            let pruned_block = (r / 64 + b) % 2 == 0;
+            let pruned = pruned_block || rng.random_range(0..10) < 4;
+            indices[(b * n + r) as usize] = if pruned {
+                u32::MAX
+            } else {
+                r
+            };
+        }
+    }
+    let gathered = run_microfloat_prefilled::<B, DT>(context, &input, Some(&indices), fill);
+    let (mut valid, mut untouched) = (0, 0);
+    for (i, &idx) in indices.iter().enumerate() {
+        if idx == u32::MAX {
+            assert_eq!(
+                gathered[i].to_f32().unwrap().to_bits(),
+                fill.to_f32().unwrap().to_bits(),
+                "sentinel {i} written"
+            );
+            untouched += 1;
+        } else {
+            assert_eq!(
+                gathered[i].to_f32().unwrap().to_bits(),
+                full[i].to_f32().unwrap().to_bits(),
+                "valid position {i} differs from the non-gathered result"
+            );
+            valid += 1;
+        }
+    }
+    assert!(valid > 100 && untouched > 100, "test needs both kinds of positions ({valid} valid, {untouched} pruned)");
+}
+
+#[rstest]
+#[test_attr(uzu_test)]
+fn microfloat_gather_mixed_sentinels_match_non_gathered_bitwise(
+    #[values(MicrofloatFormat::Nvfp4, MicrofloatFormat::Mxfp4, MicrofloatFormat::Mxfp8)] format: MicrofloatFormat
+) {
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        gathered_mixed_sentinels::<B, bf16>(&context, format, bf16::from_f32(-12345.0));
+        gathered_mixed_sentinels::<B, f32>(&context, format, -12345.0f32);
+    });
+}

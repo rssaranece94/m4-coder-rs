@@ -423,11 +423,24 @@ KERNEL(MicrofloatGemv)(
     }
   }
 
+  // Weight rows are uniform per simdgroup: when every row of this simdgroup is out of range or gathered out, nothing it
+  // computes is ever written, so skip the accumulation (acc stays 0). This must not return early: the RHT epilogue
+  // below has a threadgroup barrier that every simdgroup has to reach.
+  bool simd_has_active_row = !gathered;
+  if (gathered) {
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < ROWS_PER_SG; ++r) {
+      simd_has_active_row = simd_has_active_row || (row_in_range[r] && active_gather[r]);
+    }
+  }
+
   const bool aligned_fast = (in_vec_size % VEC_ELEMS == 0u) && ((ulong(codes) & 15ul) == 0ul) &&
                             ((ulong(a) & 15ul) == 0ul) &&
                             (FORMAT != MicrofloatFormat::Nvfp4 || ((ulong(scales) & 1ul) == 0ul));
 
-  if (aligned_fast) {
+  if (!simd_has_active_row) {
+    // Gathered-out simdgroup: leave acc at zero.
+  } else if (aligned_fast) {
     const uint k_vecs = in_vec_size / VEC_ELEMS;
     const bool bypass_l1_l2 = false;
     if constexpr (INPUT_ROW_TILE == 1u) {

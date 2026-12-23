@@ -88,7 +88,7 @@ impl<B: Backend> Decoder<B> {
             .into());
         }
 
-        let (embedding, readout_input_hadamard_factors) = Embedding::new(
+        let (mut embedding, readout_input_hadamard_factors) = Embedding::new(
             config.vocab_size,
             config.transformer_config.model_dim,
             data_type,
@@ -97,6 +97,7 @@ impl<B: Backend> Decoder<B> {
             context,
         )
         .await?;
+        embedding.enable_screened_head(&config.embedding_config, &parameter_tree.subtree("embedding"), context).await;
 
         let embedding_norm = if let Some(norm_config) = &config.embedding_norm_config {
             Some(
@@ -269,6 +270,20 @@ impl<B: Backend> Decoder<B> {
         state: &mut TransformerState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
+        self.finish_with_readout(pass, batch_dim, state, false, command_buffer)
+    }
+
+    /// Like [`Self::finish`]. With `screened` the readout is the exact greedy-only screened readout (pruned vocabulary
+    /// rows are `-inf`; see [`crate::encodable_block::screened_head`]); it falls back to the full readout when the
+    /// model has no screen or for more than one output row. Only pass `true` when the logits feed a plain greedy argmax.
+    pub fn finish_with_readout(
+        &self,
+        pass: DecoderPass<B>,
+        batch_dim: &BatchTopology<B>,
+        state: &mut TransformerState<B>,
+        screened: bool,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<DecoderEncodeOutput<B>, DecoderError<B>> {
         let DecoderPass {
             transformer,
             per_layer_inputs,
@@ -279,14 +294,21 @@ impl<B: Backend> Decoder<B> {
 
         let logits = if let Some(output_range) = output_range {
             let output = transformer_output.output.as_ref().expect("decoder output range requires transformer output");
-            Some(self.embedding.encode_readout(
-                output,
-                output_range.end - output_range.start,
-                self.embedding.vocab_size(),
-                None::<&B::ScratchBuffer>,
-                true,
-                command_buffer,
-            )?)
+            let rows = output_range.end - output_range.start;
+            // The screen is exact only when the full readout and the gathered rescore share one kernel configuration,
+            // which holds for a single row; batched full readouts tile several rows differently.
+            if screened && rows == 1 && self.embedding.has_screened_head() {
+                Some(self.embedding.encode_readout_screened(output, rows, command_buffer)?)
+            } else {
+                Some(self.embedding.encode_readout(
+                    output,
+                    rows,
+                    self.embedding.vocab_size(),
+                    None::<&B::ScratchBuffer>,
+                    true,
+                    command_buffer,
+                )?)
+            }
         } else {
             None
         };

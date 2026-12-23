@@ -4593,3 +4593,167 @@ fn gate11_screened_head_feasibility() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// gate12: exact screened LM head (UZU_SCREENED_HEAD) must generate the same greedy tokens as the full head.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Restores the process-global screened-head flag when dropped, also while unwinding from a failed assert.
+struct ScreenedHeadRestore(bool);
+
+impl Drop for ScreenedHeadRestore {
+    fn drop(&mut self) {
+        crate::engine::screened_head_config::set_screened_head(self.0);
+    }
+}
+
+/// Greedy-decodes `warmup + timed` tokens and returns all of them plus the tok/s of the timed part.
+async fn gate12_decode(
+    model: &crate::engine::language_model::LanguageModel<Metal>,
+    prompt_ids: &[u64],
+    warmup_tokens: usize,
+    timed_tokens: usize,
+) -> (Vec<u64>, f64) {
+    let mut state = model.create_empty_state(Some(4096), 42).expect("gate12 state");
+    let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+        sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
+        timestamps: None,
+        grammar: None,
+        max_thinking_tokens: None,
+        anchor_c0_tokens: None,
+    };
+    let mut stream = model
+        .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_ids)], &mut state, options)
+        .expect("gate12 stream");
+    let mut tokens = Vec::new();
+    while tokens.len() < warmup_tokens {
+        match stream.generate().await.expect("gate12 warm-up token") {
+            Some(token) => tokens.push(token),
+            None => break,
+        }
+    }
+    let warm = tokens.len();
+    let t0 = Instant::now();
+    while tokens.len() - warm < timed_tokens {
+        match stream.generate().await.expect("gate12 token") {
+            Some(token) => tokens.push(token),
+            None => break,
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    let _ = stream.close().await;
+    let timed = tokens.len() - warm;
+    assert!(timed > 0, "[gate12] no tokens generated");
+    (tokens, timed as f64 / secs)
+}
+
+/// Full head vs screened head on the same model instance (flag on at load, toggled per run).
+async fn gate12_compare(
+    label: &str,
+    model: &crate::engine::language_model::LanguageModel<Metal>,
+    prompt_ids: &[u64],
+    warmup_tokens: usize,
+    timed_tokens: usize,
+) {
+    use crate::engine::screened_head_config::set_screened_head;
+    assert!(
+        model.decoder().embedding().has_screened_head(),
+        "[gate12] {label}: no screen was built at load (see the [screened-head] line above)"
+    );
+    // Warm-up run: pipelines, caches.
+    set_screened_head(false);
+    let _ = gate12_decode(model, prompt_ids, warmup_tokens, timed_tokens).await;
+    let mut full_rates = Vec::new();
+    let mut screened_rates = Vec::new();
+    let mut reference: Option<Vec<u64>> = None;
+    for round in 0..2 {
+        set_screened_head(false);
+        let (full, full_rate) = gate12_decode(model, prompt_ids, warmup_tokens, timed_tokens).await;
+        set_screened_head(true);
+        let (screened, screened_rate) = gate12_decode(model, prompt_ids, warmup_tokens, timed_tokens).await;
+        assert_eq!(full, screened, "[gate12] {label}: round {round}: screened head changed the generated tokens");
+        if let Some(reference) = &reference {
+            assert_eq!(reference, &full, "[gate12] {label}: a repeated full-head run changed the tokens");
+        }
+        reference = Some(full);
+        eprintln!(
+            "[gate12] {label} round {round}: full {full_rate:.2} tok/s, screened {screened_rate:.2} tok/s ({:.2}x)",
+            screened_rate / full_rate
+        );
+        full_rates.push(full_rate);
+        screened_rates.push(screened_rate);
+    }
+    let best = |rates: &[f64]| rates.iter().copied().fold(0.0, f64::max);
+    eprintln!(
+        "[gate12] {label}: tokens identical ({} generated); best full {:.2} tok/s, best screened {:.2} tok/s, speedup {:.2}x",
+        reference.as_ref().map_or(0, Vec::len),
+        best(&full_rates),
+        best(&screened_rates),
+        best(&screened_rates) / best(&full_rates)
+    );
+    set_screened_head(false);
+}
+
+/// `UZU_REQUIRE_REAL_WEIGHTS=1 cargo test -p uzu-engine --release --lib gate12_screened_head -- --nocapture`
+#[uzu_test]
+fn gate12_screened_head() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore_lookup = PromptLookupRestore(crate::engine::prompt_lookup_config::prompt_lookup_config());
+    gate7_set_lookup(false);
+    let _restore_screen = ScreenedHeadRestore(crate::engine::screened_head_config::screened_head_enabled());
+    // The screen is only built when the flag is on while the model loads.
+    crate::engine::screened_head_config::set_screened_head(true);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+
+    if Path::new(LFM3_MANIFEST).exists() {
+        runtime.block_on(async {
+            let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+            let model = engine.load_language_model(Path::new(LFM3_MANIFEST)).await.expect("load LFM3");
+            // ChatML prompt tokens recorded for the LFM3 parity test (35 tokens).
+            let ids: Vec<u64> = vec![
+                124894, 124899, 5922, 207, 22497, 267, 47300, 1446, 3570, 20459, 116773, 7946, 34, 331, 2251, 17, 9495,
+                331, 2251, 72, 1492, 40238, 20, 415, 267, 8771, 2982, 6581, 22, 124900, 207, 124899, 63514, 207,
+                124901,
+            ];
+            gate12_compare("lfm3", &model, &ids, 16, 128).await;
+        });
+    } else {
+        skip_or_fail("gate12", "lfm3 Ollama manifest not present");
+    }
+
+    if Path::new(QWEN4_MANIFEST).exists() {
+        runtime.block_on(async {
+            let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+            let prompt = format!(
+                "<|im_start|>system\nYou are a precise coding assistant. Output only code.<|im_end|>\n<|im_start|>user\n\
+                 Here is a Rust file:\n\n```rust\n{GATE7_SOURCE}\n```\n\nWrite a `#[cfg(test)] mod tests` block with new \
+                 unit tests for this file. Output only the tests module.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n"
+            );
+            let plain = engine.load_language_model(Path::new(QWEN4_MANIFEST)).await.expect("load Qwen4");
+            let ids: Vec<u64> = plain
+                .tokenizer()
+                .encode(prompt.as_str(), false)
+                .expect("encode")
+                .get_ids()
+                .iter()
+                .map(|&id| id as u64)
+                .collect();
+            gate12_compare("qwen4", &plain, &ids, 32, 256).await;
+            drop(plain);
+            if Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
+                let model = engine
+                    .load_language_model_with_drafter(
+                        Path::new(QWEN4_MANIFEST),
+                        Some(Path::new(QWEN4_DFLASH2_MANIFEST)),
+                    )
+                    .await
+                    .expect("load Qwen4 + DFlash2");
+                gate12_compare("qwen4+dflash2", &model, &ids, 32, 256).await;
+            } else {
+                skip_or_fail("gate12", "dflash2 Ollama manifest not present");
+            }
+        });
+    } else {
+        skip_or_fail("gate12", "qwen4 Ollama manifest not present");
+    }
+}

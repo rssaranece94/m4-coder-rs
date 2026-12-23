@@ -23,6 +23,7 @@ pub mod ple_lookup_config;
 pub mod prompt_lookup_config;
 pub mod radix_cache;
 pub mod restore_point_config;
+pub mod screened_head_config;
 pub mod sidecar_routing;
 pub mod spec_depth_config;
 

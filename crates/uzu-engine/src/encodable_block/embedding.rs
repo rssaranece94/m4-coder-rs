@@ -26,6 +26,7 @@ use crate::{
             InputAccess, InputPreparationMode, LinearBlockError, LinearEncodeError, OutputBasis, OutputRows,
             OutputStack,
         },
+        screened_head::{HeadReadError, ScreenedHead, ScreenedHeadError, read_head_source},
         weight_matrix::WeightMatrix,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -64,6 +65,8 @@ pub struct Embedding<B: Backend> {
     input_scale: f32,
     data_type: DataType,
     logit_transform: Option<LogitTransform<B>>,
+    /// NVFP4 screen of the head, built at load when `UZU_SCREENED_HEAD` is on and the head is eligible.
+    screened: Option<ScreenedHead<B>>,
     vocab_size: u32,
     model_dim: u32,
 }
@@ -179,11 +182,171 @@ impl<B: Backend> Embedding<B> {
             input_scale,
             data_type,
             logit_transform,
+            screened: None,
             vocab_size,
             model_dim,
         };
         let signs = embedding.readout_input_hadamard_factors();
         Ok((embedding, signs))
+    }
+
+    /// Builds the exact screen of the head if `UZU_SCREENED_HEAD` is on, or logs once to stderr why the head is not
+    /// eligible. Separate from [`Self::new`] so that only the decoder's embedding pays for it. `parameter_tree` is the
+    /// same tree that was passed to [`Self::new`].
+    pub async fn enable_screened_head(
+        &mut self,
+        embedding_config: &AnyEmbeddingConfig,
+        parameter_tree: &ParameterTree<'_, B>,
+        context: &B::Context,
+    ) {
+        if !crate::engine::screened_head_config::screened_head_enabled() {
+            return;
+        }
+        self.build_screened_head(embedding_config, parameter_tree, context).await;
+    }
+
+    /// [`Self::enable_screened_head`] without consulting the process-wide flag.
+    pub(crate) async fn build_screened_head(
+        &mut self,
+        embedding_config: &AnyEmbeddingConfig,
+        parameter_tree: &ParameterTree<'_, B>,
+        context: &B::Context,
+    ) {
+        self.screened = Self::build_screen(
+            &self.tying,
+            self.logit_transform.is_some(),
+            self.vocab_size,
+            self.model_dim,
+            self.data_type,
+            embedding_config,
+            parameter_tree,
+            context,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_screen(
+        tying: &EmbeddingTying<B>,
+        has_logit_transform: bool,
+        vocab_size: u32,
+        model_dim: u32,
+        data_type: DataType,
+        embedding_config: &AnyEmbeddingConfig,
+        parameter_tree: &ParameterTree<'_, B>,
+        context: &B::Context,
+    ) -> Option<ScreenedHead<B>> {
+        let skip = |reason: String| {
+            eprintln!("[screened-head] not building the screen: {reason}");
+            None
+        };
+        if has_logit_transform {
+            return skip("the head has a logit transform (scale or soft cap)".into());
+        }
+        let (tree, tied) = match (tying, embedding_config) {
+            (
+                EmbeddingTying::Tied {
+                    table,
+                    ..
+                },
+                AnyEmbeddingConfig::TiedEmbeddingConfig(_),
+            ) => {
+                if table.readout_input_hadamard_factors().is_some() {
+                    return skip("the readout input is Hadamard-transformed".into());
+                }
+                (parameter_tree.subtree("embedding"), true)
+            },
+            (
+                EmbeddingTying::Untied {
+                    ..
+                },
+                _,
+            ) => (parameter_tree.subtree("output_embedding"), false),
+            _ => return skip("unexpected embedding configuration".into()),
+        };
+        let spec = match tree.metadata::<AnyWeightMatrixSpec>("spec") {
+            Ok(spec) => spec,
+            Err(error) => return skip(format!("cannot read the head spec: {error}")),
+        };
+        if let AnyWeightMatrixSpec::OutputStackSpec(stack) = &spec
+            && stack.has_row_positions
+            && !tied
+        {
+            return skip("untied output stack with row positions".into());
+        }
+        let head = match read_head_source(&tree, spec, vocab_size, model_dim, data_type, tied).await {
+            Ok(head) => head,
+            Err(HeadReadError::Ineligible(reason)) => return skip(reason),
+            Err(HeadReadError::Load(error)) => return skip(format!("cannot read the head: {error}")),
+        };
+        let started = std::time::Instant::now();
+        match ScreenedHead::build(&head, 0, data_type, context) {
+            Ok(screen) => {
+                eprintln!(
+                    "[screened-head] built NVFP4 screen for {vocab_size} rows x {model_dim} in {:.1}s",
+                    started.elapsed().as_secs_f64()
+                );
+                Some(screen)
+            },
+            Err(error) => skip(format!("cannot build the screen: {error}")),
+        }
+    }
+
+    /// Whether a screen was built at load (the caller still decides per pass whether to use it).
+    pub fn has_screened_head(&self) -> bool {
+        self.screened.is_some()
+    }
+
+    /// Exact greedy-only readout over the full vocabulary: pruned rows are `-inf`, every other row holds its exact
+    /// logit, so the greedy argmax equals the full readout's. Falls back to [`Self::encode_readout`] without a screen.
+    /// See [`crate::encodable_block::screened_head`].
+    pub fn encode_readout_screened(
+        &self,
+        input_buffer: impl BufferRef<Backend = B>,
+        batch_dim: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
+        // Exactness needs the full readout and the gathered rescore to share one kernel configuration, which only holds
+        // for a single row (batched full readouts tile several rows per threadgroup, the gathered path never does).
+        let screen = self.screened.as_ref().filter(|_| batch_dim == 1);
+        let Some(screen) = screen else {
+            return self.encode_readout(
+                input_buffer,
+                batch_dim,
+                self.vocab_size,
+                None::<&B::ScratchBuffer>,
+                true,
+                command_buffer,
+            );
+        };
+        assert!(batch_dim > 0, "invalid embedding readout dimensions");
+        let command_buffer = &mut *command_buffer.debug_group("embedding readout (screened)");
+        let convert = |error| match error {
+            ScreenedHeadError::Backend(error) => EmbeddingError::BackendError(error),
+            ScreenedHeadError::Matmul(error) => EmbeddingError::Matmul(error),
+            ScreenedHeadError::Ineligible(reason) => {
+                unreachable!("ineligible heads never build a screen: {reason}")
+            },
+        };
+        let survivors = screen.encode_survivors(input_buffer, batch_dim, command_buffer).map_err(convert)?;
+        // Positional gather in stored row order: survivors land at their own position, pruned rows stay unwritten.
+        let mut packed =
+            self.project_rows(input_buffer, batch_dim, self.vocab_size, Some(&survivors), command_buffer)?;
+        screen.encode_fill(&mut packed, &survivors, batch_dim, command_buffer);
+        match &self.tying {
+            EmbeddingTying::Tied {
+                table,
+                ..
+            } => match table.row_positions.as_ref() {
+                Some(positions) => positions
+                    .gather_logits(&packed, batch_dim, self.vocab_size, self.data_type, command_buffer)
+                    .map_err(EmbeddingError::BackendError),
+                None => Ok(packed),
+            },
+            EmbeddingTying::Untied {
+                ..
+            } => Ok(packed),
+        }
     }
 
     pub fn encode_lookup(

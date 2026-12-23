@@ -1256,6 +1256,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                         &self.allocation_pool,
                         chunk,
                         false,
+                        false,
                         prefill_end,
                         &mut command_buffer,
                         &mut pendings,
@@ -1297,6 +1298,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 &self.allocation_pool,
                 prefix,
                 false,
+                false,
                 prefill_end,
                 &mut command_buffer,
                 &mut pendings,
@@ -1306,6 +1308,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             final_chunk = last;
         }
 
+        let screened = self.screened_readout();
         let (decoder_output, token_ids) = Self::prefill_tokens(
             self.model,
             self.model_state,
@@ -1314,6 +1317,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             &self.allocation_pool,
             final_chunk,
             true,
+            screened,
             prefill_end,
             &mut command_buffer,
             &mut pendings,
@@ -1651,10 +1655,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             pendings.push(command_buffer.end_encoding().submit());
             command_buffer = self.start_recording(&format!("decode {round} (n-gram layers)"))?;
         }
-        let decoder_output = self.model.decoder.finish(
+        let screened = self.screened_readout();
+        let decoder_output = self.model.decoder.finish_with_readout(
             pass,
             &batch_dim,
             &mut self.model_state.transformer_state,
+            screened,
             &mut command_buffer,
         )?;
         drop(encode_span);
@@ -1971,6 +1977,29 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         Ok(Some(pending))
     }
 
+    /// Whether this stream's logits only feed a plain greedy argmax, so the exact screened readout can replace the
+    /// full one (it leaves pruned vocabulary rows at `-inf`).
+    fn screened_readout(&self) -> bool {
+        let plain_greedy = matches!(
+            self.options.sampling_method,
+            SamplingMethod::Greedy {
+                temperature: None,
+                top_k: None,
+                top_p: None,
+                min_p: None,
+                repetition_penalty: None,
+                presence_penalty: None,
+                frequency_penalty: None,
+                ..
+            }
+        );
+        crate::engine::screened_head_config::screened_head_enabled()
+            && self.model.decoder.embedding().has_screened_head()
+            && plain_greedy
+            && self.options.grammar.is_none()
+            && self.thinking_guard.is_none()
+    }
+
     fn prefill_tokens(
         model: &LanguageModel<B>,
         model_state: &mut LanguageModelState<B>,
@@ -1979,6 +2008,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         allocation_pool: &Arc<B::AllocationPool>,
         tokens: &[u64],
         sample: bool,
+        screened: bool,
         prefill_end: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         pendings: &mut Vec<<B::CommandBuffer as CommandBuffer>::Pending>,
@@ -2016,7 +2046,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         });
 
         let encode_span = CpuSpan::start(options.timestamps.as_ref(), "encode layers");
-        let output = model.decoder.finish(pass, &batch_dim, &mut model_state.transformer_state, command_buffer)?;
+        let output = model.decoder.finish_with_readout(
+            pass,
+            &batch_dim,
+            &mut model_state.transformer_state,
+            sample && screened,
+            command_buffer,
+        )?;
         drop(encode_span);
 
         if let Some(read) = ngram_read {

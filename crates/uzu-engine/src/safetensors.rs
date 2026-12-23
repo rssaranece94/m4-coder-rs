@@ -738,6 +738,31 @@ impl<B: Backend> ParameterTree<'_, B> {
         Ok(data.into_boxed_slice())
     }
 
+    /// Reads a tensor's raw bytes into host memory (any data type, validated against `shape` and `dtype`).
+    pub async fn read_bytes(
+        &self,
+        name: &str,
+        shape: &[u32],
+        dtype: DataType,
+    ) -> Result<Box<[u8]>, ParameterLoaderError<B>> {
+        let key = format!("{}{name}", self.prefix);
+        let expected_size =
+            checked_size_for_shape(shape, dtype).ok_or_else(|| size_overflow_error(&key, shape, dtype))?;
+        let mut data = vec![0u8; expected_size];
+        match self.source {
+            ParameterSourceRef::File(loader) => {
+                let tensor = Self::file_tensor(loader, key, shape, dtype)?;
+                let (start, _end) = tensor.data_offsets;
+                loader.file.read_exact_at(&mut data, loader.data_offset + start).await?;
+                tensor.read.store(true, Ordering::Relaxed);
+            },
+            ParameterSourceRef::Virtual(provider) => {
+                provider.read_virtual_bytes(&key, shape, dtype, &mut data)?;
+            },
+        }
+        Ok(data.into_boxed_slice())
+    }
+
     /// Like [`Self::read_buffer`], but just returns a handle to the file location.
     ///
     /// This is used to read the ngram embedding table from disk.
