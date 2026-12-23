@@ -9,7 +9,9 @@ use crate::{
             DeltaNetConvPackKernel, DeltaNetConvScanKernel, DeltaNetConvUpdateKernel, DeltaNetNormGateKernel,
             DeltaNetPrefillKernel, DeltaNetPrefillPrepKernel, DeltaNetUpdateKernel, StateAdvanceKernel,
             delta_net_chunked_prefill::{DeltaNetChunkedPrefill, DeltaNetChunkedPrefillArgs},
-            delta_net_tree_verify::DeltaNetTreeVerify as DeltaNetTreeVerifyTrait,
+            delta_net_tree_verify::{
+                DeltaNetTreeVerify as DeltaNetTreeVerifyTrait, GDN_MAX_CHAIN_SIZE, GDN_MAX_TREE_SIZE,
+            },
             matmul::{ActivationFormat, MatmulA},
         },
     },
@@ -20,7 +22,12 @@ use crate::{
         linear::{InputPreparationMode, InputRhtParameters, Linear, LinearBlockError, OutputBasis},
         mixer::{
             LayerStateSnapshot, Mixer, MixerEncodeError, MixerState,
-            delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
+            delta_net::{
+                chain_verify::{
+                    ChainGeometry, ChainStates, encode_chain_accept, encode_chain_chunks, last_chunk_start,
+                },
+                tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
+            },
         },
         residual::SublayerInput,
     },
@@ -28,6 +35,7 @@ use crate::{
     utils::{maybe_mut::MaybeMut, size_for_shape::size_for_shape},
 };
 
+pub(crate) mod chain_verify;
 pub(crate) mod tree_verify;
 
 const INNER_DATA_TYPE: DataType = DataType::F32;
@@ -46,15 +54,29 @@ enum DeltaNetSuffixStatus<B: Backend> {
         log_decay: B::ScratchBuffer,
         beta: B::ScratchBuffer,
     },
+    /// A linear chain verified in chunks (see `chain_verify`). `last_chunk_start` is the first row of the last chunk.
+    Chain {
+        in_proj: B::ScratchBuffer,
+        k: B::ScratchBuffer,
+        v: B::ScratchBuffer,
+        log_decay: B::ScratchBuffer,
+        beta: B::ScratchBuffer,
+        last_chunk_start: u32,
+    },
 }
 
 pub struct DeltaNetState<B: Backend> {
     conv_state: B::GlobalGpuBuffer,
     ssm_state: B::GlobalGpuBuffer,
+    /// Twin of the committed states, created on the first chain verify. A chain verify advances it between chunks and
+    /// accept swaps it with the committed pair.
+    spare_conv_state: Option<B::GlobalGpuBuffer>,
+    spare_ssm_state: Option<B::GlobalGpuBuffer>,
     suffix_status: Option<DeltaNetSuffixStatus<B>>,
     state_advance: <B::Kernels as Kernels>::StateAdvanceKernel,
     conv_dim: u32,
     total_proj_dim: u32,
+    chain_geometry: ChainGeometry,
     is_empty: bool,
 }
 
@@ -104,6 +126,34 @@ impl<B: Backend> MixerState<B> for DeltaNetState<B> {
                     self.conv_dim,
                     command_buffer,
                 );
+            },
+            DeltaNetSuffixStatus::Chain {
+                in_proj,
+                k,
+                v,
+                log_decay,
+                beta,
+                last_chunk_start,
+            } => {
+                let geometry = self.chain_geometry;
+                encode_chain_accept::<B>(
+                    &self.state_advance,
+                    geometry,
+                    &in_proj,
+                    &k,
+                    &v,
+                    &log_decay,
+                    &beta,
+                    accepted_indices,
+                    last_chunk_start,
+                    ChainStates {
+                        committed_conv: &mut self.conv_state,
+                        committed_ssm: &mut self.ssm_state,
+                        spare_conv: self.spare_conv_state.as_mut().expect("chain suffix without spare state"),
+                        spare_ssm: self.spare_ssm_state.as_mut().expect("chain suffix without spare state"),
+                    },
+                    command_buffer,
+                )?;
             },
         }
         Ok(())
@@ -547,6 +597,115 @@ impl<B: Backend> DeltaNet<B> {
         Ok(output)
     }
 
+    /// Verifies a linear chain of more than `GDN_MAX_TREE_SIZE` rows in chunks (see `chain_verify`).
+    fn encode_chain_verify(
+        &self,
+        in_projected: B::ScratchBuffer,
+        batch_dim: &BatchTopology<B>,
+        state: &mut DeltaNetState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, MixerEncodeError<B>> {
+        let tree_verify = self.tree_verify.as_ref().expect("DeltaNet tree verification is unsupported");
+        let chain_size = batch_dim.size();
+        assert!(
+            chain_size <= GDN_MAX_CHAIN_SIZE,
+            "chain of {chain_size} rows exceeds the GDN limit of {GDN_MAX_CHAIN_SIZE}"
+        );
+
+        if state.spare_conv_state.is_none() {
+            let context = command_buffer.context();
+            state.spare_conv_state =
+                Some(context.create_buffer_gpu(state.conv_state.size()).map_err(MixerEncodeError::Backend)?);
+            state.spare_ssm_state =
+                Some(context.create_buffer_gpu(state.ssm_state.size()).map_err(MixerEncodeError::Backend)?);
+        }
+
+        let mut k = command_buffer
+            .allocate_scratch_for_shape(&[chain_size, self.key_dim], self.outer_data_type)
+            .map_err(MixerEncodeError::Backend)?;
+        let mut v = command_buffer
+            .allocate_scratch_for_shape(&[chain_size, self.value_dim], self.outer_data_type)
+            .map_err(MixerEncodeError::Backend)?;
+        let mut beta = command_buffer
+            .allocate_scratch_for_shape(&[chain_size, self.num_heads], INNER_DATA_TYPE)
+            .map_err(MixerEncodeError::Backend)?;
+        let mut log_decay = command_buffer
+            .allocate_scratch_for_shape(&[chain_size, self.num_heads], INNER_DATA_TYPE)
+            .map_err(MixerEncodeError::Backend)?;
+        let mut delta_output = command_buffer
+            .allocate_scratch_for_shape(&[chain_size, self.value_dim], self.outer_data_type)
+            .map_err(MixerEncodeError::Backend)?;
+
+        let (mut out_codes, mut out_scales) = (None, None);
+        if self.out_input_rht.is_some() {
+            out_codes = Some(
+                command_buffer
+                    .allocate_scratch_for_shape(&[chain_size, self.value_dim], DataType::I8)
+                    .map_err(MixerEncodeError::Backend)?,
+            );
+            out_scales = Some(
+                command_buffer
+                    .allocate_scratch_for_shape(&[chain_size, self.num_heads], INNER_DATA_TYPE)
+                    .map_err(MixerEncodeError::Backend)?,
+            );
+        }
+
+        encode_chain_chunks::<B, _>(
+            tree_verify,
+            &state.state_advance,
+            state.chain_geometry,
+            chain_size,
+            &in_projected,
+            &self.conv_weight,
+            self.conv_bias.as_ref(),
+            &self.a_log,
+            &self.dt_bias,
+            &self.norm_weight,
+            self.out_input_rht.as_ref().map(|rht| &*rht.signs),
+            self.norm_epsilon,
+            self.output_gate_alpha,
+            ChainStates {
+                committed_conv: &mut state.conv_state,
+                committed_ssm: &mut state.ssm_state,
+                spare_conv: state.spare_conv_state.as_mut().expect("spare conv state"),
+                spare_ssm: state.spare_ssm_state.as_mut().expect("spare ssm state"),
+            },
+            &mut k,
+            &mut v,
+            &mut log_decay,
+            &mut beta,
+            &mut delta_output,
+            out_codes.as_mut(),
+            out_scales.as_mut(),
+            command_buffer,
+        )
+        .map_err(MixerEncodeError::Backend)?;
+
+        let delta_output = match (
+            out_codes,
+            out_scales,
+            self.out_projection.select_activation_format(chain_size, None, command_buffer.context()),
+        ) {
+            (Some(values), Some(scales), ActivationFormat::Int8(quantization)) => MatmulA::Int8Symmetric {
+                values,
+                scales,
+                group_sums: None,
+                quantization,
+            },
+            _ => MatmulA::full_precision(delta_output),
+        };
+        let output = self.out_projection.encode_input(delta_output, chain_size, command_buffer)?;
+        state.suffix_status = Some(DeltaNetSuffixStatus::Chain {
+            in_proj: in_projected,
+            k,
+            v,
+            log_decay,
+            beta,
+            last_chunk_start: last_chunk_start(chain_size),
+        });
+        Ok(output)
+    }
+
     // Runs a sequential batch from zero conv and SSM states that live only for this encode.
     fn encode_stateless(
         &self,
@@ -782,10 +941,20 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
         Ok(Box::new(DeltaNetState {
             conv_state,
             ssm_state,
+            spare_conv_state: None,
+            spare_ssm_state: None,
             suffix_status: None,
             state_advance,
             conv_dim: self.conv_dim,
             total_proj_dim: self.total_proj_dim,
+            chain_geometry: ChainGeometry {
+                data_type: self.outer_data_type,
+                key_dim: self.key_dim,
+                value_dim: self.value_dim,
+                num_heads: self.num_heads,
+                total_proj_dim: self.total_proj_dim,
+                conv_dim: self.conv_dim,
+            },
             is_empty: true,
         }))
     }
@@ -824,6 +993,11 @@ impl<B: Backend> Mixer<B> for DeltaNet<B> {
             let command_buffer = &mut *command_buffer.debug_group("delta net proj");
             self.in_projection.encode(hidden, batch_dim.size(), command_buffer)?
         };
+
+        if !batch_dim.full_accept() && batch_dim.is_flat() && batch_dim.size() > GDN_MAX_TREE_SIZE {
+            let output = self.encode_chain_verify(in_projected, batch_dim, state, command_buffer)?;
+            return Ok(output);
+        }
 
         if !batch_dim.full_accept() {
             let output = self.encode_tree_verify(in_projected, batch_dim, state, command_buffer)?;

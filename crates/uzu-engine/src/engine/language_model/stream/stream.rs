@@ -532,8 +532,9 @@ fn lookup_pass<B: Backend>(
     let max_draft = (budget - 1).min(shape.max_tree_depth as usize);
     // Deep verify (opt-in): ask for a longer chain, then keep it only if the suffix match is long enough; a shallow
     // pass is cut back to exactly what it would have been without the flag. Every structure of the verify pass
-    // (batch topology, scratch, KV/GDN suffix, speculator accept) is sized from the pass's own row count, and the
-    // GDN tree verifier takes up to 16 rows, so a chain of at most 8 rows needs no startup allocation.
+    // (batch topology, scratch, KV/GDN suffix, speculator accept) is sized from the pass's own row count. The GDN
+    // tree verifier takes up to 16 rows and verifies longer chains (up to 128 rows) in 16-row chunks, so a chain
+    // needs no startup allocation beyond a spare GDN state created on the first chain over 16 rows.
     let ask_max = deep_ask_max(max_draft, deep, remaining_context);
     let Some((mut draft, match_len)) = lookup.propose_match(tokens, ask_max) else {
         return Ok(None);

@@ -216,14 +216,15 @@ pub fn prompt_lookup_config() -> PromptLookupConfig {
 // ---- deep verify (opt-in experiment) ---------------------------------------------------------------------------
 
 /// `UZU_LOOKUP_DEEP_VERIFY=<max_draft>`: for prompt-lookup passes with a long suffix match, let the draft chain be up
-/// to `max_draft` tokens (verify batch of `max_draft + 1` rows) instead of `budget - 1`. Valid `4..=7`; unset or
-/// invalid (warned once) leaves the lookup behaviour exactly as it is without the flag.
+/// to `max_draft` tokens (verify batch of `max_draft + 1` rows) instead of `budget - 1`. Valid `4..=127` (a chain of up
+/// to `GDN_MAX_CHAIN_SIZE` = 128 rows); values from 16 up are verified in 16-row chunks by the GDN chain verifier. Unset
+/// or invalid (warned once) leaves the lookup behaviour exactly as it is without the flag.
 pub const LOOKUP_DEEP_VERIFY_ENV: &str = "UZU_LOOKUP_DEEP_VERIFY";
 /// Minimum suffix match length for a pass to go deep (default [`DEFAULT_DEEP_MIN_MATCH`]). The match length is capped
 /// at `UZU_PROMPT_LOOKUP_MAX_NGRAM` (default 8), so a larger value than that never fires.
 pub const LOOKUP_DEEP_MIN_MATCH_ENV: &str = "UZU_LOOKUP_DEEP_MIN_MATCH";
 pub const DEEP_VERIFY_MIN_DRAFT: usize = 4;
-pub const DEEP_VERIFY_MAX_DRAFT: usize = 7;
+pub const DEEP_VERIFY_MAX_DRAFT: usize = 127;
 pub const DEFAULT_DEEP_MIN_MATCH: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

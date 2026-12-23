@@ -2035,7 +2035,7 @@ async fn gate8_decode(
 /// Hardware gate for `UZU_LOOKUP_DEEP_VERIFY` (deeper verify of long prompt-lookup matches), to be run on the M4 Pro:
 /// `cargo test -p uzu-engine --release --lib gate8_lookup_deep_verify -- --nocapture`.
 ///
-/// Correctness (asserted): greedy output with deep verify on (7 draft tokens, match >= 8) equals deep verify off,
+/// Correctness (asserted): greedy output with deep verify on (4 to 63 draft tokens, match >= 8) equals deep verify off,
 /// since the target still verifies every token. Whether it pays is printed: tok/s, passes, mean accepted run and the
 /// accepted-run histogram of the lookup passes, per mode.
 #[uzu_test]
@@ -2077,7 +2077,8 @@ fn gate8_lookup_deep_verify_parity_and_runs() {
         let _ = gate8_decode(&model, &ids, 16).await; // warm-up
 
         let mut runs: Vec<(Option<usize>, _)> = Vec::new();
-        for max_draft in [None, Some(7), Some(7), None, Some(5), Some(4)] {
+        // 31 and 63 exercise chunked GDN chain verify (more than 16 rows, ADR-016).
+        for max_draft in [None, Some(7), Some(7), None, Some(5), Some(4), Some(31), Some(63)] {
             set_deep_verify_config(max_draft.map(|max_draft| DeepVerifyConfig {
                 max_draft,
                 min_match: 8,

@@ -87,8 +87,8 @@ fn deep_verify_is_off_when_unset_or_blank() {
 }
 
 #[uzu_test]
-fn deep_verify_accepts_four_to_seven_with_default_min_match() {
-    for value in 4..=7usize {
+fn deep_verify_accepts_four_to_127_with_default_min_match() {
+    for value in (4..=20usize).chain([64, 127]) {
         let (config, warnings) = parse_deep_verify_config(Some(&format!(" {value} ")), None);
         assert!(warnings.is_empty());
         assert_eq!(
@@ -112,7 +112,7 @@ fn deep_verify_accepts_four_to_seven_with_default_min_match() {
 
 #[uzu_test]
 fn deep_verify_invalid_values_are_ignored_with_one_warning() {
-    for bad in ["3", "8", "0", "-1", "abc", "4.5", "99999999999999999999"] {
+    for bad in ["3", "128", "0", "-1", "abc", "4.5", "99999999999999999999"] {
         let (config, warnings) = parse_deep_verify_config(Some(bad), Some("6"));
         assert_eq!(config, None, "{bad}");
         assert_eq!(warnings.len(), 1, "{bad}");

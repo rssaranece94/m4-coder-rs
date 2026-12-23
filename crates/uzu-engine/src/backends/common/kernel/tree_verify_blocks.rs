@@ -1,6 +1,6 @@
 use crate::{
     backends::common::{
-        Backend, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
         kernel::{
             TreeVerifyKernel,
             delta_net_tree_verify::{DeltaNetTreeVerify, GDN_MAX_TREE_SIZE},
@@ -90,5 +90,62 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
             command_buffer,
         );
         Ok(output)
+    }
+
+    fn encode_into(
+        &self,
+        in_proj: impl BufferRef<Backend = B>,
+        conv_weight: impl BufferRef<Backend = B>,
+        conv_bias: Option<impl BufferRef<Backend = B>>,
+        conv_state: impl BufferRef<Backend = B>,
+        a_log: impl BufferRef<Backend = B>,
+        dt_bias: impl BufferRef<Backend = B>,
+        trie: impl BufferRef<Backend = B>,
+        h0: impl BufferRef<Backend = B>,
+        norm_weight: impl BufferRef<Backend = B>,
+        output: impl BufferMut<Backend = B>,
+        k: impl BufferMut<Backend = B>,
+        v: impl BufferMut<Backend = B>,
+        beta: impl BufferMut<Backend = B>,
+        log_decay: impl BufferMut<Backend = B>,
+        output_codes: Option<impl BufferMut<Backend = B>>,
+        output_scales: Option<impl BufferMut<Backend = B>>,
+        output_signs: Option<impl BufferRef<Backend = B>>,
+        norm_epsilon: f32,
+        activation_alpha: f32,
+        tree_size: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) {
+        let kernel = if tree_size <= 8 {
+            &self.up_to_8
+        } else {
+            &self.up_to_16
+        };
+        kernel.encode(
+            in_proj,
+            conv_weight,
+            conv_bias,
+            conv_state,
+            a_log,
+            dt_bias,
+            trie,
+            h0,
+            norm_weight,
+            output,
+            k,
+            v,
+            beta,
+            log_decay,
+            output_codes,
+            output_scales,
+            output_signs,
+            norm_epsilon,
+            activation_alpha,
+            tree_size,
+            self.arguments.num_k_heads,
+            self.arguments.num_v_heads,
+            self.arguments.head_v_dim,
+            command_buffer,
+        );
     }
 }
