@@ -25,8 +25,8 @@ import definitions;
   RWStructuredBuffer<uint32_t> survivors,
   uint32_t vocab_size,
   uint32_t index_base,
-  uint32_t length,
-  [[Axis("length", "256")]] uint32_t position,
+  uint32_t batch_size,
+  [[Axis("vocab_size", "256")]] uint32_t r,
 ) {
   // TODO
 }
@@ -35,6 +35,7 @@ import definitions;
 [[Public]] [[Kernel]] func ScreenedHeadFill<T>(
   RWStructuredBuffer<T> logits,
   StructuredBuffer<uint32_t> survivors,
+  uint32_t vocab_size,
   uint32_t length,
   [[Axis("length", "256")]] uint32_t position,
 ) {

@@ -51,8 +51,9 @@ static inline float screened_head_round_bf16(float v) {
   return static_cast<float>(static_cast<bfloat>(v));
 }
 
-// Step 3: survive iff bf16_rne(screen + c * nx) >= bf16_rne(L). `survivors[b * V + r]` becomes `r + index_base` for
-// survivors and 0xFFFFFFFF otherwise.
+// Step 3: row r survives iff it survives for ANY batch row b, i.e. bf16_rne(screen[b,r] + c[r] * nx[b]) >=
+// bf16_rne(L[b]). `survivors[r]` (one list shared by all batch rows) becomes `r + index_base` for survivors and
+// 0xFFFFFFFF otherwise.
 PUBLIC KERNEL(ScreenedHeadMark)(
     const device float* screen,
     const device float* bound,
@@ -61,26 +62,28 @@ PUBLIC KERNEL(ScreenedHeadMark)(
     device uint* survivors,
     constant uint& vocab_size,
     constant uint& index_base,
-    constant uint& length,
-    const uint position AXIS(length, 256)
+    constant uint& batch_size,
+    const uint r AXIS(vocab_size, 256)
 ) {
-  const uint batch_idx = position / vocab_size;
-  const uint r = position - batch_idx * vocab_size;
-  const float hi = screen[position] + bound[r] * x_norm[batch_idx];
-  const bool survive = screened_head_round_bf16(hi) >= screened_head_round_bf16(lower_bound[batch_idx]);
-  survivors[position] = survive ? (r + index_base) : 0xFFFFFFFFu;
+  bool survive = false;
+  for (uint b = 0; b < batch_size; ++b) {
+    const float hi = screen[size_t(b) * vocab_size + r] + bound[r] * x_norm[b];
+    survive = survive || screened_head_round_bf16(hi) >= screened_head_round_bf16(lower_bound[b]);
+  }
+  survivors[r] = survive ? (r + index_base) : 0xFFFFFFFFu;
 }
 
-// Step 5: pruned rows (sentinel index) become -inf, survivors keep their exact logit.
+// Step 5: pruned rows (sentinel in the shared list) become -inf, survivors keep their exact logit.
 template <typename T>
 VARIANTS(T, float, bfloat)
 PUBLIC KERNEL(ScreenedHeadFill)(
     device T* logits,
     const device uint* survivors,
+    constant uint& vocab_size,
     constant uint& length,
     const uint position AXIS(length, 256)
 ) {
-  if (survivors[position] == 0xFFFFFFFFu) {
+  if (survivors[position % vocab_size] == 0xFFFFFFFFu) {
     logits[position] = static_cast<T>(-INFINITY);
   }
 }

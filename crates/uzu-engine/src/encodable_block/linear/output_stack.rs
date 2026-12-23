@@ -35,6 +35,13 @@ pub enum OutputRows<I> {
         indices: I,
         count: u32,
     },
+    /// Like `Gather`, but `indices` is ONE list `[count]` shared by every batch row. Each part runs the same kernel
+    /// configuration the `Prefix` readout of the same batch size uses (bitwise-equal logits); requires microfloat parts
+    /// (or a single batch row) and no row positions.
+    GatherShared {
+        indices: I,
+        count: u32,
+    },
 }
 
 pub struct OutputStack<B: Backend> {
@@ -292,6 +299,14 @@ impl<B: Backend> OutputStack<B> {
 }
 
 impl<B: Backend> OutputStack<B> {
+    /// Whether `OutputRows::GatherShared` is bitwise-exact against the `Prefix` readout for 2..=8 batch rows: every part
+    /// is a plain microfloat matrix read as is (no input preparation, row positions or output rotation).
+    pub fn supports_shared_gather(&self) -> bool {
+        self.row_positions.is_none()
+            && self.output_rotation.is_none()
+            && self.parts.iter().all(|part| part.preparation.is_identity() && part.matrix.is_plain_microfloat())
+    }
+
     pub fn encode_input(
         &self,
         input: MatmulA<impl BufferRef<Backend = B>>,
@@ -335,6 +350,14 @@ impl<B: Backend> OutputStack<B> {
                     command_buffer,
                 )?
             },
+            (
+                Some(_),
+                OutputRows::GatherShared {
+                    ..
+                },
+            ) => {
+                return Err(LinearEncodeError::UnsupportedInput("shared gather lists do not support row positions"));
+            },
             (None, rows) => self.project(input, batch_dim, rows, command_buffer)?,
         };
         self.rotate_output(&mut output, batch_dim, command_buffer);
@@ -351,6 +374,10 @@ impl<B: Backend> OutputStack<B> {
         let output_dim = match rows {
             OutputRows::Prefix(count)
             | OutputRows::Gather {
+                count,
+                ..
+            }
+            | OutputRows::GatherShared {
                 count,
                 ..
             } => count,
@@ -371,6 +398,20 @@ impl<B: Backend> OutputStack<B> {
                         indices,
                         first_row: part.rows.start,
                         row_count: part.rows.end - part.rows.start,
+                        shared: false,
+                    }),
+                ),
+                OutputRows::GatherShared {
+                    indices,
+                    ..
+                } => (
+                    0,
+                    output_dim,
+                    Some(MatmulGather {
+                        indices,
+                        first_row: part.rows.start,
+                        row_count: part.rows.end - part.rows.start,
+                        shared: true,
                     }),
                 ),
                 OutputRows::Prefix(_) if part.rows.start < output_dim => {

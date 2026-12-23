@@ -206,6 +206,7 @@ impl TrellisOperands {
                 indices,
                 first_row: rows.start,
                 row_count: rows.len() as u32,
+                shared: false,
             }),
             m: self.m as u32,
             n: self.n as u32,

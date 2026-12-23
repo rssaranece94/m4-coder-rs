@@ -452,6 +452,9 @@ impl MatmulKernel for VkMatmulKernel {
             k,
             ..
         } = arguments;
+        if m > 1 && gather.as_ref().is_some_and(|gather| gather.shared) {
+            return Err(precondition("a shared gather list requires m == 1"));
+        }
         let context = command_buffer.context().arc();
         command_buffer.declare_work(2 * u64::from(m) * u64::from(n) * u64::from(k));
         let [weights_type, input_type, output_type] = self.data_types;

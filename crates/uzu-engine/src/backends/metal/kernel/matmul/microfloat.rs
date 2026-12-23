@@ -65,7 +65,7 @@ pub struct MicrofloatKernel {
     weights_data_type: DataType,
     input_data_type: DataType,
     output_data_type: DataType,
-    gemv_pipelines: HashMap<(MicrofloatFormat, u32, u32, GemmDTransform, bool, bool), MicrofloatGemvMetalKernel>,
+    gemv_pipelines: HashMap<(MicrofloatFormat, u32, u32, GemmDTransform, bool, bool, bool), MicrofloatGemvMetalKernel>,
     tiny_n_pipelines: HashMap<(MicrofloatFormat, GemmDTransform, bool), MicrofloatGemvTinyNMetalKernel>,
     gemm_pipelines: HashMap<(MicrofloatFormat, GemmDTransform), MicrofloatGemmMetalKernel>,
     gated_residual_down_inject: [Option<GatedResidualDownInjectMxfp8MetalKernel>; 3],
@@ -301,10 +301,18 @@ impl MicrofloatKernel {
         rows_per_sg: u32,
         output_transform: GemmDTransform,
         gathered: bool,
+        gather_shared: bool,
         use_half_dot: bool,
     ) -> Result<&MicrofloatGemvMetalKernel, MetalError> {
-        match self.gemv_pipelines.entry((format, input_row_tile, rows_per_sg, output_transform, gathered, use_half_dot))
-        {
+        match self.gemv_pipelines.entry((
+            format,
+            input_row_tile,
+            rows_per_sg,
+            output_transform,
+            gathered,
+            gather_shared,
+            use_half_dot,
+        )) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 let kernel = MicrofloatGemvMetalKernel::new(
@@ -317,6 +325,7 @@ impl MicrofloatKernel {
                     rows_per_sg,
                     output_transform,
                     gathered,
+                    gather_shared,
                     use_half_dot,
                 )?;
                 Ok(entry.insert(kernel))
@@ -445,9 +454,19 @@ impl MicrofloatKernel {
         validate_microfloat_host_layout(microfloat.format, k, offsets[..offset_count].iter().copied())?;
         let context = command_buffer.context();
 
+        let gather_shared = gather.as_ref().is_some_and(|gather| gather.shared);
+        if gather_shared && m > MICROFLOAT_GEMV_MAX_BATCH {
+            // Shared lists exist to reproduce the non-gathered GEMV tiling; the GEMM has a different reduction.
+            return Err(MatmulMetalError::UnsupportedGather {
+                m,
+                n,
+            });
+        }
         if m <= MICROFLOAT_GEMV_MAX_BATCH || gather.is_some() {
             let gathered = gather.is_some();
-            let input_row_tile = if gathered {
+            // Shared mode picks the tile exactly as the non-gathered path does for this `m`, so every computed logit
+            // goes through the same accumulation loop as the full readout. Per-row lists always use one input row.
+            let input_row_tile = if gathered && !gather_shared {
                 1
             } else if m > 4 && !output_transform.contains(GemmDTransform::RHT) {
                 8
@@ -478,12 +497,21 @@ impl MicrofloatKernel {
                     command_buffer,
                 );
             } else {
-                let rows_per_sg =
-                    if bf16_io && !gathered && !output_transform.contains(GemmDTransform::RHT) && n <= 8192 {
-                        1
-                    } else {
-                        4
-                    };
+                // Shared mode mirrors the non-gathered choice, which sees only this part's rows (`row_count`).
+                let rule_n = if gather_shared {
+                    gather.map_or(n, |g| g.row_count)
+                } else {
+                    n
+                };
+                let rows_per_sg = if bf16_io
+                    && (!gathered || gather_shared)
+                    && !output_transform.contains(GemmDTransform::RHT)
+                    && rule_n <= 8192
+                {
+                    1
+                } else {
+                    4
+                };
                 let pipeline = self.get_or_create_gemv(
                     context,
                     microfloat.format,
@@ -491,6 +519,7 @@ impl MicrofloatKernel {
                     rows_per_sg,
                     output_transform,
                     gathered,
+                    gather_shared,
                     use_half_dot,
                 )?;
                 pipeline.encode(

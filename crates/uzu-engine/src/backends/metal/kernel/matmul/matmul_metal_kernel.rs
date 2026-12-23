@@ -315,6 +315,14 @@ impl MatmulKernel for MatmulMetalKernel {
         if matches!(arguments.b, crate::backends::common::kernel::matmul::MatmulB::Microfloat(_)) {
             return self.microfloat.encode(arguments, command_buffer);
         }
+        // A shared index list is only bitwise-exact for the microfloat GEMV (and for one row, where it coincides with the
+        // per-row layout).
+        if arguments.m > 1 && arguments.gather.as_ref().is_some_and(|gather| gather.shared) {
+            return Err(MatmulMetalError::UnsupportedGather {
+                m: arguments.m,
+                n: arguments.n,
+            });
+        }
         let shape = MatmulShape::from_arguments(&arguments);
         let plan = match self.select_dispatch(&shape, arguments.b.weights_layout(), command_buffer.context()) {
             MatmulDispatch::Gemv(gemv) => {

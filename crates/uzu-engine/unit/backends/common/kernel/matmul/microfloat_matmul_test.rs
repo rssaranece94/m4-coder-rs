@@ -319,6 +319,7 @@ fn run_microfloat_kernel<B: Backend, AT: DataTypeRepr + Float, BT: DataTypeRepr 
         indices: buf,
         first_row: range.start,
         row_count: range.end - range.start,
+        shared: false,
     });
     kernel
         .encode(
@@ -668,6 +669,7 @@ fn run_microfloat_prefilled<B: Backend, DT: DataTypeRepr + Float>(
     context: &B::Context,
     input: &MicrofloatInput<bf16, bf16>,
     indices: Option<&[u32]>,
+    shared: bool,
     fill: DT,
 ) -> Vec<DT> {
     let codes = create_buffer_with_data::<B, u8>(context, &input.codes);
@@ -688,6 +690,7 @@ fn run_microfloat_prefilled<B: Backend, DT: DataTypeRepr + Float>(
         indices: buf,
         first_row: 0,
         row_count: input.n,
+        shared,
     });
     kernel
         .encode(
@@ -745,7 +748,7 @@ fn gathered_mixed_sentinels<B: Backend, DT: DataTypeRepr + Float>(
             soft_cap: None,
             gather: None,
         };
-        full.extend(run_microfloat_prefilled::<B, DT>(context, &single, None, fill));
+        full.extend(run_microfloat_prefilled::<B, DT>(context, &single, None, false, fill));
     }
     let mut rng = SmallRng::seed_from_u64(0x5C12_1000 ^ (format as u64));
     let mut indices = vec![0u32; (m * n) as usize];
@@ -760,7 +763,7 @@ fn gathered_mixed_sentinels<B: Backend, DT: DataTypeRepr + Float>(
             };
         }
     }
-    let gathered = run_microfloat_prefilled::<B, DT>(context, &input, Some(&indices), fill);
+    let gathered = run_microfloat_prefilled::<B, DT>(context, &input, Some(&indices), false, fill);
     let (mut valid, mut untouched) = (0, 0);
     for (i, &idx) in indices.iter().enumerate() {
         if idx == u32::MAX {
@@ -791,5 +794,101 @@ fn microfloat_gather_mixed_sentinels_match_non_gathered_bitwise(
         let context = create_context::<B>();
         gathered_mixed_sentinels::<B, bf16>(&context, format, bf16::from_f32(-12345.0));
         gathered_mixed_sentinels::<B, f32>(&context, format, -12345.0f32);
+    });
+}
+
+/// One positional list shared by all input rows must reproduce the NON-gathered GEMV at the same `m` bit for bit
+/// (same input-row tile, same accumulation), and leave sentinel columns untouched for every input row.
+fn shared_list_matches_non_gathered<B: Backend, DT: DataTypeRepr + Float>(
+    context: &B::Context,
+    format: MicrofloatFormat,
+    m: u32,
+    n: u32,
+    k: u32,
+    fill: DT,
+) {
+    let input = MicrofloatInput::<bf16, bf16>::new(
+        format,
+        m,
+        n,
+        k,
+        0x5C13_0000 ^ (format as u64) ^ (u64::from(m) << 8) ^ (u64::from(n) << 20) ^ (u64::from(k) << 40),
+    );
+    let full = run_microfloat_prefilled::<B, DT>(context, &input, None, false, fill);
+    let mut rng = SmallRng::seed_from_u64(0x5C13_1000 ^ (format as u64) ^ u64::from(m));
+    let indices: Vec<u32> = (0..n)
+        .map(|r| {
+            // Whole 64-row blocks are pruned so entire simdgroups skip their work; the rest is a random mix.
+            if (r / 64) % 2 == 0 || rng.random_range(0..10) < 4 {
+                u32::MAX
+            } else {
+                r
+            }
+        })
+        .collect();
+    let shared = run_microfloat_prefilled::<B, DT>(context, &input, Some(&indices), true, fill);
+    let (mut valid, mut untouched) = (0, 0);
+    for b in 0..m as usize {
+        for (r, &idx) in indices.iter().enumerate() {
+            let i = b * n as usize + r;
+            if idx == u32::MAX {
+                assert_eq!(
+                    shared[i].to_f32().unwrap().to_bits(),
+                    fill.to_f32().unwrap().to_bits(),
+                    "m={m} sentinel row {b} col {r} written"
+                );
+                untouched += 1;
+            } else {
+                assert_eq!(
+                    shared[i].to_f32().unwrap().to_bits(),
+                    full[i].to_f32().unwrap().to_bits(),
+                    "m={m} row {b} col {r} differs from the non-gathered result"
+                );
+                valid += 1;
+            }
+        }
+    }
+    assert!(valid > 50 && untouched > 100, "m={m}: need both kinds of positions ({valid} valid, {untouched} pruned)");
+}
+
+#[rstest]
+#[test_attr(uzu_test)]
+fn microfloat_shared_gather_matches_non_gathered_bitwise(
+    #[values(MicrofloatFormat::Nvfp4, MicrofloatFormat::Mxfp4, MicrofloatFormat::Mxfp8)] format: MicrofloatFormat,
+    #[values(1, 2, 3, 4, 5, 6, 7, 8)] m: u32,
+) {
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        shared_list_matches_non_gathered::<B, bf16>(&context, format, m, 300, 256, bf16::from_f32(-12345.0));
+        shared_list_matches_non_gathered::<B, f32>(&context, format, m, 300, 256, -12345.0f32);
+    });
+}
+
+/// Real heads have more than 8192 rows, which selects `rows_per_sg = 4` for bf16 I/O in the non-gathered GEMV (a
+/// 300-row test selects 1). The shared-list kernel must mirror that choice.
+#[rstest]
+#[test_attr(uzu_test)]
+fn microfloat_shared_gather_large_vocabulary_matches_non_gathered_bitwise(
+    #[values(MicrofloatFormat::Nvfp4, MicrofloatFormat::Mxfp4, MicrofloatFormat::Mxfp8)] format: MicrofloatFormat,
+    #[values(1, 2, 3, 4, 5, 6, 7, 8)] m: u32,
+) {
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        shared_list_matches_non_gathered::<B, bf16>(&context, format, m, 12288, 256, bf16::from_f32(-12345.0));
+        shared_list_matches_non_gathered::<B, f32>(&context, format, m, 12288, 256, -12345.0f32);
+    });
+}
+
+/// NVFP4 with `k % 32 != 0` (k = 48) leaves the aligned fast path and runs the scalar per-element loop. (MXFP4 and
+/// MXFP8 require `k % 32 == 0` and `VEC_ELEMS` is 32 / 16, so they always take the aligned path.)
+#[rstest]
+#[test_attr(uzu_test)]
+fn microfloat_shared_gather_unaligned_k_scalar_path_matches_non_gathered_bitwise(
+    #[values(1, 2, 3, 4, 5, 6, 7, 8)] m: u32
+) {
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        shared_list_matches_non_gathered::<B, bf16>(&context, MicrofloatFormat::Nvfp4, m, 300, 48, bf16::from_f32(-12345.0));
+        shared_list_matches_non_gathered::<B, f32>(&context, MicrofloatFormat::Nvfp4, m, 300, 48, -12345.0f32);
     });
 }

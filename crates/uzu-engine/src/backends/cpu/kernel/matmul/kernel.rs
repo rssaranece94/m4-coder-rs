@@ -187,6 +187,7 @@ impl MatmulKernel for MatmulCpuKernel {
                 SendPtr(indices.cpu_address().as_ptr().cast::<u32>().cast_const().wrapping_byte_add(range.start)),
                 gather.first_row as usize,
                 gather.row_count as usize,
+                gather.shared,
             )
         });
         let (d_buffer, d_range) = d.reborrow().parts();
@@ -203,10 +204,12 @@ impl MatmulKernel for MatmulCpuKernel {
             unsafe {
                 for row in 0..m_u {
                     for col in 0..n_u {
-                        // Gather remaps output column `col` to B-row `gather_indices[row * n + col] - first_row`.
+                        // Gather remaps output column `col` to B-row `gather_indices[row * n + col] - first_row` (`[col]` when shared).
                         let b_col = match gather_window {
-                            Some((indices, first_row, row_count)) => {
-                                let gathered_row = *indices.as_ptr().add(row * n_u + col) as usize;
+                            Some((indices, first_row, row_count, shared)) => {
+                                // A shared list holds one entry per output column for every input row.
+                                let entry = if shared { col } else { row * n_u + col };
+                                let gathered_row = *indices.as_ptr().add(entry) as usize;
                                 let b_col = gathered_row.wrapping_sub(first_row);
                                 if b_col >= row_count {
                                     continue;

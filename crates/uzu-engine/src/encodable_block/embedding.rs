@@ -297,6 +297,21 @@ impl<B: Backend> Embedding<B> {
         self.screened.is_some()
     }
 
+    /// Whether a readout of `rows` rows may use the screen: one row for any screened head, 2..=8 rows only for an untied
+    /// head of plain microfloat parts (see [`ScreenedHead::supports_rows`]).
+    pub fn screened_head_supports_rows(
+        &self,
+        rows: u32,
+    ) -> bool {
+        self.screened.is_some() && ScreenedHead::<B>::supports_rows(rows, self.shared_gather_exact())
+    }
+
+    /// An untied head whose parts all read through the microfloat GEMV, so the shared-list gathered readout is
+    /// bitwise equal to the full readout for 1..=8 rows.
+    fn shared_gather_exact(&self) -> bool {
+        matches!(&self.tying, EmbeddingTying::Untied { output, .. } if output.supports_shared_gather())
+    }
+
     /// Exact greedy-only readout over the full vocabulary: pruned rows are `-inf`, every other row holds its exact
     /// logit, so the greedy argmax equals the full readout's. Falls back to [`Self::encode_readout`] without a screen.
     /// See [`crate::encodable_block::screened_head`].
@@ -306,9 +321,9 @@ impl<B: Backend> Embedding<B> {
         batch_dim: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
-        // Exactness needs the full readout and the gathered rescore to share one kernel configuration, which only holds
-        // for a single row (batched full readouts tile several rows per threadgroup, the gathered path never does).
-        let screen = self.screened.as_ref().filter(|_| batch_dim == 1);
+        // Exactness needs the full readout and the gathered rescore to share one kernel configuration: always for one
+        // row, and for 2..=8 rows only through the shared-list microfloat GEMV (see `screened_head_supports_rows`).
+        let screen = self.screened.as_ref().filter(|_| self.screened_head_supports_rows(batch_dim));
         let Some(screen) = screen else {
             return self.encode_readout(
                 input_buffer,
@@ -330,8 +345,14 @@ impl<B: Backend> Embedding<B> {
         };
         let survivors = screen.encode_survivors(input_buffer, batch_dim, command_buffer).map_err(convert)?;
         // Positional gather in stored row order: survivors land at their own position, pruned rows stay unwritten.
-        let mut packed =
-            self.project_rows(input_buffer, batch_dim, self.vocab_size, Some(&survivors), command_buffer)?;
+        let mut packed = self.project_rows(
+            input_buffer,
+            batch_dim,
+            self.vocab_size,
+            Some(&survivors),
+            self.shared_gather_exact(),
+            command_buffer,
+        )?;
         screen.encode_fill(&mut packed, &survivors, batch_dim, command_buffer);
         match &self.tying {
             EmbeddingTying::Tied {
@@ -405,7 +426,7 @@ impl<B: Backend> Embedding<B> {
                 let rows = positions
                     .map_ids(ids, batch_dim * output_dim, command_buffer)
                     .map_err(EmbeddingError::BackendError)?;
-                self.project_rows(input_buffer, batch_dim, output_dim, Some(&rows), command_buffer)?
+                self.project_rows(input_buffer, batch_dim, output_dim, Some(&rows), false, command_buffer)?
             },
             (Some(positions), None) => {
                 let packed = self.project_rows(
@@ -413,13 +434,14 @@ impl<B: Backend> Embedding<B> {
                     batch_dim,
                     self.vocab_size,
                     None::<&B::ScratchBuffer>,
+                    false,
                     command_buffer,
                 )?;
                 positions
                     .gather_logits(&packed, batch_dim, output_dim, self.data_type, command_buffer)
                     .map_err(EmbeddingError::BackendError)?
             },
-            (None, rows) => self.project_rows(input_buffer, batch_dim, output_dim, rows, command_buffer)?,
+            (None, rows) => self.project_rows(input_buffer, batch_dim, output_dim, rows, false, command_buffer)?,
         };
         if apply_logit_transform && let Some(logit_transform) = &self.logit_transform {
             let length = batch_dim * output_dim;
@@ -441,6 +463,7 @@ impl<B: Backend> Embedding<B> {
         batch_dim: u32,
         output_dim: u32,
         gather_indices: Option<impl BufferRef<Backend = B>>,
+        shared_gather: bool,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
         match &self.tying {
@@ -449,6 +472,10 @@ impl<B: Backend> Embedding<B> {
                 ..
             } => {
                 let rows = match gather_indices {
+                    Some(indices) if shared_gather => OutputRows::GatherShared {
+                        indices,
+                        count: output_dim,
+                    },
                     Some(indices) => OutputRows::Gather {
                         indices,
                         count: output_dim,
@@ -478,6 +505,7 @@ impl<B: Backend> Embedding<B> {
                         indices,
                         first_row: 0,
                         row_count: self.vocab_size,
+                        shared: false,
                     }),
                     m: batch_dim,
                     n: output_dim,

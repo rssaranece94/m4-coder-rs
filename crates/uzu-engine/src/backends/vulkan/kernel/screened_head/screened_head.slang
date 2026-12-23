@@ -44,7 +44,8 @@ float screened_head_round_bf16(float value) {
   }
 }
 
-// Step 3: survive iff bf16_rne(screen + bound * nx) >= bf16_rne(L).
+// Step 3: row r survives iff it survives for ANY batch row: bf16_rne(screen + bound * nx) >= bf16_rne(L). One list
+// shared by all batch rows.
 [[Kernel]] [[Public]] func ScreenedHeadMark(
   Ptr<float, Access.Read> screen,
   Ptr<float, Access.Read> bound,
@@ -53,25 +54,27 @@ float screened_head_round_bf16(float value) {
   Ptr<uint, Access.ReadWrite> survivors,
   uint vocab_size,
   uint index_base,
-  uint length,
-  [[Axis("length", "256")]] uint position,
+  uint batch_size,
+  [[Axis("vocab_size", "256")]] uint r,
 ) {
-  let batch_idx = position / vocab_size;
-  let r = position - batch_idx * vocab_size;
-  let hi = screen[position] + bound[r] * x_norm[batch_idx];
-  let survive = screened_head_round_bf16(hi) >= screened_head_round_bf16(lower_bound[batch_idx]);
-  survivors[position] = survive ? (r + index_base) : 0xffffffffu;
+  var survive = false;
+  for (uint b = 0; b < batch_size; ++b) {
+    let hi = screen[b * vocab_size + r] + bound[r] * x_norm[b];
+    survive = survive || (screened_head_round_bf16(hi) >= screened_head_round_bf16(lower_bound[b]));
+  }
+  survivors[r] = survive ? (r + index_base) : 0xffffffffu;
 }
 
-// Step 5: pruned rows (sentinel index) become -inf.
+// Step 5: pruned rows (sentinel in the shared list) become -inf.
 [[Variants("T", "float, bf16")]]
 [[Kernel]] [[Public]] func ScreenedHeadFill<T : IStorageFloat>(
   Ptr<T, Access.ReadWrite> logits,
   Ptr<uint, Access.Read> survivors,
+  uint vocab_size,
   uint length,
   [[Axis("length", "256")]] uint position,
 ) {
-  if (survivors[position] == 0xffffffffu) {
+  if (survivors[position % vocab_size] == 0xffffffffu) {
     logits[position] = T.fromFloat(NEGATIVE_INFINITY);
   }
 }

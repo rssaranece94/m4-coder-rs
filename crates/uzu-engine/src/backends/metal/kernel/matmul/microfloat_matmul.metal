@@ -374,6 +374,7 @@ KERNEL(MicrofloatGemv)(
     const constant uint& gather_row_count OPTIONAL(gathered),
     const GemmDTransform output_transform SPECIALIZE,
     const bool gathered SPECIALIZE,
+    const bool gather_shared SPECIALIZE,
     const bool use_half_dot SPECIALIZE,
     threadgroup float shared_results[INPUT_ROW_TILE * MICROFLOAT_GEMV_OUTPUT_ROWS],
     const uint output_tile_idx GROUPS(out_vec_size.div_ceil(MICROFLOAT_GEMV_SIMDGROUPS * ROWS_PER_SG)),
@@ -382,6 +383,9 @@ KERNEL(MicrofloatGemv)(
     const uint simd_group THREADS(MICROFLOAT_GEMV_SIMDGROUPS)
 ) {
   const uint input_row_base = input_tile_idx * INPUT_ROW_TILE;
+  // Per-input-row gather lists (the original gathered mode) always have every tile row valid. In shared mode one list
+  // serves all input rows and partial tiles are bounds-checked exactly like the non-gathered path.
+  const bool rows_unchecked = gathered && !gather_shared;
 
   constexpr uint GROUP_SIZE = (FORMAT == MicrofloatFormat::Nvfp4) ? 16u : 32u;
   constexpr uint VEC_ELEMS = (FORMAT == MicrofloatFormat::Mxfp8) ? 16u : 32u;
@@ -403,7 +407,8 @@ KERNEL(MicrofloatGemv)(
     bool gather_ok = true;
     if (gathered) {
       const uint safe_col = in_range ? global_row : (out_vec_size - 1u);
-      const uint gather_idx = gather_indices[size_t(input_row_base) * out_vec_size + safe_col];
+      const size_t gather_offset = gather_shared ? size_t(safe_col) : size_t(input_row_base) * out_vec_size + safe_col;
+      const uint gather_idx = gather_indices[gather_offset];
       const uint g_row = gather_idx - gather_first_row;
       gather_ok = g_row < gather_row_count;
       weight_row = (in_range && gather_ok) ? g_row : 0u;
@@ -494,7 +499,7 @@ KERNEL(MicrofloatGemv)(
               in_vec_size,
               input_row_base,
               batch_size,
-              gathered,
+              rows_unchecked,
               bypass_l1_l2,
               acc[r]
           );
@@ -511,7 +516,7 @@ KERNEL(MicrofloatGemv)(
         METAL_PRAGMA_UNROLL
         for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
           const uint input_row = input_row_base + i;
-          if (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size) {
+          if (rows_unchecked || INPUT_ROW_TILE == 1 || input_row < batch_size) {
             acc[r][i] = fma(float(a[size_t(input_row) * in_vec_size + k_idx]), w_val, acc[r][i]);
           }
         }
@@ -543,7 +548,7 @@ KERNEL(MicrofloatGemv)(
           METAL_PRAGMA_UNROLL
           for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
             const uint input_row = input_row_base + i;
-            if (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size) {
+            if (rows_unchecked || INPUT_ROW_TILE == 1 || input_row < batch_size) {
               float val = final_acc[r][i];
               if (output_transform.contains(GemmDTransform::SCALE)) {
                 val *= ab_scale;
@@ -573,7 +578,7 @@ KERNEL(MicrofloatGemv)(
         for (uint i = 0; i < INPUT_ROW_TILE; ++i) {
           const uint input_row = input_row_base + i;
           float val = 0.0f;
-          if (active_output && (gathered || INPUT_ROW_TILE == 1 || input_row < batch_size)) {
+          if (active_output && (rows_unchecked || INPUT_ROW_TILE == 1 || input_row < batch_size)) {
             val = final_acc[r][i];
             if (output_transform.contains(GemmDTransform::SCALE)) {
               val *= ab_scale;

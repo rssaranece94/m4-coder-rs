@@ -220,6 +220,12 @@ impl<B: Backend> LinearMatmul<B> {
         }
     }
 
+    /// A microfloat matrix without an output Hadamard transform: the only kind whose gathered GEMV can run with the same
+    /// tiling as its full readout (see `OutputRows::GatherShared`).
+    pub(super) fn is_plain_microfloat(&self) -> bool {
+        self.output_hadamard_factors.is_none() && self.matmul_b().microfloat_format().is_some()
+    }
+
     pub(super) fn mxfp8_part(&self) -> Option<Mxfp8LinearPart<'_, B>> {
         if self.biases.is_some() || self.output_hadamard_factors.is_some() || self.output_data_type != DataType::BF16 {
             return None;

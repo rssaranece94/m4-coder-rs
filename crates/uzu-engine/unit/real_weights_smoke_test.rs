@@ -170,6 +170,7 @@ fn real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple() {
         GemmDTransform::empty(),
         false,
         false,
+        false,
     )
     .expect("MicrofloatGemv Mxfp8");
     let mut cb = context.create_command_buffer(Some("real_lfm3_w1"), None).unwrap();
@@ -242,6 +243,7 @@ fn real_weights_check1_manifests_nvfp4_mxfp8_and_sharded_ple() {
         1,
         4,
         GemmDTransform::empty(),
+        false,
         false,
         false,
     )
@@ -360,6 +362,7 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
         1,
         4,
         GemmDTransform::empty(),
+        false,
         false,
         false,
     )
@@ -483,6 +486,7 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
         1,
         4,
         GemmDTransform::empty(),
+        false,
         false,
         true,
     )

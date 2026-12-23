@@ -786,6 +786,7 @@ fn gathered_gemv_reads_weight_layout_bf16(
         indices: &gather_indices_buffer,
         first_row: 0,
         row_count: weight_rows,
+        shared: false,
     });
     arguments.n = gathered_rows;
     matmul.encode(arguments, &mut command_buffer).expect("gathered GEMV");

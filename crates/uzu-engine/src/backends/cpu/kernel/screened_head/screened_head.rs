@@ -46,16 +46,18 @@ pub fn screened_head_mark(
     survivors: *mut u32,
     vocab_size: u32,
     index_base: u32,
-    length: u32,
+    batch_size: u32,
 ) {
-    for position in 0..length as usize {
-        let batch = position / vocab_size as usize;
-        let row = position - batch * vocab_size as usize;
-        let (screen, bound, nx, lower) =
-            unsafe { (*screen.add(position), *bound.add(row), *x_norm.add(batch), *lower_bound.add(batch)) };
-        let survive = crate::encodable_block::screened_head::survives(screen, bound, nx, lower);
+    // One list shared by all batch rows: row r survives iff it survives for any batch row.
+    for row in 0..vocab_size as usize {
+        let survive = (0..batch_size as usize).any(|batch| {
+            let (screen, bound, nx, lower) = unsafe {
+                (*screen.add(batch * vocab_size as usize + row), *bound.add(row), *x_norm.add(batch), *lower_bound.add(batch))
+            };
+            crate::encodable_block::screened_head::survives(screen, bound, nx, lower)
+        });
         unsafe {
-            *survivors.add(position) = if survive {
+            *survivors.add(row) = if survive {
                 row as u32 + index_base
             } else {
                 u32::MAX
@@ -69,11 +71,12 @@ pub fn screened_head_mark(
 pub fn screened_head_fill<T: DataTypeRepr + Float>(
     logits: *mut T,
     survivors: *const u32,
+    vocab_size: u32,
     length: u32,
 ) {
     for position in 0..length as usize {
         unsafe {
-            if *survivors.add(position) == u32::MAX {
+            if *survivors.add(position % vocab_size as usize) == u32::MAX {
                 *logits.add(position) = T::neg_infinity();
             }
         }

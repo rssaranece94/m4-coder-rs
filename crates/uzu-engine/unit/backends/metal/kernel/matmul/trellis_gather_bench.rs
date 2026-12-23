@@ -179,6 +179,7 @@ fn bench_trellis_gather(c: &mut Criterion) {
                         indices: &step.candidates,
                         first_row: 0,
                         row_count: VOCABULARY_SIZE as u32,
+                        shared: false,
                     }),
                     m: node_count as u32,
                     n: CANDIDATE_COUNT as u32,

@@ -280,3 +280,17 @@
   - gate12 compares tokens and tok/s with the screen on and off for LFM3, Qwen4 and Qwen4 + DFlash2.
 - **Next:** a batched variant that gives the full readout the same tiling, so multi-row passes can use the screen; an approximate screened drafter head (top-64).
 - **Rollback:** unset `UZU_SCREENED_HEAD` (default off) or revert the commit. The `MicrofloatGemv` skip is result-identical.
+
+## ADR-020: Exact Screened Head for 2-8 Row Readouts on Microfloat Heads
+- **Date:** 2026-12-23
+- **Status:** Accepted as part of the `UZU_SCREENED_HEAD` experiment (ADR-019). Bitwise unit-tested on the M3 Pro. Speed on Qwen4 + DFlash2 is unmeasured, because Qwen4 is not on the M3.
+- **Context:** ADR-019 restricted the screen to single-row readouts. The gathered rescore always ran one input row per tile, while the full microfloat readout tiles 2-4 or 8 rows. Qwen4 + DFlash2 verify passes read 2-8 rows, so they got no benefit.
+- **Decision:** `ScreenedHeadMark` writes one positional index list `[V]` shared by all batch rows: the union of each row's survivors. `MicrofloatGemv` gets a `gather_shared` specialization. It reads `gather_indices[col]` for every input row, and its tile size, half-dot rule, rows per simdgroup (chosen from the part's own row count, as the full readout does), bounds checks, accumulation and epilogue are those of the non-gathered path for the same m. Every logit it writes is therefore bitwise equal to the full readout's. Rows outside the union are filled with -inf. A row that survives for one batch row but not another is computed exactly, which is harmless.
+  - *Where it applies:* 1-8 rows on untied heads whose output stack is plain microfloat (identity input preparation, no row positions, no output rotation or Hadamard). That is the full readout's GEMV range, since m > 8 switches it to `MicrofloatGemm`. A shared list is refused above 8 rows. Single-row tied BF16 heads keep the per-row list. Dense heads with more than one row are not screened, because the dense GEMV and GEMM tiling is out of scope.
+  - *Existing callers:* every other `MatmulGather` passes `shared: false`, so non-gathered and per-row gathered kernels compile to the code they had before. `OutputRows::GatherShared` is a new variant, and `Gather` is unchanged.
+- **Cost:** a union of up to 8 rows keeps more rows than one row would. Each part of a multi-part stack launches over the whole vocabulary grid, but simdgroups with no surviving rows skip their arithmetic.
+- **Verification:**
+  - Kernel: shared-gather output is bitwise equal to the non-gathered GEMV at m = 1-8. Covered for all three formats, bf16 and f32 output, n = 300 and n = 12288 (the bf16 `rows_per_sg = 4` variant that real heads use), and the NVFP4 scalar path (k = 48). Sentinel positions are left untouched.
+  - Embedding level: MXFP8, MXFP4 and NVFP4 untied heads (up to 16384 rows) and two-part stacks. Every screened logit is -inf or bitwise equal to the full readout, the per-row argmax is equal, and rows are pruned at every m.
+  - gate12 compares tokens and tok/s for Qwen4 + DFlash2 with the screen on and off.
+- **Rollback:** unset `UZU_SCREENED_HEAD` or revert the commit. The `shared: false` paths are unchanged.

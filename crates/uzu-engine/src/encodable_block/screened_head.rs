@@ -6,9 +6,12 @@
 //!
 //! 1. screen: `s[b, r] = x_b · q_r` for every row with the NVFP4 `MicrofloatGemv` (f32 output);
 //! 2. `ScreenedHeadRowBound`: `nx_b = ‖x_b‖ (1 + 2^-10)`, `L_b = max_r (s[b, r] - c_r nx_b)`;
-//! 3. `ScreenedHeadMark`: row `r` survives iff `bf16(s[b, r] + c_r nx_b) >= bf16(L_b)`;
-//! 4. the exact readout is run through the existing gathered path with a positional index list, so survivors land at
-//!    their own vocabulary position and pruned rows are never computed or written;
+//! 3. `ScreenedHeadMark`: row `r` survives iff `bf16(s[b, r] + c_r nx_b) >= bf16(L_b)` for ANY batch row `b`; it writes
+//!    ONE positional index list `[vocab]` shared by all batch rows (the union of the survivors);
+//! 4. the exact readout is run through the existing gathered path with that list, so survivors land at their own
+//!    vocabulary position and pruned rows are never computed or written. With one row this is the plain gathered
+//!    readout. With 2..=8 rows the gathered `MicrofloatGemv` runs in shared mode with the same input-row tile as the
+//!    full readout, so each computed logit is bitwise equal to the full readout's (see [`ScreenedHead::supports_rows`]);
 //! 5. `ScreenedHeadFill` writes `-inf` into every pruned position.
 //!
 //! # Why the result is exact
@@ -641,8 +644,21 @@ impl<B: Backend> ScreenedHead<B> {
         })
     }
 
-    /// Steps 1-3: returns the positional index list `[batch, vocab]` for the exact gathered readout
-    /// (`row + index_base` for survivors, `0xFFFFFFFF` for pruned rows).
+    /// Largest batch the shared-list readout can serve bitwise-exactly (`MicrofloatGemv` batch limit).
+    pub const MAX_SHARED_ROWS: u32 = 8;
+
+    /// Whether the screen may be used for a readout of `rows` rows. One row is exact for every eligible head; 2..=8
+    /// rows need the shared-list gathered `MicrofloatGemv` (untied microfloat heads only, `microfloat_head`), because
+    /// only that kernel reproduces the full readout's tiling bit for bit.
+    pub fn supports_rows(
+        rows: u32,
+        microfloat_head: bool,
+    ) -> bool {
+        rows == 1 || (microfloat_head && (2..=Self::MAX_SHARED_ROWS).contains(&rows))
+    }
+
+    /// Steps 1-3: returns the shared positional index list `[vocab]` for the exact gathered readout
+    /// (`row + index_base` for rows that survive for any batch row, `0xFFFFFFFF` for pruned rows).
     pub fn encode_survivors(
         &self,
         input: impl BufferRef<Backend = B>,
@@ -651,13 +667,12 @@ impl<B: Backend> ScreenedHead<B> {
     ) -> Result<B::ScratchBuffer, ScreenedHeadError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("screened head");
         let backend = ScreenedHeadError::Backend;
-        let length = batch_dim * self.vocab_size;
         let mut screen =
             command_buffer.allocate_scratch_for_shape(&[batch_dim, self.vocab_size], DataType::F32).map_err(backend)?;
         let mut x_norm = command_buffer.allocate_scratch_for_shape(&[batch_dim], DataType::F32).map_err(backend)?;
         let mut lower = command_buffer.allocate_scratch_for_shape(&[batch_dim], DataType::F32).map_err(backend)?;
         let mut survivors =
-            command_buffer.allocate_scratch_for_shape(&[batch_dim, self.vocab_size], DataType::U32).map_err(backend)?;
+            command_buffer.allocate_scratch_for_shape(&[self.vocab_size], DataType::U32).map_err(backend)?;
         let arguments = MatmulArguments {
             a: MatmulA::FullPrecision {
                 values: input,
@@ -699,13 +714,14 @@ impl<B: Backend> ScreenedHead<B> {
             &mut survivors,
             self.vocab_size,
             self.index_base,
-            length,
+            batch_dim,
             command_buffer,
         );
         Ok(survivors)
     }
 
-    /// Step 5: pruned positions of `logits` (`[batch, vocab]`, same row order as `survivors`) become `-inf`.
+    /// Step 5: pruned positions of `logits` (`[batch, vocab]`, column order of the shared `survivors` list) become
+    /// `-inf`.
     pub fn encode_fill(
         &self,
         logits: &mut B::ScratchBuffer,
@@ -714,7 +730,7 @@ impl<B: Backend> ScreenedHead<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
         debug_assert!(matches!(self.data_type, DataType::BF16 | DataType::F32));
-        self.fill.encode(logits, survivors, batch_dim * self.vocab_size, command_buffer);
+        self.fill.encode(logits, survivors, self.vocab_size, batch_dim * self.vocab_size, command_buffer);
     }
 }
 

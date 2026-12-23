@@ -73,6 +73,7 @@ fn run(
         indices,
         first_row: 0,
         row_count: input.n,
+        shared: false,
     });
     arguments.n = n;
     matmul.encode(arguments, &mut command_buffer).expect("matmul encode");
