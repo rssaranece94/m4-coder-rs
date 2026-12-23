@@ -4691,7 +4691,8 @@ async fn gate12_compare(
         best(&screened_rates),
         best(&screened_rates) / best(&full_rates)
     );
-    set_screened_head(false);
+    // Leave the flag on: the next model in this gate builds its screen only if the flag is on while it loads.
+    set_screened_head(true);
 }
 
 /// `UZU_REQUIRE_REAL_WEIGHTS=1 cargo test -p uzu-engine --release --lib gate12_screened_head -- --nocapture`
