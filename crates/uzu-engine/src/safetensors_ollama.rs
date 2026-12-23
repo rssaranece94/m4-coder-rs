@@ -6,7 +6,11 @@ use std::{
     io::{self, Read},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
+    time::Instant,
 };
 
 use serde::Deserialize;
@@ -571,8 +575,107 @@ struct MappedPleShard {
 pub struct OllamaShardedPleTable {
     shards: Vec<MappedPleShard>,
     hot_cache: Arc<HotRowLruCache>,
+    /// Decoded BF16 rows (key `(0, global_row)`), created lazily by the opt-in fast lookup; see
+    /// [`Self::lookup_global_bf16_rows_fast`]. Its budget equals the packed cache's, so enabling the fast path can
+    /// add up to that many bytes of DRAM (256 MiB by default; a decoded row is ~3.6x the size of a packed one).
+    decoded_cache: OnceLock<HotRowLruCache>,
     total_mapped_bytes: usize,
 }
+
+/// Counters for sharded-PLE n-gram lookups (see [`ple_lookup_stats_take`]). `fetch_ns`/`dequant_ns` are summed
+/// across worker threads; `wall_ns` is the elapsed time of the row-resolution phase on the calling thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PleLookupStats {
+    /// `start_lookup` calls that touched a sharded PLE table.
+    pub calls: u64,
+    /// Ids requested (including repeats and ids already covered by an ahead lookup).
+    pub ids: u64,
+    /// Unique rows actually resolved by this lookup.
+    pub unique: u64,
+    /// Rows served from the decoded BF16 cache (fast path only).
+    pub decoded_hits: u64,
+    /// Packed-row hot-cache hits.
+    pub packed_hits: u64,
+    /// Packed rows read from the mmap (cache misses).
+    pub mmap_reads: u64,
+    /// Time fetching packed rows (cache or mmap), ns.
+    pub fetch_ns: u64,
+    /// Time dequantizing NVFP4 -> BF16, ns.
+    pub dequant_ns: u64,
+    /// Elapsed time of the row-resolution phase, ns.
+    pub wall_ns: u64,
+}
+
+impl PleLookupStats {
+    pub fn accumulate(
+        &mut self,
+        other: &PleLookupStats,
+    ) {
+        self.calls += other.calls;
+        self.ids += other.ids;
+        self.unique += other.unique;
+        self.decoded_hits += other.decoded_hits;
+        self.packed_hits += other.packed_hits;
+        self.mmap_reads += other.mmap_reads;
+        self.fetch_ns += other.fetch_ns;
+        self.dequant_ns += other.dequant_ns;
+        self.wall_ns += other.wall_ns;
+    }
+
+    fn as_array(&self) -> [u64; 9] {
+        [
+            self.calls,
+            self.ids,
+            self.unique,
+            self.decoded_hits,
+            self.packed_hits,
+            self.mmap_reads,
+            self.fetch_ns,
+            self.dequant_ns,
+            self.wall_ns,
+        ]
+    }
+}
+
+static PLE_STATS: [AtomicU64; 9] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// Adds `stats` to the process-wide counters.
+pub fn ple_lookup_stats_record(stats: &PleLookupStats) {
+    for (slot, v) in PLE_STATS.iter().zip(stats.as_array()) {
+        slot.fetch_add(v, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Returns and resets the process-wide sharded-PLE lookup counters.
+pub fn ple_lookup_stats_take() -> PleLookupStats {
+    let v: Vec<u64> = PLE_STATS.iter().map(|f| f.swap(0, AtomicOrdering::Relaxed)).collect();
+    PleLookupStats {
+        calls: v[0],
+        ids: v[1],
+        unique: v[2],
+        decoded_hits: v[3],
+        packed_hits: v[4],
+        mmap_reads: v[5],
+        fetch_ns: v[6],
+        dequant_ns: v[7],
+        wall_ns: v[8],
+    }
+}
+
+/// Fewest rows worth a worker thread in the fast batch lookup.
+const FAST_MIN_ROWS_PER_THREAD: usize = 16;
+/// Upper bound on worker threads for the fast batch lookup.
+const FAST_MAX_THREADS: usize = 6;
 
 impl OllamaShardedPleTable {
     pub fn open_qwen4_shards(
@@ -649,6 +752,7 @@ impl OllamaShardedPleTable {
         Ok(Self {
             shards,
             hot_cache: Arc::new(HotRowLruCache::new(cache_cap, governor)),
+            decoded_cache: OnceLock::new(),
             total_mapped_bytes,
         })
     }
@@ -671,6 +775,15 @@ impl OllamaShardedPleTable {
         shard_idx: usize,
         row_idx: usize,
     ) -> io::Result<(Vec<u8>, f32)> {
+        self.fetch_packed_row(shard_idx, row_idx).map(|(row, scale, _)| (row, scale))
+    }
+
+    /// [`Self::lookup_packed_row`] that also reports whether the row came from the hot cache.
+    fn fetch_packed_row(
+        &self,
+        shard_idx: usize,
+        row_idx: usize,
+    ) -> io::Result<(Vec<u8>, f32, bool)> {
         let shard = self
             .shards
             .get(shard_idx)
@@ -685,7 +798,7 @@ impl OllamaShardedPleTable {
             .ok_or_else(|| invalid_data("PLE packed row length overflow"))?;
 
         if let Some(hit) = self.hot_cache.get(cache_key) {
-            return Ok((hit.to_vec(), shard.global_scale));
+            return Ok((hit.to_vec(), shard.global_scale, true));
         }
 
         let mut row = vec![0u8; packed_len];
@@ -693,7 +806,7 @@ impl OllamaShardedPleTable {
         shard.codes_mmap.read_slice(row_idx * shard.code_row_bytes, &mut row[..shard.code_row_bytes])?;
         shard.scales_mmap.read_slice(row_idx * shard.scale_row_bytes, &mut row[shard.code_row_bytes..])?;
         self.hot_cache.insert(cache_key, &row);
-        Ok((row, shard.global_scale))
+        Ok((row, shard.global_scale, false))
     }
 
     /// Checks the translator's declared `[total_rows, row_elems * 2]` byte table against what the shards
@@ -742,6 +855,17 @@ impl OllamaShardedPleTable {
         row_elems: usize,
         dst: &mut [u8],
     ) -> io::Result<()> {
+        self.lookup_global_bf16_row_stats(global_row, row_elems, dst).map(|_| ())
+    }
+
+    /// [`Self::lookup_global_bf16_row`] that also reports packed-cache hit/miss and phase timings (the returned
+    /// stats carry only `packed_hits`, `mmap_reads`, `fetch_ns` and `dequant_ns`).
+    pub fn lookup_global_bf16_row_stats(
+        &self,
+        global_row: u32,
+        row_elems: usize,
+        dst: &mut [u8],
+    ) -> io::Result<PleLookupStats> {
         if row_elems.checked_mul(2) != Some(dst.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "BF16 output slice length mismatch"));
         }
@@ -769,7 +893,9 @@ impl OllamaShardedPleTable {
             return Err(invalid_data("NVFP4 scale row width mismatch"));
         }
 
-        let (packed, global_scale) = self.lookup_packed_row(shard_idx, row_idx)?;
+        let fetch_start = Instant::now();
+        let (packed, global_scale, packed_hit) = self.fetch_packed_row(shard_idx, row_idx)?;
+        let dequant_start = Instant::now();
         let codes = &packed[..shard.code_row_bytes];
         let scales = &packed[shard.code_row_bytes..];
 
@@ -785,7 +911,92 @@ impl OllamaShardedPleTable {
                 dst[(idx0 + 1) * 2..(idx0 + 1) * 2 + 2].copy_from_slice(&e1.to_le_bytes());
             }
         }
-        Ok(())
+        let done = Instant::now();
+        Ok(PleLookupStats {
+            packed_hits: packed_hit as u64,
+            mmap_reads: !packed_hit as u64,
+            fetch_ns: (dequant_start - fetch_start).as_nanos() as u64,
+            dequant_ns: (done - dequant_start).as_nanos() as u64,
+            ..PleLookupStats::default()
+        })
+    }
+
+    fn decoded_cache(&self) -> &HotRowLruCache {
+        self.decoded_cache.get_or_init(|| HotRowLruCache::new(self.hot_cache.stats().max_bytes, None))
+    }
+
+    /// Opt-in fast batch lookup (`UZU_PLE_FAST_LOOKUP`): returns each requested row as BF16 bytes, in `rows`
+    /// order, byte-identical to [`Self::lookup_global_bf16_row`]. Rows already decoded are served from a BF16
+    /// LRU (no packed fetch, no dequant); the rest are resolved in parallel across up to
+    /// [`FAST_MAX_THREADS`] scoped threads, each writing its own row buffers, then inserted in the cache.
+    /// Errors are per row, exactly as the scalar path reports them.
+    pub fn lookup_global_bf16_rows_fast(
+        &self,
+        rows: &[u32],
+        row_elems: usize,
+    ) -> (Vec<io::Result<Arc<[u8]>>>, PleLookupStats) {
+        let wall_start = Instant::now();
+        let mut stats = PleLookupStats::default();
+        let cache = self.decoded_cache();
+        let mut out: Vec<Option<io::Result<Arc<[u8]>>>> = Vec::with_capacity(rows.len());
+        let mut misses: Vec<(usize, u32)> = Vec::new();
+        for (i, &row) in rows.iter().enumerate() {
+            match cache.get((0, row as u64)) {
+                Some(hit) if hit.len() == row_elems * 2 => {
+                    stats.decoded_hits += 1;
+                    out.push(Some(Ok(hit)));
+                },
+                _ => {
+                    misses.push((i, row));
+                    out.push(None);
+                },
+            }
+        }
+
+        let decode = |chunk: &[(usize, u32)]| -> (Vec<(usize, io::Result<Arc<[u8]>>)>, PleLookupStats) {
+            let mut local = PleLookupStats::default();
+            let results = chunk
+                .iter()
+                .map(|&(i, row)| {
+                    let mut buf = vec![0u8; row_elems * 2];
+                    let res = match self.lookup_global_bf16_row_stats(row, row_elems, &mut buf) {
+                        Ok(row_stats) => {
+                            local.accumulate(&row_stats);
+                            Ok(Arc::from(buf))
+                        },
+                        Err(err) => Err(err),
+                    };
+                    (i, res)
+                })
+                .collect();
+            (results, local)
+        };
+
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(FAST_MAX_THREADS)
+            .min(misses.len().div_ceil(FAST_MIN_ROWS_PER_THREAD))
+            .max(1);
+        let batches: Vec<(Vec<(usize, io::Result<Arc<[u8]>>)>, PleLookupStats)> = if threads == 1 {
+            vec![decode(&misses)]
+        } else {
+            let chunk_len = misses.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = misses.chunks(chunk_len).map(|chunk| scope.spawn(|| decode(chunk))).collect();
+                handles.into_iter().map(|h| h.join().expect("PLE lookup worker panicked")).collect()
+            })
+        };
+        for (results, local) in batches {
+            stats.accumulate(&local);
+            for (i, res) in results {
+                if let Ok(bytes) = &res {
+                    cache.insert((0, rows[i] as u64), bytes);
+                }
+                out[i] = Some(res);
+            }
+        }
+        stats.wall_ns = wall_start.elapsed().as_nanos() as u64;
+        (out.into_iter().map(|r| r.expect("every row resolved")).collect(), stats)
     }
 }
 

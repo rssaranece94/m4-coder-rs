@@ -7,12 +7,16 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
 use parking_lot::Mutex;
 use thiserror::Error;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unused_imports)]
+pub use crate::safetensors_ollama::{PleLookupStats, ple_lookup_stats_take};
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 use crate::utils::file::MmapRegion;
 use crate::{
@@ -22,8 +26,11 @@ use crate::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
     data_type::DataType,
-    engine::governor::{MemoryGovernor, ModelRole},
-    safetensors_ollama::OllamaShardedPleTable,
+    engine::{
+        governor::{MemoryGovernor, ModelRole},
+        ple_lookup_config::ple_fast_lookup_enabled,
+    },
+    safetensors_ollama::{OllamaShardedPleTable, ple_lookup_stats_record},
     utils::file::{self, ReadTarget, open_random_access},
 };
 
@@ -561,13 +568,22 @@ pub fn start_lookup<'a>(
         ..
     } = ahead.unwrap_or_default();
     let mut new_reads = Vec::new();
+    let fast_ple = ple_fast_lookup_enabled();
+    let mut ple_stats = PleLookupStats::default();
+    let mut touched_ple = false;
     let tables = query
         .iter()
         .map(|(table, ids)| {
+            // Fast path: sharded-PLE (slot, id) pairs resolved together after the id loop.
+            let mut ple_batch: Vec<(usize, u32)> = Vec::new();
             let unique_indices = ids
                 .as_ref()
                 .iter()
                 .map(|&id| {
+                    if table.sharded_ple.is_some() {
+                        touched_ple = true;
+                        ple_stats.ids += 1;
+                    }
                     let Some(file_offset) = table.offset(id) else {
                         // Reported from `finish()`; an out-of-range id must not read (or panic).
                         let slot_idx = slots.len();
@@ -584,11 +600,22 @@ pub fn start_lookup<'a>(
                     let slot_idx = slots.len();
                     unique_index.insert(cache_key, slot_idx);
                     if let Some(ple) = &table.sharded_ple {
-                        let mut row_bytes = vec![0u8; table.row_size];
-                        if let Err(err) = ple.lookup_global_bf16_row(id, table.row_size / 2, &mut row_bytes) {
-                            slots.push(UniqueSlot::Error(err));
+                        ple_stats.unique += 1;
+                        if fast_ple {
+                            // Placeholder, replaced once the batch below resolves.
+                            slots.push(UniqueSlot::Pending(usize::MAX));
+                            ple_batch.push((slot_idx, id));
                         } else {
-                            slots.push(UniqueSlot::Cached(Arc::from(row_bytes)));
+                            let wall = Instant::now();
+                            let mut row_bytes = vec![0u8; table.row_size];
+                            match ple.lookup_global_bf16_row_stats(id, table.row_size / 2, &mut row_bytes) {
+                                Err(err) => slots.push(UniqueSlot::Error(err)),
+                                Ok(row_stats) => {
+                                    ple_stats.accumulate(&row_stats);
+                                    slots.push(UniqueSlot::Cached(Arc::from(row_bytes)));
+                                },
+                            }
+                            ple_stats.wall_ns += wall.elapsed().as_nanos() as u64;
                         }
                     } else if let Some(cached) = table.hot_cache.get(cache_key) {
                         slots.push(UniqueSlot::Cached(cached));
@@ -614,12 +641,27 @@ pub fn start_lookup<'a>(
                     slot_idx
                 })
                 .collect();
+            if let (true, Some(ple)) = (!ple_batch.is_empty(), &table.sharded_ple) {
+                let rows: Vec<u32> = ple_batch.iter().map(|&(_, id)| id).collect();
+                let (results, batch_stats) = ple.lookup_global_bf16_rows_fast(&rows, table.row_size / 2);
+                ple_stats.accumulate(&batch_stats);
+                for ((slot_idx, _), result) in ple_batch.into_iter().zip(results) {
+                    slots[slot_idx] = match result {
+                        Ok(bytes) => UniqueSlot::Cached(bytes),
+                        Err(err) => UniqueSlot::Error(err),
+                    };
+                }
+            }
             TableLookup {
                 table,
                 unique_indices,
             }
         })
         .collect();
+    if touched_ple {
+        ple_stats.calls = 1;
+        ple_lookup_stats_record(&ple_stats);
+    }
     if !new_reads.is_empty() {
         pending_count += new_reads.len();
         reads.push(file::start_read_targets_at(new_reads));

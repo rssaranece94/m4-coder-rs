@@ -3472,7 +3472,7 @@ async fn gate10_measure(
     prompt_ids: &[u64],
     warmup_tokens: usize,
     timed_tokens: usize,
-) {
+) -> Vec<u64> {
     use crate::{
         backends::common::{TimestampSource, TimestampSpan},
         utils::timestamps::TimestampSender,
@@ -3491,22 +3491,32 @@ async fn gate10_measure(
         .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_ids)], &mut state, options)
         .expect("gate10 stream");
 
+    let mut tokens: Vec<u64> = Vec::new();
     let mut generated = 0usize;
     while generated < warmup_tokens {
         match stream.generate().await.expect("gate10 warm-up token") {
-            Some(_) => generated += 1,
+            Some(token) => {
+                generated += 1;
+                tokens.push(token);
+            },
             None => break,
         }
     }
+    // Sharded-PLE counters cover the timed region only (warm-up lookups are discarded).
+    let _ = crate::encodable_block::embedding_table_disk::ple_lookup_stats_take();
     let t0 = Instant::now();
     let mut timed = 0usize;
     while timed < timed_tokens {
         match stream.generate().await.expect("gate10 token") {
-            Some(_) => timed += 1,
+            Some(token) => {
+                timed += 1;
+                tokens.push(token);
+            },
             None => break,
         }
     }
     let t1 = Instant::now();
+    let ple = crate::encodable_block::embedding_table_disk::ple_lookup_stats_take();
     let wall_ms = (t1 - t0).as_secs_f64() * 1e3;
     let _ = stream.close().await;
 
@@ -3543,6 +3553,23 @@ async fn gate10_measure(
         "[gate10] {label}: {timed} tokens in {wall_ms:.1} ms = {:.2} tok/s, ~{passes} forward passes (count of 'encode layers')",
         timed as f64 / (wall_ms / 1e3)
     );
+    if ple.calls > 0 {
+        let n = ple.calls as f64;
+        let ms = |ns: u64| ns as f64 / 1e6 / n;
+        eprintln!(
+            "[gate10] {label} ple (per pass, {} lookups): ids={:.1} unique={:.1} decoded_hits={:.1} packed_hits={:.1} \
+             mmap_reads={:.1} fetch={:.3} ms dequant={:.3} ms (thread-summed) wall={:.3} ms",
+            ple.calls,
+            ple.ids as f64 / n,
+            ple.unique as f64 / n,
+            ple.decoded_hits as f64 / n,
+            ple.packed_hits as f64 / n,
+            ple.mmap_reads as f64 / n,
+            ms(ple.fetch_ns),
+            ms(ple.dequant_ns),
+            ms(ple.wall_ns)
+        );
+    }
     for ((gpu, name), (count, total)) in &agg {
         eprintln!(
             "[gate10] {label} {} {name:?}: count={count} total={total:.2} ms mean/pass={:.3} ms per-token={:.3} ms",
@@ -3585,6 +3612,16 @@ async fn gate10_measure(
     } else {
         eprintln!("[gate10] {label}: no GPU spans recorded, GPU idle unavailable");
     }
+    tokens
+}
+
+/// Restores the process-global PLE fast-lookup flag when dropped, also while unwinding from a failed assert.
+struct PleFastLookupRestore(bool);
+
+impl Drop for PleFastLookupRestore {
+    fn drop(&mut self) {
+        crate::engine::ple_lookup_config::set_ple_fast_lookup(self.0);
+    }
 }
 
 /// Measurement-only: per-span CPU and GPU time of decode passes, to size "per-layer early submit" (committing the
@@ -3595,6 +3632,7 @@ fn gate10_decode_pass_timing() {
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restore_lookup = PromptLookupRestore(crate::engine::prompt_lookup_config::prompt_lookup_config());
     gate7_set_lookup(false);
+    let _restore_ple = PleFastLookupRestore(crate::engine::ple_lookup_config::ple_fast_lookup_enabled());
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
 
     if Path::new(QWEN4_MANIFEST).exists() && Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
@@ -3611,7 +3649,16 @@ fn gate10_decode_pass_timing() {
             );
             let ids: Vec<u64> =
                 model.tokenizer().encode(prompt.as_str(), false).expect("encode").get_ids().iter().map(|&id| id as u64).collect();
-            gate10_measure("qwen4+dflash2", &model, &ids, 32, 256).await;
+            // Same model for all runs, so the packed-row cache is warm after the first: compare the fast run against
+            // the second slow run ("warm"), which starts from the same cache state.
+            crate::engine::ple_lookup_config::set_ple_fast_lookup(false);
+            let slow = gate10_measure("qwen4+dflash2", &model, &ids, 32, 256).await;
+            crate::engine::ple_lookup_config::set_ple_fast_lookup(true);
+            let fast = gate10_measure("qwen4+dflash2 +ple-fast", &model, &ids, 32, 256).await;
+            crate::engine::ple_lookup_config::set_ple_fast_lookup(false);
+            let slow_warm = gate10_measure("qwen4+dflash2 warm", &model, &ids, 32, 256).await;
+            assert_eq!(slow, fast, "[gate10] qwen4+dflash2: fast PLE lookup changed the generated tokens");
+            assert_eq!(slow, slow_warm, "[gate10] qwen4+dflash2: a repeated run changed the generated tokens");
         });
     } else {
         skip_or_fail("gate10", "qwen4 base or dflash2 Ollama manifest not present");

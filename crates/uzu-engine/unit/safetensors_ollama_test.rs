@@ -9,7 +9,10 @@ use uzu_engine_macros::uzu_test;
 use crate::{
     backends::cpu::Cpu,
     encodable_block::embedding_table_disk::{DEFAULT_HOT_ROW_CACHE_BYTES, HotRowLruCache},
-    safetensors_ollama::{MappedPleShard, OllamaManifest, OllamaShardedPleTable},
+    safetensors_ollama::{
+        MappedPleShard, OllamaManifest, OllamaShardedPleTable, PleLookupStats, ple_lookup_stats_record,
+        ple_lookup_stats_take,
+    },
     tests::helpers::create_context,
     utils::file::MmapRegion,
 };
@@ -81,6 +84,7 @@ fn wp6_ple_global_lookup_handles_uneven_shard_row_counts() {
     let table = OllamaShardedPleTable {
         shards: vec![shard0, shard1],
         hot_cache: Arc::new(HotRowLruCache::new(DEFAULT_HOT_ROW_CACHE_BYTES, None)),
+        decoded_cache: Default::default(),
         total_mapped_bytes: 0,
     };
 
@@ -91,6 +95,180 @@ fn wp6_ple_global_lookup_handles_uneven_shard_row_counts() {
     assert!(table.lookup_global_bf16_row(5, 16, &mut row).is_err());
 
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Deterministic pseudo-random bytes (xorshift) so every row decodes to different BF16 values.
+fn varied_bytes(
+    seed: u64,
+    len: usize,
+    avoid_nan_scale: bool,
+) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let byte = (x >> 24) as u8;
+            // E4M3 0x7F / 0xFF are NaN; keep scales finite so the comparison is about real values.
+            if avoid_nan_scale && byte & 0x7F == 0x7F {
+                0x3C
+            } else {
+                byte
+            }
+        })
+        .collect()
+}
+
+fn varied_shard(
+    path: &Path,
+    shard_idx: usize,
+    row_count: usize,
+) -> MappedPleShard {
+    let (code_row_bytes, scale_row_bytes) = (8usize, 1usize);
+    let codes = varied_bytes(shard_idx as u64 + 1, row_count * code_row_bytes, false);
+    let scales = varied_bytes(shard_idx as u64 + 100, row_count * scale_row_bytes, true);
+    fs::write(path, [codes, scales].concat()).unwrap();
+    let file = File::open(path).unwrap();
+    MappedPleShard {
+        shard_idx,
+        num_rows: row_count,
+        code_row_bytes,
+        scale_row_bytes,
+        codes_mmap: MmapRegion::map_random_access(&file, 0, row_count * code_row_bytes).unwrap(),
+        scales_mmap: MmapRegion::map_random_access(&file, (row_count * code_row_bytes) as u64, row_count).unwrap(),
+        global_scale: 0.75 + shard_idx as f32 * 0.5,
+    }
+}
+
+const ROW_ELEMS: usize = 16;
+const SHARD_ROWS: [usize; 3] = [40, 70, 130];
+
+/// Two independent tables over identical data, so the slow path's packed cache never helps the fast one.
+fn varied_tables(name: &str) -> (PathBuf, OllamaShardedPleTable, OllamaShardedPleTable) {
+    let root = temp_root(name);
+    let make = |tag: &str| OllamaShardedPleTable {
+        shards: SHARD_ROWS
+            .iter()
+            .enumerate()
+            .map(|(i, &rows)| varied_shard(&root.join(format!("{tag}-shard{i}")), i, rows))
+            .collect(),
+        hot_cache: Arc::new(HotRowLruCache::new(DEFAULT_HOT_ROW_CACHE_BYTES, None)),
+        decoded_cache: Default::default(),
+        total_mapped_bytes: 0,
+    };
+    let (slow, fast) = (make("slow"), make("fast"));
+    (root, slow, fast)
+}
+
+fn slow_rows(
+    table: &OllamaShardedPleTable,
+    ids: &[u32],
+) -> Vec<Vec<u8>> {
+    ids.iter()
+        .map(|&id| {
+            let mut row = vec![0u8; ROW_ELEMS * 2];
+            table.lookup_global_bf16_row(id, ROW_ELEMS, &mut row).unwrap();
+            row
+        })
+        .collect()
+}
+
+fn assert_fast_matches(
+    fast: &OllamaShardedPleTable,
+    ids: &[u32],
+    expected: &[Vec<u8>],
+) -> PleLookupStats {
+    let (rows, stats) = fast.lookup_global_bf16_rows_fast(ids, ROW_ELEMS);
+    assert_eq!(rows.len(), ids.len());
+    for ((got, want), id) in rows.iter().zip(expected).zip(ids) {
+        assert_eq!(&got.as_ref().expect("row")[..], &want[..], "row {id}");
+    }
+    stats
+}
+
+#[uzu_test]
+fn ple_fast_lookup_all_miss_matches_slow_across_shards_and_threads() {
+    let (root, slow, fast) = varied_tables("ple-fast-all-miss");
+    // Every row of every shard (240 rows: enough for several worker threads), in a shuffled-ish order.
+    let ids: Vec<u32> = (0..240u32).map(|i| (i * 37) % 240).collect();
+    let expected = slow_rows(&slow, &ids);
+    let stats = assert_fast_matches(&fast, &ids, &expected);
+    assert_eq!(stats.decoded_hits, 0);
+    assert_eq!(stats.mmap_reads, 240);
+    assert_eq!(stats.packed_hits, 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_fast_lookup_boundary_ids_across_shards() {
+    let (root, slow, fast) = varied_tables("ple-fast-boundaries");
+    let ids = [0u32, 39, 40, 41, 109, 110, 239];
+    let expected = slow_rows(&slow, &ids);
+    assert_fast_matches(&fast, &ids, &expected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_fast_lookup_repeated_ids_match_slow() {
+    let (root, slow, fast) = varied_tables("ple-fast-repeats");
+    let ids = [3u32, 3, 0, 3, 150, 0, 150];
+    let expected = slow_rows(&slow, &ids);
+    assert_fast_matches(&fast, &ids, &expected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_fast_lookup_second_call_hits_decoded_cache() {
+    let (root, slow, fast) = varied_tables("ple-fast-cache-hits");
+    let ids: Vec<u32> = (0..100u32).map(|i| i * 2 + 1).collect();
+    let expected = slow_rows(&slow, &ids);
+    let first = assert_fast_matches(&fast, &ids, &expected);
+    assert_eq!(first.decoded_hits, 0);
+    let second = assert_fast_matches(&fast, &ids, &expected);
+    assert_eq!(second.decoded_hits, ids.len() as u64);
+    assert_eq!((second.mmap_reads, second.packed_hits), (0, 0));
+    // Partially overlapping call: old ids hit, new ids decode, bytes still identical.
+    let mixed = [1u32, 2, 3, 4, 200];
+    let expected = slow_rows(&slow, &mixed);
+    let third = assert_fast_matches(&fast, &mixed, &expected);
+    assert_eq!(third.decoded_hits, 2);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_fast_lookup_out_of_range_id_errors_like_slow() {
+    let (root, slow, fast) = varied_tables("ple-fast-oob");
+    let ids = [5u32, 240, 7, u32::MAX];
+    let mut dst = vec![0u8; ROW_ELEMS * 2];
+    let slow_err = slow.lookup_global_bf16_row(240, ROW_ELEMS, &mut dst).unwrap_err();
+    let (rows, _) = fast.lookup_global_bf16_rows_fast(&ids, ROW_ELEMS);
+    assert!(rows[0].is_ok() && rows[2].is_ok());
+    for bad in [&rows[1], &rows[3]] {
+        let err = bad.as_ref().err().expect("out-of-range id must error");
+        assert_eq!(err.kind(), slow_err.kind());
+        assert_eq!(err.to_string(), slow_err.to_string());
+    }
+    // A failed row must not poison the cache: asking again still errors.
+    let (again, _) = fast.lookup_global_bf16_rows_fast(&[240], ROW_ELEMS);
+    assert!(again[0].is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_lookup_stats_take_reads_and_resets() {
+    let stats = PleLookupStats {
+        calls: 1,
+        ids: 5,
+        unique: 4,
+        ..Default::default()
+    };
+    let _ = ple_lookup_stats_take();
+    ple_lookup_stats_record(&stats);
+    ple_lookup_stats_record(&stats);
+    // Other tests running concurrently may add to the process-wide counters, so only lower bounds hold.
+    let taken = ple_lookup_stats_take();
+    assert!(taken.calls >= 2 && taken.ids >= 10 && taken.unique >= 8);
 }
 
 // ---------------------------------------------------------------------------------------------
