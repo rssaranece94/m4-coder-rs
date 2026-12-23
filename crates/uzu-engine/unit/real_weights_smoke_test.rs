@@ -3460,3 +3460,174 @@ fn gate5_prompt_restore_point_two_turn_retry() {
         }
     });
 }
+
+/// Decodes `timed_tokens` tokens after `warmup_tokens` with an in-process timestamp collector, then prints one
+/// `[gate10]` line per span name (digits in names are folded to `#`): count, total ms, mean ms per pass and per token.
+/// Measurement only: the only assertions are sanity checks.
+async fn gate10_measure(
+    label: &str,
+    model: &crate::engine::language_model::LanguageModel<Metal>,
+    prompt_ids: &[u64],
+    warmup_tokens: usize,
+    timed_tokens: usize,
+) {
+    use crate::{
+        backends::common::{TimestampSource, TimestampSpan},
+        utils::timestamps::TimestampSender,
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<Box<[TimestampSpan]>>();
+    let mut state = model.create_empty_state(Some(4096), 42).expect("gate10 state");
+    let options = crate::engine::language_model::stream::LanguageModelStreamOptions {
+        sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
+        timestamps: Some(TimestampSender::from(tx)),
+        grammar: None,
+        max_thinking_tokens: None,
+        anchor_c0_tokens: None,
+    };
+    let mut stream = model
+        .stream(&[crate::engine::language_model::stream::LanguageModelInput::Tokens(prompt_ids)], &mut state, options)
+        .expect("gate10 stream");
+
+    let mut generated = 0usize;
+    while generated < warmup_tokens {
+        match stream.generate().await.expect("gate10 warm-up token") {
+            Some(_) => generated += 1,
+            None => break,
+        }
+    }
+    let t0 = Instant::now();
+    let mut timed = 0usize;
+    while timed < timed_tokens {
+        match stream.generate().await.expect("gate10 token") {
+            Some(_) => timed += 1,
+            None => break,
+        }
+    }
+    let t1 = Instant::now();
+    let wall_ms = (t1 - t0).as_secs_f64() * 1e3;
+    let _ = stream.close().await;
+
+    // Only spans fully inside the timed region (warm-up and close-time spans are dropped).
+    let spans: Vec<TimestampSpan> =
+        rx.try_iter().flat_map(|batch| batch.into_vec()).filter(|s| s.start >= t0 && s.end <= t1).collect();
+    assert!(timed > 0, "[gate10] {label}: no tokens generated");
+    assert!(!spans.is_empty(), "[gate10] {label}: no timestamp spans recorded");
+
+    let fold = |name: &str| -> String {
+        let mut out = String::new();
+        let mut in_digits = false;
+        for c in name.chars() {
+            if c.is_ascii_digit() {
+                if !in_digits {
+                    out.push('#');
+                }
+                in_digits = true;
+            } else {
+                in_digits = false;
+                out.push(c);
+            }
+        }
+        out
+    };
+    let mut agg: std::collections::BTreeMap<(bool, String), (usize, f64)> = Default::default();
+    for s in &spans {
+        let entry = agg.entry((s.source == TimestampSource::Gpu, fold(&s.name))).or_default();
+        entry.0 += 1;
+        entry.1 += (s.end - s.start).as_secs_f64() * 1e3;
+    }
+    let passes = agg.get(&(false, "encode layers".to_string())).map_or(0, |e| e.0).max(1);
+    eprintln!(
+        "[gate10] {label}: {timed} tokens in {wall_ms:.1} ms = {:.2} tok/s, ~{passes} forward passes (count of 'encode layers')",
+        timed as f64 / (wall_ms / 1e3)
+    );
+    for ((gpu, name), (count, total)) in &agg {
+        eprintln!(
+            "[gate10] {label} {} {name:?}: count={count} total={total:.2} ms mean/pass={:.3} ms per-token={:.3} ms",
+            if *gpu {
+                "GPU"
+            } else {
+                "CPU"
+            },
+            total / passes as f64,
+            total / timed as f64
+        );
+    }
+
+    // GPU busy = union of all GPU spans (command-buffer spans contain their debug groups).
+    let mut gpu: Vec<(Instant, Instant)> =
+        spans.iter().filter(|s| s.source == TimestampSource::Gpu).map(|s| (s.start, s.end)).collect();
+    gpu.sort();
+    let mut busy_ms = 0.0;
+    let mut cursor: Option<(Instant, Instant)> = None;
+    for (start, end) in gpu {
+        cursor = match cursor {
+            Some((cs, ce)) if start <= ce => Some((cs, ce.max(end))),
+            Some((cs, ce)) => {
+                busy_ms += (ce - cs).as_secs_f64() * 1e3;
+                Some((start, end))
+            },
+            None => Some((start, end)),
+        };
+    }
+    if let Some((cs, ce)) = cursor {
+        busy_ms += (ce - cs).as_secs_f64() * 1e3;
+    }
+    if busy_ms > 0.0 {
+        eprintln!(
+            "[gate10] {label}: GPU busy={busy_ms:.1} ms of wall={wall_ms:.1} ms; GPU idle ~= {:.1} ms ({:.1}%), {:.3} ms/token",
+            (wall_ms - busy_ms).max(0.0),
+            100.0 * (wall_ms - busy_ms).max(0.0) / wall_ms,
+            (wall_ms - busy_ms).max(0.0) / timed as f64
+        );
+    } else {
+        eprintln!("[gate10] {label}: no GPU spans recorded, GPU idle unavailable");
+    }
+}
+
+/// Measurement-only: per-span CPU and GPU time of decode passes, to size "per-layer early submit" (committing the
+/// forward in chunks of layers so the GPU starts while the CPU still encodes later layers). No timing asserts.
+/// `cargo test -p uzu-engine --release --lib gate10_decode_pass_timing -- --nocapture`
+#[uzu_test]
+fn gate10_decode_pass_timing() {
+    let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore_lookup = PromptLookupRestore(crate::engine::prompt_lookup_config::prompt_lookup_config());
+    gate7_set_lookup(false);
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+
+    if Path::new(QWEN4_MANIFEST).exists() && Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
+        runtime.block_on(async {
+            let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+            let model = engine
+                .load_language_model_with_drafter(Path::new(QWEN4_MANIFEST), Some(Path::new(QWEN4_DFLASH2_MANIFEST)))
+                .await
+                .expect("load Qwen4 + DFlash2");
+            let prompt = format!(
+                "<|im_start|>system\nYou are a precise coding assistant. Output only code.<|im_end|>\n<|im_start|>user\n\
+                 Here is a Rust file:\n\n```rust\n{GATE7_SOURCE}\n```\n\nWrite a `#[cfg(test)] mod tests` block with new \
+                 unit tests for this file. Output only the tests module.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n"
+            );
+            let ids: Vec<u64> =
+                model.tokenizer().encode(prompt.as_str(), false).expect("encode").get_ids().iter().map(|&id| id as u64).collect();
+            gate10_measure("qwen4+dflash2", &model, &ids, 32, 256).await;
+        });
+    } else {
+        skip_or_fail("gate10", "qwen4 base or dflash2 Ollama manifest not present");
+    }
+
+    if Path::new(LFM3_MANIFEST).exists() {
+        runtime.block_on(async {
+            let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
+            let model = engine.load_language_model(Path::new(LFM3_MANIFEST)).await.expect("load LFM3");
+            // ChatML prompt tokens recorded for the LFM3 parity test (35 tokens).
+            let ids: Vec<u64> = vec![
+                124894, 124899, 5922, 207, 22497, 267, 47300, 1446, 3570, 20459, 116773, 7946, 34, 331, 2251, 17, 9495,
+                331, 2251, 72, 1492, 40238, 20, 415, 267, 8771, 2982, 6581, 22, 124900, 207, 124899, 63514, 207,
+                124901,
+            ];
+            gate10_measure("lfm3", &model, &ids, 16, 128).await;
+        });
+    } else {
+        skip_or_fail("gate10", "lfm3 Ollama manifest not present");
+    }
+}
