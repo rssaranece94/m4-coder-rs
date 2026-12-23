@@ -2035,9 +2035,13 @@ async fn gate8_decode(
 /// Hardware gate for `UZU_LOOKUP_DEEP_VERIFY` (deeper verify of long prompt-lookup matches), to be run on the M4 Pro:
 /// `cargo test -p uzu-engine --release --lib gate8_lookup_deep_verify -- --nocapture`.
 ///
-/// Correctness (asserted): greedy output with deep verify on (4 to 63 draft tokens, match >= 8) equals deep verify off,
-/// since the target still verifies every token. Whether it pays is printed: tok/s, passes, mean accepted run and the
-/// accepted-run histogram of the lookup passes, per mode.
+/// Two prompts: "copy" (rewrite a file with one rename, the best case for lookup) and "low-copy" (write new tests
+/// for the file, so lookup matches are short and diverge; the case where wide verify rounds can waste work).
+/// Every mode runs once untimed first, so the first timed deep mode does not pay for building wider verify pipelines.
+///
+/// Correctness (asserted, per prompt): greedy output with deep verify on (4 to 127 draft tokens, match >= 8) equals
+/// deep verify off, since the target still verifies every token. Whether it pays is printed: tok/s, speedup over
+/// deep verify off, passes, mean accepted run and the accepted-run histogram of the lookup passes, per mode.
 #[uzu_test]
 fn gate8_lookup_deep_verify_parity_and_runs() {
     use crate::engine::prompt_lookup_config::{DeepVerifyConfig, deep_verify_config, set_deep_verify_config};
@@ -2056,7 +2060,22 @@ fn gate8_lookup_deep_verify_parity_and_runs() {
          Here is a Rust file:\n\n```rust\n{GATE7_SOURCE}\n```\n\nRewrite the file exactly as it is, but rename the struct \
          `Ledger` to `Bank`. Output the whole file.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n"
     );
+    let low_copy_prompt = format!(
+        "<|im_start|>system\nYou are a precise coding assistant. Output only code.<|im_end|>\n<|im_start|>user\n\
+         Here is a Rust file:\n\n```rust\n{GATE7_SOURCE}\n```\n\nWrite a `#[cfg(test)] mod tests` block with new unit \
+         tests for this file: overdrafts, transfers between accounts and an empty history. Do not repeat the file; \
+         output only the tests module.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n```rust\n"
+    );
     const MAX_TOKENS: usize = 256;
+    // None is the reference. 31, 63 and 127 exercise chunked GDN chain verify (more than 16 rows, ADR-016);
+    // 127 is the largest accepted value (128-row verify).
+    const MODES: [Option<usize>; 7] = [None, Some(4), Some(5), Some(7), Some(31), Some(63), Some(127)];
+    let set_mode = |max_draft: Option<usize>| {
+        set_deep_verify_config(max_draft.map(|max_draft| DeepVerifyConfig {
+            max_draft,
+            min_match: 8,
+        }))
+    };
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
         let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine");
@@ -2064,53 +2083,62 @@ fn gate8_lookup_deep_verify_parity_and_runs() {
             .load_language_model_with_drafter(Path::new(QWEN4_MANIFEST), Some(Path::new(QWEN4_DFLASH2_MANIFEST)))
             .await
             .expect("load Qwen4 + DFlash2");
-        let ids: Vec<u64> = model
-            .tokenizer()
-            .encode(copy_prompt.as_str(), false)
-            .expect("encode")
-            .get_ids()
-            .iter()
-            .map(|&id| id as u64)
-            .collect();
+        let encode = |prompt: &str| -> Vec<u64> {
+            model.tokenizer().encode(prompt, false).expect("encode").get_ids().iter().map(|&id| id as u64).collect()
+        };
+        let prompts = [("copy", encode(&copy_prompt)), ("low-copy", encode(&low_copy_prompt))];
 
-        set_deep_verify_config(None);
-        let _ = gate8_decode(&model, &ids, 16).await; // warm-up
+        // Warm-up, untimed: every mode once on the copy prompt (the one that reaches the widest verify rounds), then
+        // the reference mode once on the low-copy prompt, since its run is the speedup baseline for that prompt.
+        for max_draft in MODES {
+            set_mode(max_draft);
+            let _ = gate8_decode(&model, &prompts[0].1, MAX_TOKENS).await;
+        }
+        set_mode(None);
+        let _ = gate8_decode(&model, &prompts[1].1, MAX_TOKENS).await;
 
-        let mut runs: Vec<(Option<usize>, _)> = Vec::new();
-        // 31 and 63 exercise chunked GDN chain verify (more than 16 rows, ADR-016).
-        for max_draft in [None, Some(7), Some(7), None, Some(5), Some(4), Some(31), Some(63)] {
-            set_deep_verify_config(max_draft.map(|max_draft| DeepVerifyConfig {
-                max_draft,
-                min_match: 8,
-            }));
-            let run = gate8_decode(&model, &ids, MAX_TOKENS).await;
-            eprintln!(
-                "[gate8] deep={max_draft:?}: {} tok, {:.2} tok/s, {}",
-                run.0.len(),
-                run.0.len().saturating_sub(1) as f64 / run.2,
-                run.1.summary().unwrap_or_else(|| "no lookup passes".to_string())
-            );
-            runs.push((max_draft, run));
+        let mut deep7_copy = None;
+        for (name, ids) in &prompts {
+            let mut runs: Vec<(Option<usize>, _)> = Vec::new();
+            let mut reference_tok_s = 0.0;
+            for max_draft in MODES {
+                set_mode(max_draft);
+                let run = gate8_decode(&model, ids, MAX_TOKENS).await;
+                let tok_s = run.0.len().saturating_sub(1) as f64 / run.2;
+                if max_draft.is_none() {
+                    reference_tok_s = tok_s;
+                }
+                eprintln!(
+                    "[gate8] prompt={name} deep={max_draft:?}: {} tok, {tok_s:.2} tok/s ({:.2}x), {}",
+                    run.0.len(),
+                    tok_s / reference_tok_s,
+                    run.1.summary().unwrap_or_else(|| "no lookup passes".to_string())
+                );
+                runs.push((max_draft, run));
+            }
+
+            let reference = &runs[0].1;
+            assert_eq!(reference.1.deep_passes, 0, "{name}: no deep passes with the flag off");
+            for (max_draft, run) in &runs {
+                let matched = reference.0.iter().zip(&run.0).take_while(|(a, b)| a == b).count();
+                assert_eq!(
+                    run.0,
+                    reference.0,
+                    "{name}: deep verify {max_draft:?} changed greedy output (first {matched} of {} tokens match)",
+                    reference.0.len()
+                );
+            }
+            if *name == "copy" {
+                let deep_run = runs.iter().find(|(max_draft, _)| *max_draft == Some(7)).unwrap().1.1.clone();
+                deep7_copy = Some((deep_run, reference.1.clone()));
+            }
         }
 
-        let reference = &runs[0].1;
-        assert_eq!(reference.1.deep_passes, 0, "no deep passes with the flag off");
-        for (max_draft, run) in &runs {
-            let matched = reference.0.iter().zip(&run.0).take_while(|(a, b)| a == b).count();
-            assert_eq!(
-                run.0,
-                reference.0,
-                "deep verify {max_draft:?} changed greedy output (first {matched} of {} tokens match)",
-                reference.0.len()
-            );
-        }
-        let deep_run = &runs.iter().find(|(max_draft, _)| *max_draft == Some(7)).unwrap().1;
-        assert!(deep_run.1.deep_passes > 0, "deep verify never triggered on a copy task: the gate proves nothing");
+        let (deep_run, reference) = deep7_copy.expect("copy prompt ran");
+        assert!(deep_run.deep_passes > 0, "deep verify never triggered on a copy task: the gate proves nothing");
         assert!(
-            deep_run.1.mean_accepted_run() >= reference.1.mean_accepted_run(),
-            "deep verify shortened the accepted runs: {:?} vs {:?}",
-            deep_run.1,
-            reference.1
+            deep_run.mean_accepted_run() >= reference.mean_accepted_run(),
+            "deep verify shortened the accepted runs: {deep_run:?} vs {reference:?}"
         );
     });
 }
