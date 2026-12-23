@@ -4833,19 +4833,27 @@ fn gate12_screened_head() {
                 ids
             };
             if Path::new(QWEN4_DFLASH2_MANIFEST).exists() {
-                let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine for spec");
-                let model = engine
-                    .load_language_model_with_drafter(
-                        Path::new(QWEN4_MANIFEST),
-                        Some(Path::new(QWEN4_DFLASH2_MANIFEST)),
-                    )
-                    .await
-                    .expect("load Qwen4 + DFlash2");
                 // Default limit: only the prefill row is screened; verify passes (up to 8 rows) use the full head.
-                gate12_compare("qwen4+dflash2", &model, &ids, 32, 256).await;
-                // Batched screen (ADR-020) on 2..=8-row verify passes too, kept to re-measure its cost.
-                crate::engine::screened_head_config::set_screened_head_max_rows(8);
-                gate12_compare("qwen4+dflash2 max-rows=8", &model, &ids, 32, 256).await;
+                // Max-rows=8: the batched screen (ADR-020) on 2..=8-row verify passes too, kept to re-measure its
+                // cost. Each limit gets its own load with the limit already set: with UZU_KERNEL_CHECK the rows the
+                // screen may serve are checked and fixed at load, up to the limit in effect then (ADR-022), so a model
+                // loaded at the default limit would keep serving 1-row screens only. Each engine is dropped before
+                // the next load, as for plain Qwen4 above.
+                for (label, max_rows) in [
+                    ("qwen4+dflash2", crate::engine::screened_head_config::DEFAULT_SCREENED_HEAD_MAX_ROWS),
+                    ("qwen4+dflash2 max-rows=8", 8),
+                ] {
+                    crate::engine::screened_head_config::set_screened_head_max_rows(max_rows);
+                    let engine = crate::engine::Engine::<Metal>::new().await.expect("create Metal engine for spec");
+                    let model = engine
+                        .load_language_model_with_drafter(
+                            Path::new(QWEN4_MANIFEST),
+                            Some(Path::new(QWEN4_DFLASH2_MANIFEST)),
+                        )
+                        .await
+                        .expect("load Qwen4 + DFlash2");
+                    gate12_compare(label, &model, &ids, 32, 256).await;
+                }
                 crate::engine::screened_head_config::set_screened_head_max_rows(
                     crate::engine::screened_head_config::DEFAULT_SCREENED_HEAD_MAX_ROWS,
                 );
