@@ -16,6 +16,8 @@ use crate::{
 pub mod classifier_model;
 pub mod decision_model;
 pub mod governor;
+pub mod kernel_check_config;
+pub mod kernel_choice;
 pub mod language_model;
 pub mod moe_load_transient;
 pub mod power_source;

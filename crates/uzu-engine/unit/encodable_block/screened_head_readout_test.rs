@@ -453,3 +453,46 @@ fn screened_readout_matches_full_readout_mxfp8_two_part_stack() {
 fn screened_readout_matches_full_readout_nvfp4_two_part_stack_large_vocabulary() {
     check_variant(MicrofloatFormat::Nvfp4, 12288, &[5000, 12288 - 5000], "nvfp4 two-part stack 12288");
 }
+
+/// Load-time kernel check (ADR-022) on synthetic heads: exact screens pass every supported row count; narrowing the
+/// mask restricts `screened_head_supports_rows`, and an empty mask drops the screen so the full head serves.
+#[uzu_test]
+fn kernel_check_passes_exact_screens_and_narrowing_falls_back() {
+    use crate::{
+        encodable_block::screened_head_check::{ALL_ROWS_ALLOWED, check_screened_head},
+        engine::kernel_check_config::KernelCheckMode,
+    };
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        let dim = 1024;
+        let mut rng = SmallRng::seed_from_u64(31);
+        let planted = planted_inputs(&mut rng, dim, 8);
+        // The head source is gone after load, so the probes are the planted inputs (winners, ties, near-ties) plus
+        // random ones; on real weights `build_probes` derives them from the head rows.
+        let probes: Vec<Vec<f32>> = planted.iter().cloned().chain(planted_inputs(&mut rng, dim, 8)).collect();
+
+        let mut tied = load::<B>(&context, &dense_tied(dim, &planted, &mut rng), dim, VOCAB);
+        let mask = block_on(check_screened_head(&tied, &context, &probes, DataType::BF16, KernelCheckMode::Check, 8));
+        assert_eq!(mask, 0b10, "a dense tied head serves one row only");
+        assert_eq!(
+            block_on(check_screened_head(&tied, &context, &probes, DataType::BF16, KernelCheckMode::Off, 8)),
+            ALL_ROWS_ALLOWED
+        );
+        tied.apply_screened_rows_allowed(0);
+        assert!(!tied.has_screened_head(), "an empty mask drops the screen");
+        let (full, screened) = run::<B>(&context, &tied, &[&planted[0]]);
+        assert!(full.iter().zip(&screened).all(|(f, s)| f.to_bits() == s.to_bits()), "fallback is the full readout");
+
+        let mut untied = load::<B>(&context, &mxfp8_untied(dim, &planted, &mut rng), dim, VOCAB);
+        let mask = block_on(check_screened_head(&untied, &context, &probes, DataType::BF16, KernelCheckMode::Check, 8));
+        assert_eq!(mask, ALL_ROWS_ALLOWED, "an exact untied microfloat screen passes 1..=8 rows");
+        let capped = block_on(check_screened_head(&untied, &context, &probes, DataType::BF16, KernelCheckMode::Check, 2));
+        assert_eq!(capped, 0b110, "row counts above the max-rows cap are not checked and stay out of the mask");
+        untied.apply_screened_rows_allowed(0b110);
+        assert!(untied.has_screened_head());
+        assert!(untied.screened_head_supports_rows(1) && untied.screened_head_supports_rows(2));
+        assert!(!untied.screened_head_supports_rows(3), "row counts outside the mask use the full readout");
+        let (full, screened) = run::<B>(&context, &untied, &[&planted[0], &planted[1], &planted[2]]);
+        assert!(full.iter().zip(&screened).all(|(f, s)| f.to_bits() == s.to_bits()));
+    });
+}

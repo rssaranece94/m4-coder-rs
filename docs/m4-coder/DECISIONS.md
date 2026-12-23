@@ -323,3 +323,23 @@
   - The off run's 6.54 ms per pass matches the earlier cold measurements, so its cache was cold too.
 - **Decision (after the result):** keep the default off. The gain applies only to the first answer after a reboot or eviction, and the 10.73 GiB read plus page-cache pressure is a poor trade on smaller machines (the PLE table alone is 60% of an 18 GB Mac's memory). Turn it on for a 48 GB machine that serves soon after boot.
 - **Rollback:** leave `UZU_PLE_PREWARM` unset (default off) or revert the commit.
+
+## ADR-022: Load-Time Kernel Bit Check and Race (`UZU_KERNEL_CHECK`)
+- **Date:** 2026-12-23
+- **Status:** Accepted, opt-in. Phase 1 covers the screened LM head (ADR-019, ADR-020) and through it the shared-list gathered readout. Phase 2 (GDN chunked verify, ADR-016) is not built.
+- **Context:** the new kernels claim exactness: the screened head says every computed logit equals the full readout's bit for bit and the greedy token never changes. Unit tests check this on synthetic heads only. A mismatch on a real head, or on another GPU or OS, would silently change tokens. The speed side was also tuned by hand: `UZU_SCREENED_HEAD_MAX_ROWS` defaults to 1 because the 8-row screen lost on the M4 Pro.
+- **Decision:** two stages at load, as in the reference engine's KernelChoice:
+  1. *Bit check, per feature.* Run the new path and the old path on probe inputs built from the real weights, and compare every output bit for bit. Any difference or encoding error keeps the old path.
+  2. *Race, only between paths that passed stage 1.* Time old and new in balanced pairs (order alternates). The new path serves only if the upper median of `new / old` is below 0.98.
+  - `UZU_KERNEL_CHECK=off` (default) | `on` (bit check) | `race` (bit check plus race). `UZU_KERNEL_CHOICE_FORCE="label=1;label=0"` overrides a race, never the bit check. `UZU_KERNEL_CHOICE_TRIALS` sets the pairs (2..=400, default 6).
+  - Generic pieces are in `engine/kernel_choice.rs` (pure, unit-tested); the screened-head check is in `encodable_block/screened_head_check.rs`.
+- **Screened head:**
+  - Probes (46) come from the real head rows: 24 clear winners (a row blended with orthogonal noise at cosine 0.5, 0.35 or 0.2, length 16, 64 or 256), 16 near ties between neighbouring rows, 4 noise, one zero and one length-4096 input. NaN and Inf are not probed; exactness is only claimed for finite inputs.
+  - For each supported row count (1, or 1..=8 with the shared-list gather), each batch runs the full readout, the screened readout and the screened readout again in one command buffer. Every non-pruned logit must match bit for bit, the per-row argmax must match (lowest index on ties), and the second run must equal the first (a data race inside a kernel would show there).
+  - A failed bit check at `r` rows disallows `r` and every larger count. A lost race drops only its own count. The result is a row-count mask that `Embedding::screened_head_supports_rows` respects; an empty mask drops the screen. Only row counts up to `UZU_SCREENED_HEAD_MAX_ROWS` are checked (the decoder never screens more rows per pass), so with the default of 1 the check costs one row count. Race trials are rounded up to an even number so both orders run equally often.
+  - The race times submit-to-completion only, because during decode the CPU encodes ahead of the GPU.
+- **Why opt-in:** it adds load time (0.58 s on the M3 Pro for LFM3's 128000-row head) and its value is as a safety net when trying new kernels or new machines.
+- **Result (M3 Pro, LFM3, gate12 with `UZU_KERNEL_CHECK=race`):** `screened-head/1: 46 probes, all equal (72.9% pruned)`; race `0.630x over 6 pairs -> selected`; checked in 0.58 s; gate12 tokens identical, 1.12x. Qwen4 (MXFP8 head, 1..=8 rows) is not on the M3 and needs an M4 Pro run.
+- **Verification:** unit tests for the parsers, the compare (bit-for-bit, signed zero, wrong token, differing second run, short output), the mask fold, probe shape and determinism, and the race statistic with fake timings. A GPU test on synthetic heads checks that exact screens pass every supported row count, that narrowing the mask restricts the screen, and that an empty mask falls back to the full readout bit for bit.
+- **Phase 2 (not built):** check the GDN chunked verify (17..=128 rows) against separate 16-row verifies at load. This needs the delta-net test fixture moved from the unit tests into the engine.
+- **Rollback:** leave `UZU_KERNEL_CHECK` unset (default off) or revert the commit.

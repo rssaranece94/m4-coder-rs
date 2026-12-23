@@ -27,6 +27,7 @@ use crate::{
             OutputStack,
         },
         screened_head::{HeadReadError, ScreenedHead, ScreenedHeadError, read_head_source},
+        screened_head_check,
         weight_matrix::WeightMatrix,
     },
     safetensors::{ParameterLoaderError, ParameterTree},
@@ -67,6 +68,8 @@ pub struct Embedding<B: Backend> {
     logit_transform: Option<LogitTransform<B>>,
     /// NVFP4 screen of the head, built at load when `UZU_SCREENED_HEAD` is on and the head is eligible.
     screened: Option<ScreenedHead<B>>,
+    /// Row counts the screen may serve, bit `r` = `r` rows; narrowed by the load-time kernel check (ADR-022).
+    screened_rows_allowed: u32,
     vocab_size: u32,
     model_dim: u32,
 }
@@ -183,6 +186,7 @@ impl<B: Backend> Embedding<B> {
             data_type,
             logit_transform,
             screened: None,
+            screened_rows_allowed: screened_head_check::ALL_ROWS_ALLOWED,
             vocab_size,
             model_dim,
         };
@@ -212,7 +216,8 @@ impl<B: Backend> Embedding<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) {
-        self.screened = Self::build_screen(
+        let mode = crate::engine::kernel_check_config::kernel_check_mode();
+        let built = Self::build_screen(
             &self.tying,
             self.logit_transform.is_some(),
             self.vocab_size,
@@ -221,8 +226,42 @@ impl<B: Backend> Embedding<B> {
             embedding_config,
             parameter_tree,
             context,
+            mode.checks(),
         )
         .await;
+        self.screened_rows_allowed = screened_head_check::ALL_ROWS_ALLOWED;
+        let Some((screen, probes)) = built else {
+            self.screened = None;
+            return;
+        };
+        self.screened = Some(screen);
+        if let Some(probes) = probes {
+            let started = std::time::Instant::now();
+            let max_rows = crate::engine::screened_head_config::screened_head_max_rows();
+            let allowed =
+                screened_head_check::check_screened_head(self, context, &probes, self.data_type, mode, max_rows).await;
+            self.apply_screened_rows_allowed(allowed);
+            eprintln!("[kernel-check] screened-head: checked in {:.2}s", started.elapsed().as_secs_f64());
+        }
+    }
+
+    /// Narrows the row counts the screen may serve to `allowed` (bit `r` = `r` rows); with no row count left the
+    /// screen is dropped and every readout uses the full head.
+    pub(crate) fn apply_screened_rows_allowed(
+        &mut self,
+        allowed: u32,
+    ) {
+        let allowed = allowed & screened_head_check::ALL_ROWS_ALLOWED;
+        self.screened_rows_allowed = allowed;
+        if allowed == 0 {
+            if self.screened.take().is_some() {
+                eprintln!("[kernel-check] screened-head: no row count passed -> dropped the screen, the full head serves");
+            }
+            return;
+        }
+        let rows: Vec<String> =
+            (1..=screened_head_check::MAX_CHECKED_ROWS).filter(|r| allowed & (1 << r) != 0).map(|r| r.to_string()).collect();
+        eprintln!("[kernel-check] screened-head: the screen may serve {} row(s)", rows.join(","));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -235,7 +274,8 @@ impl<B: Backend> Embedding<B> {
         embedding_config: &AnyEmbeddingConfig,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
-    ) -> Option<ScreenedHead<B>> {
+        with_probes: bool,
+    ) -> Option<(ScreenedHead<B>, Option<Vec<Vec<f32>>>)> {
         let skip = |reason: String| {
             eprintln!("[screened-head] not building the screen: {reason}");
             None
@@ -286,7 +326,8 @@ impl<B: Backend> Embedding<B> {
                     "[screened-head] built NVFP4 screen for {vocab_size} rows x {model_dim} in {:.1}s",
                     started.elapsed().as_secs_f64()
                 );
-                Some(screen)
+                let probes = with_probes.then(|| screened_head_check::build_probes(&head));
+                Some((screen, probes))
             },
             Err(error) => skip(format!("cannot build the screen: {error}")),
         }
@@ -303,7 +344,10 @@ impl<B: Backend> Embedding<B> {
         &self,
         rows: u32,
     ) -> bool {
-        self.screened.is_some() && ScreenedHead::<B>::supports_rows(rows, self.shared_gather_exact())
+        self.screened.is_some()
+            && rows < u32::BITS
+            && self.screened_rows_allowed & (1 << rows) != 0
+            && ScreenedHead::<B>::supports_rows(rows, self.shared_gather_exact())
     }
 
     /// An untied head whose parts all read through the microfloat GEMV, so the shared-list gathered readout is

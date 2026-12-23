@@ -18,6 +18,7 @@ pub mod prediction_head;
 pub mod residual;
 pub mod sampling;
 pub mod screened_head;
+pub mod screened_head_check;
 pub mod stream_op;
 pub mod transformer;
 pub mod transformer_layer;
