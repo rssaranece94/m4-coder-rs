@@ -260,6 +260,7 @@
 - **Decision:** (1) always-on counters (`PleLookupStats`, read-and-reset with `ple_lookup_stats_take`): per `start_lookup` call on the sharded path, ids, unique ids, packed hits, mmap reads, fetch time, dequant time and elapsed time; gate10 prints them per pass. (2) `UZU_PLE_FAST_LOOKUP=1|true|on|yes` (default off; `set_ple_fast_lookup` wins; `engine/ple_lookup_config.rs`) switches the sharded path to `lookup_global_bf16_rows_fast`: a decoded-BF16 LRU keyed by global row (hits skip fetch and dequant), and the misses split into chunks over up to 6 `std::thread::scope` workers (at least 16 rows per worker, so small batches stay inline), each writing its own row buffers through the same per-row routine as the slow path. *Why:* the output is byte-identical by construction (same function, same order, errors per row as before), and no dependency or feature is added.
 - **Cost:** the decoded cache has the same budget as the packed one (256 MiB by default, not governor-tracked), so the flag can add up to 256 MiB of DRAM; a decoded row is about 3.6x the packed size, so it holds proportionally fewer rows. Worker time (`fetch`/`dequant`) is summed across threads; look at `wall` for elapsed time.
 - **Verification:** unit tests compare fast and slow bytes (all-miss across shards and threads, boundaries, repeats, cache hits, out-of-range error); gate10 runs Qwen4 + DFlash2 with the flag off and on and asserts identical greedy token ids. Gate on the M4 Pro: "start n-gram read" mean per pass and GPU idle.
+- **Result (M4 Pro, Qwen4 + DFlash2, gate10 with row caches cleared before each timed run):** no gain. Second cold run: fast 72.57 tok/s against slow 72.48 (+0.1%), 37.1 mmap reads per pass on both sides, PLE wall 0.09 ms (fast) against 0.04 ms (slow). Warm: 71.26 against 71.41. Greedy tokens identical in all six runs. Even the first slow cold run spends only 0.12 ms per pass in fetch, so the 5-7 ms per pass first seen came from the OS page cache being cold on the first run after load (first-touch file reads), not from lookup work in the process. Keep the flag off. The fix for the first-request cost is to pre-warm the PLE shards in the page cache at load.
 - **Rollback:** unset `UZU_PLE_FAST_LOOKUP` (default off) or revert the commit; the counters are passive.
 
 ## ADR-019: Exact Screened LM Head for Single-Row Greedy Readouts (`UZU_SCREENED_HEAD`)
@@ -278,7 +279,8 @@
   - The gathered skip is compared bitwise against the non-gathered result for all three formats.
   - CPU tests cover the selection rule and the quantizer layout.
   - gate12 compares tokens and tok/s with the screen on and off for LFM3, Qwen4 and Qwen4 + DFlash2.
-- **Next:** a batched variant that gives the full readout the same tiling, so multi-row passes can use the screen; an approximate screened drafter head (top-64).
+- **Result (M4 Pro, gate12):** LFM3 1.05-1.07x, Qwen4 plain 1.03x (screen for 248320 rows built in 1.0 s); greedy tokens identical.
+- **Next:** a batched variant that gives the full readout the same tiling, so multi-row passes can use the screen (done: ADR-020); an approximate screened drafter head (top-64).
 - **Rollback:** unset `UZU_SCREENED_HEAD` (default off) or revert the commit. The `MicrofloatGemv` skip is result-identical.
 
 ## ADR-020: Exact Screened Head for 2-8 Row Readouts on Microfloat Heads
