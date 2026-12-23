@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
 # Launches the local M4 coder server. Extra arguments are forwarded to `cli server`.
 #   M4_CODER_LOSSLESS_SPEEDUPS=0  omit --prompt-lookup and --sidecar-routing auto (both are on by default)
-#   M4_CODER_DRY_RUN=1            print the assembled command instead of running it
+#   M4_CODER_ENGINE_FLAGS=0       set none of the engine flags below (each is on by default)
+#   M4_CODER_DRY_RUN=1            print the engine flags and the assembled command instead of running it
 #   UZU_ANE_ATTN_ACCELERATE=0     use the old scalar attention in ANE sidecar prefill (default here: 1, ADR-016)
 #   UZU_SIDECAR_ANE_ON_BATTERY=0  keep idle-coder sidecar prefill on Metal when on battery (default here: 1, ADR-019)
 #   Server stdout/stderr are also appended to ~/Code/m4-coder-rs-logs/hermes.log
+#
+# Engine flags (docs/m4-coder/DECISIONS.md). Each one already set in the environment is kept, so e.g.
+# UZU_KERNEL_CHECK=off or UZU_LOOKUP_DEEP_VERIFY=127 overrides the default here:
+#   UZU_LOOKUP_DEEP_VERIFY=63    deep prompt-lookup verify, drafts up to 63 tokens (ADR-016; needs --prompt-lookup)
+#   UZU_LOOKUP_DEEP_ADAPTIVE=1   grow the deep cap only after full accepts (ADR-017); with 63: 1.45-1.48x on copy-heavy
+#                                prompts, 0.95-0.97x on low-copy prompts, output identical
+#   UZU_SCREENED_HEAD=1          exact screened LM head for 1-row greedy readouts (ADR-019); 1.00-1.07x, output identical
+#   UZU_PLE_PREWARM=1            pre-warm the PLE table in the OS page cache after load (ADR-021); +13% on the first
+#                                answer after a cold cache; only on Macs with 40 GiB or more of memory
+#   UZU_KERNEL_CHECK=race        load-time bit check and race of the new kernels (ADR-022); a failed check falls back to
+#                                the old path; adds about 4 s to load
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -46,8 +58,29 @@ fi
 export UZU_ANE_ATTN_ACCELERATE="${UZU_ANE_ATTN_ACCELERATE:-1}"
 export UZU_SIDECAR_ANE_ON_BATTERY="${UZU_SIDECAR_ANE_ON_BATTERY:-1}"
 
+# Engine flags: defaults only, a value already in the environment wins. Kill switch: M4_CODER_ENGINE_FLAGS=0.
+engine_flags=()
+if [[ "${M4_CODER_ENGINE_FLAGS:-1}" != "0" ]]; then
+  export UZU_LOOKUP_DEEP_VERIFY="${UZU_LOOKUP_DEEP_VERIFY:-63}"
+  export UZU_LOOKUP_DEEP_ADAPTIVE="${UZU_LOOKUP_DEEP_ADAPTIVE:-1}"
+  export UZU_SCREENED_HEAD="${UZU_SCREENED_HEAD:-1}"
+  export UZU_KERNEL_CHECK="${UZU_KERNEL_CHECK:-race}"
+  engine_flags+=(UZU_LOOKUP_DEEP_VERIFY UZU_LOOKUP_DEEP_ADAPTIVE UZU_SCREENED_HEAD UZU_KERNEL_CHECK)
+  # The pre-warm reads 10.7 GiB into the page cache: a poor trade below 40 GiB of memory (ADR-021).
+  mem_gib=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
+  if [[ -n "${UZU_PLE_PREWARM:-}" ]]; then
+    engine_flags+=(UZU_PLE_PREWARM)
+  elif (( mem_gib >= 40 )); then
+    export UZU_PLE_PREWARM=1
+    engine_flags+=(UZU_PLE_PREWARM)
+  fi
+fi
+
 if [[ "${M4_CODER_DRY_RUN:-0}" == "1" ]]; then
   printf '%s ' "UZU_ANE_ATTN_ACCELERATE=${UZU_ANE_ATTN_ACCELERATE}" "UZU_SIDECAR_ANE_ON_BATTERY=${UZU_SIDECAR_ANE_ON_BATTERY}"
+  for name in ${engine_flags[@]+"${engine_flags[@]}"}; do
+    printf '%s=%q ' "$name" "${!name}"
+  done
   printf '%q ' "$bin" "${args[@]}" "$@"
   printf '\n'
   exit 0
