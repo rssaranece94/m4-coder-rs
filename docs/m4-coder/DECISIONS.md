@@ -338,7 +338,7 @@
   - For each supported row count (1, or 1..=8 with the shared-list gather), each batch runs the full readout, the screened readout and the screened readout again in one command buffer. Every non-pruned logit must match bit for bit, the per-row argmax must match (lowest index on ties), and the second run must equal the first (a data race inside a kernel would show there).
   - A failed bit check at `r` rows disallows `r` and every larger count. A lost race drops only its own count. The result is a row-count mask that `Embedding::screened_head_supports_rows` respects; an empty mask drops the screen. Only row counts up to `UZU_SCREENED_HEAD_MAX_ROWS` are checked (the decoder never screens more rows per pass), so with the default of 1 the check costs one row count. Race trials are rounded up to an even number so both orders run equally often.
   - The race times submit-to-completion only, because during decode the CPU encodes ahead of the GPU.
-- **Why opt-in:** it adds load time (0.58 s on the M3 Pro for LFM3's 128000-row head) and its value is as a safety net when trying new kernels or new machines.
+- **Why opt-in:** it adds load time (0.58 s on the M3 Pro for LFM3's 128000-row head; on the M4 Pro with Qwen4, 0.36 s for the 1-row head check, 2.11 s at max-rows=8, and 3.59 s for the GDN chain check) and its value is as a safety net when trying new kernels or new machines.
 - **Result (M3 Pro, LFM3, gate12 with `UZU_KERNEL_CHECK=race`):** `screened-head/1: 46 probes, all equal (72.9% pruned)`; race `0.630x over 6 pairs -> selected`; checked in 0.58 s; gate12 tokens identical, 1.12x.
 - **Result (M4 Pro 48 GB, gate12 with `UZU_KERNEL_CHECK=race UZU_SCREENED_HEAD_MAX_ROWS=8`):**
 
@@ -348,7 +348,20 @@
   | Qwen4 | 46 probes all equal (72.4% pruned) | 0.709x, selected | 0.36 s | tokens identical, 1.03x |
   | Qwen4 + DFlash | 46 probes all equal (72.4% pruned) | 0.762x, selected | 0.37 s | tokens identical, 1.00x |
 
-  Rows 2..=8 were not checked: gate12 sets the max-rows flag to 1 before it loads each model, and the check only covers row counts up to that value at load. The mask is fixed at load, so gate12's later "max-rows=8" round also served only 1-row screens. gate12 now loads Qwen4 + DFlash2 separately for each row limit, with the limit set before loading, so its max-rows=8 round checks and serves 1..=8 rows. The rerun on the M4 Pro is pending.
+  Rows 2..=8 were not checked: gate12 sets the max-rows flag to 1 before it loads each model, and the check only covers row counts up to that value at load. The mask is fixed at load, so gate12's later "max-rows=8" round also served only 1-row screens. gate12 now loads Qwen4 + DFlash2 separately for each row limit, with the limit set before loading, so its max-rows=8 round checks and serves 1..=8 rows.
+- **Result (M4 Pro, Qwen4 + DFlash2, gate12 max-rows=8 load with `UZU_KERNEL_CHECK=race`):** every row count is bit-exact. The race keeps the screen for 1 and 2 rows only.
+
+  | Rows | Bit check | Pruned | Race (screened / full) | Verdict |
+  |---|---|---|---|---|
+  | 1 | 46 probes, all equal | 72.4% | 0.757x | selected |
+  | 2 | 6 probes, all equal | 52.6% | 0.951x | selected |
+  | 3 | 6 probes, all equal | 19.5% | 2.008x | kept full |
+  | 4 | 6 probes, all equal | 4.0% | 2.106x | kept full |
+  | 5–8 | 6 probes each, all equal | 0.0–2.8% | 2.12–2.60x | kept full |
+
+  - Mask: 1–2 rows. Check time 2.11 s, against 0.36 s for the default 1-row load.
+  - gate12 tokens were identical in both rounds, at 1.00x (82.55 against 82.59 tok/s). The 2-row win does not show end to end.
+  - This confirms on real weights the M4 Pro timing from ADR-020: with 3 or more rows, pruning collapses and the screen costs about twice the full readout. With the check on, the race now drops those row counts by itself, so `UZU_SCREENED_HEAD_MAX_ROWS=8` is safe to set. The default stays at 1.
 - **Verification:** unit tests for the parsers, the compare (bit-for-bit, signed zero, wrong token, differing second run, short output), the mask fold, probe shape and determinism, and the race statistic with fake timings. A GPU test on synthetic heads checks that exact screens pass every supported row count, that narrowing the mask restricts the screen, and that an empty mask falls back to the full readout bit for bit.
 - **Phase 2, GDN chunked chain verify:**
   - *Claim checked:* `encode_chain_chunks` / `encode_chain_accept` (ADR-016) compute exactly what consecutive, independent 16-row tree verifies do, each followed by a StateAdvance of its rows (the old tree path). Before building, a temporary bit comparison in `chain_verify_test` on the M3 Pro showed 0 differing bits at 17, 40, 64 and 128 rows for every output and the full-accept state, so the check is strict (bitwise), not the unit test's 1e-6 tolerance.
@@ -367,7 +380,11 @@
     - Negative controls (temporary edits to `chain_verify.rs`, reverted): a wrong beta/decay chunk offset gave `62 of 86 probes differ (first: layer 0 n=17 state=zero beta byte 128 ...)`. Switching accept to the spare one row early (`accepted_last + 2`) is reached at the new `boundary - 2` point, where it panics in `encode_chain_accept`.
     - On LFM3, which has no DeltaNet layers, gate12 logs `skipped` and tokens are unchanged.
     - The synthetic layer has no conv bias and no out-projection signs, so the int8 codes and scales path is only covered on a real model that has them.
-    - Qwen4's real layers, and the check's load time on them, need an M4 Pro run (gate8 with `UZU_KERNEL_CHECK=1 UZU_LOOKUP_DEEP_VERIFY=127`).
+  - *Result (M4 Pro 48 GB, Qwen4 + DFlash2, gate8 with `UZU_KERNEL_CHECK=1 UZU_LOOKUP_DEEP_VERIFY=127`):*
+    - `gdn-chain: 3120 probes, all equal`: 30 DeltaNet layers × 104 probes (lengths 17, 32, 40, 64, 128; two starting states).
+    - Load cost: `checked in 3.59 s`.
+    - Deep verify stayed enabled, and gate8's greedy parity held in every mode. Copy prompt: deep=63 gave 1.36x and adaptive deep=63 gave 1.45x. The 3.59 s is the cost of opting in, paid once per load.
+    - Whether these real layers use the int8 codes/scales path depends on their out-projection signs, which this run does not log.
   - *Review (separate agent):* no correctness bugs. Applied: the long-replay accept points, the untouched-committed-state comparison, and the trie test. Not done: an automated negative test inside the suite, since it would need a fault hook in production code; the manual controls above stand in for it.
   - *Files:* `encodable_block/mixer/delta_net/chain_check.rs`, `DeltaNet::check_chain_verify`, `Transformer::check_chain_verify`, `decoder.rs` (`check_chain_verify_at_load`), `prompt_lookup_config.rs` (`cap_deep_verify_to_tree`), `stream.rs`.
 - **Rollback:** leave `UZU_KERNEL_CHECK` unset (default off) or revert the commit.
