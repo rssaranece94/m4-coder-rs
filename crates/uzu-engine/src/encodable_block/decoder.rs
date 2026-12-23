@@ -275,9 +275,10 @@ impl<B: Backend> Decoder<B> {
 
     /// Like [`Self::finish`]. With `screened` the readout is the exact greedy-only screened readout (pruned vocabulary
     /// rows are `-inf`; see [`crate::encodable_block::screened_head`]); it falls back to the full readout when the
-    /// model has no screen or when the output rows are not covered by it (more than one row, unless the head is an
-    /// untied microfloat head and there are at most eight; see `Embedding::screened_head_supports_rows`). Only pass
-    /// `true` when the logits feed a plain greedy argmax.
+    /// model has no screen, when the output rows are not covered by it (more than one row, unless the head is an
+    /// untied microfloat head and there are at most eight; see `Embedding::screened_head_supports_rows`), or when there
+    /// are more rows than `UZU_SCREENED_HEAD_MAX_ROWS` allows (default 1). Only pass `true` when the logits feed a plain
+    /// greedy argmax.
     pub fn finish_with_readout(
         &self,
         pass: DecoderPass<B>,
@@ -298,8 +299,14 @@ impl<B: Backend> Decoder<B> {
             let output = transformer_output.output.as_ref().expect("decoder output range requires transformer output");
             let rows = output_range.end - output_range.start;
             // The screen is exact only when the full readout and the gathered rescore share one kernel configuration:
-            // one row, or 2..=8 rows on an untied microfloat head (shared-list gathered GEMV, same tiling).
-            if screened && self.embedding.screened_head_supports_rows(rows) {
+            // one row, or 2..=8 rows on an untied microfloat head (shared-list gathered GEMV, same tiling). It is used
+            // only up to `UZU_SCREENED_HEAD_MAX_ROWS` rows (default 1): 8-row screened readouts measured slower than the
+            // full head (ADR-020).
+            use crate::engine::screened_head_config::{screened_head_max_rows, screened_rows_allowed};
+            if screened
+                && screened_rows_allowed(rows, screened_head_max_rows())
+                && self.embedding.screened_head_supports_rows(rows)
+            {
                 Some(self.embedding.encode_readout_screened(output, rows, command_buffer)?)
             } else {
                 Some(self.embedding.encode_readout(

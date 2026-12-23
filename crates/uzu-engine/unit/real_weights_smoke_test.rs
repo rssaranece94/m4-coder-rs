@@ -4674,6 +4674,15 @@ impl Drop for ScreenedHeadRestore {
     }
 }
 
+/// Restores the process-global screened-head row limit when dropped, also while unwinding from a failed assert.
+struct ScreenedHeadMaxRowsRestore(u32);
+
+impl Drop for ScreenedHeadMaxRowsRestore {
+    fn drop(&mut self) {
+        crate::engine::screened_head_config::set_screened_head_max_rows(self.0);
+    }
+}
+
 /// Greedy-decodes `warmup + timed` tokens and returns all of them plus the tok/s of the timed part.
 async fn gate12_decode(
     model: &crate::engine::language_model::LanguageModel<Metal>,
@@ -4769,6 +4778,11 @@ fn gate12_screened_head() {
     let _restore_lookup = PromptLookupRestore(crate::engine::prompt_lookup_config::prompt_lookup_config());
     gate7_set_lookup(false);
     let _restore_screen = ScreenedHeadRestore(crate::engine::screened_head_config::screened_head_enabled());
+    let _restore_rows = ScreenedHeadMaxRowsRestore(crate::engine::screened_head_config::screened_head_max_rows());
+    // Default row limit (1): multi-row verify readouts use the full head.
+    crate::engine::screened_head_config::set_screened_head_max_rows(
+        crate::engine::screened_head_config::DEFAULT_SCREENED_HEAD_MAX_ROWS,
+    );
     // The screen is only built when the flag is on while the model loads.
     crate::engine::screened_head_config::set_screened_head(true);
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -4821,7 +4835,14 @@ fn gate12_screened_head() {
                     )
                     .await
                     .expect("load Qwen4 + DFlash2");
+                // Default limit: only the prefill row is screened; verify passes (up to 8 rows) use the full head.
                 gate12_compare("qwen4+dflash2", &model, &ids, 32, 256).await;
+                // Batched screen (ADR-020) on 2..=8-row verify passes too, kept to re-measure its cost.
+                crate::engine::screened_head_config::set_screened_head_max_rows(8);
+                gate12_compare("qwen4+dflash2 max-rows=8", &model, &ids, 32, 256).await;
+                crate::engine::screened_head_config::set_screened_head_max_rows(
+                    crate::engine::screened_head_config::DEFAULT_SCREENED_HEAD_MAX_ROWS,
+                );
             } else {
                 skip_or_fail("gate12", "dflash2 Ollama manifest not present");
             }
