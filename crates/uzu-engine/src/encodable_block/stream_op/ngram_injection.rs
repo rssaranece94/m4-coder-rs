@@ -109,6 +109,15 @@ impl<B: Backend> NGramInjectionState<B> {
         Ok(())
     }
 
+    /// True while anything [`Self::snapshot_cpu`] refuses is pending: an unaccepted suffix, or rows filled for a
+    /// pass whose tokens are not accepted yet.
+    pub fn has_unaccepted_suffix(&self) -> bool {
+        self.suffix_status.is_some()
+            || !self.pending_tokens.is_empty()
+            || self.pending_rows.is_some()
+            || !self.row_buffers.is_empty()
+    }
+
     /// Captures a CPU-side snapshot of the n-gram injection history and convolution state.
     pub fn snapshot_cpu(&self) -> Result<NGramSnapshot, B::Error> {
         assert!(self.suffix_status.is_none(), "cannot snapshot NGramInjectionState with unaccepted suffix");

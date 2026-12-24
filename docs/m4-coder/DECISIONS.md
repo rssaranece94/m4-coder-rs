@@ -388,3 +388,31 @@
   - *Review (separate agent):* no correctness bugs. Applied: the long-replay accept points, the untouched-committed-state comparison, and the trie test. Not done: an automated negative test inside the suite, since it would need a fault hook in production code; the manual controls above stand in for it.
   - *Files:* `encodable_block/mixer/delta_net/chain_check.rs`, `DeltaNet::check_chain_verify`, `Transformer::check_chain_verify`, `decoder.rs` (`check_chain_verify_at_load`), `prompt_lookup_config.rs` (`cap_deep_verify_to_tree`), `stream.rs`.
 - **Rollback:** leave `UZU_KERNEL_CHECK` unset (default off) or revert the commit.
+
+## ADR-023: Defer Decode-Time Prefix Checkpoints While a Draft Pass Is In Flight
+
+- **Status:** Accepted (2026-12-24). This is a crash fix and has no flag.
+- **Problem:** On the M4 Pro the server panicked with "cannot snapshot NGramInjectionState with unaccepted suffix" (and the DeltaNet equivalent), then aborted with "panic in a destructor during cleanup".
+  - During speculative decode, the newest pass is accepted only when the next pass is queued (`get_and_queue_pass`, `target_accept_len`).
+  - But `generate()` calls `capture_checkpoint_if_due()` right after it resolves a job, so a prefix checkpoint that fell due then snapshotted a state with an unaccepted suffix. It falls due 8192 tokens past the last checkpoint, or at a branch junction.
+  - `Drop for LanguageModelStream` then ran `close()` on the broken state during unwinding. That second panic aborted the process.
+  - The bug dates from the initial import; long agent sessions are what reach the 8192-token period.
+- **Decision:**
+  - `has_unaccepted_suffix()` on `MixerState` (default false; DeltaNet, ShortConv), `NGramInjectionState` (suffix, pending tokens/rows, row buffers), `StreamOpStates` and `TransformerState`. It covers exactly what the snapshot asserts check.
+  - `capture_checkpoint_if_due` returns without capturing while a suffix is pending. A deferred checkpoint is retried on the next call, and once more at the end of `close_inner`, after the final accept. The close-time attempt only logs a failure: the checkpoint speeds up later turns, and the response is already complete.
+  - `Drop` skips `close()` while `std::thread::panicking()`, so any future panic stays a single failure and does not abort the server.
+- **Why not "accept the pending pass early":** a user-side attempt added a second accept for full-accept passes (`state_suffix_pending`). Those passes are already accepted at encode time, so the second accept panicked with "delta net state has no suffix to accept" and "short conv nothing to accept". Deferring the checkpoint keeps the one-accept-per-pass invariant intact.
+- **Trade-off:** with a drafter, decode-time checkpoints usually land at the end of the response, not mid-response. A request that crosses the period gets its checkpoint at close. Prefill-boundary checkpoints (C0, restore points) are unchanged, because prefill passes are accepted at encode.
+  - Plain decode, with no drafter, is unaffected: flat passes are accepted in the same command buffer (`stream.rs` `full_accept()` branch), so no suffix is pending when the check runs.
+  - The close-time attempt is skipped (not forced) when a stream is closed with a queued job left unaccepted, e.g. one dropped mid-response. That checkpoint is then lost, which is safe.
+  - Closing from `Drop` can add one GPU capture and wait, but only when a checkpoint is due.
+- **Review (separate agent):** no crash-level bugs.
+  - The guard covers every assert on the capture path: `capture_via_gpu` calls `snapshot_to_gpu` on DeltaNet and ShortConv, plus `snapshot_cpu` on the stream ops.
+  - The only decode-time capture calls are the two in `generate()` and the new one at close.
+  - The findings were the deferral trade-off above. A test of the n-gram stream-op path is not done: LFM3/Qwen4 synthetic configs used here have no n-gram op, and the server panic came through it, so verify on the M4 Pro.
+- **Tests:**
+  - `draft_pass_blocks_snapshot_until_accepted` runs an unaccepted 4-row trie pass on a synthetic DeltaNet+attention model. It reproduces the assertion on the old code, then checks that `has_unaccepted_suffix()` holds until the accept and that the state snapshots afterwards (context length 8).
+  - The stream-level path needs Qwen4 with its drafter, so it can only be verified on the M4 Pro: a session that crosses 8192 tokens must not panic.
+- **Launcher, same commit (user's request):** `UZU_PLE_PREWARM` now defaults to 0 (the 10.7 GiB page cache turned memory pressure red). `UZU_ANE_PREFILL_MAX_TOKENS` defaults to 8192 in the launcher only, not in the engine. Between 4096 and 8192 tokens the multi-range ANE→Metal import is used, which has no hardware parity test, and the engine logs a "not parity-verified" warning.
+- **Files:** `mixer/mod.rs`, `mixer/delta_net.rs`, `mixer/short_conv.rs`, `stream_op/{mod,ngram_injection}.rs`, `transformer_layer.rs`, `transformer.rs`, `stream/stream.rs`, `scripts/run-m4-coder-server.sh`, `unit/encodable_block/state_snapshot_test.rs`.
+- **Rollback:** revert the commit. To undo only the launcher defaults, export `UZU_PLE_PREWARM=1` and/or `UZU_ANE_PREFILL_MAX_TOKENS=4096`.

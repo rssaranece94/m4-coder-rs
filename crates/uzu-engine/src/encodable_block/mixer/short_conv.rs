@@ -34,6 +34,10 @@ pub struct ShortConvState<B: Backend> {
 }
 
 impl<B: Backend> MixerState<B> for ShortConvState<B> {
+    fn has_unaccepted_suffix(&self) -> bool {
+        self.suffix_state.is_some()
+    }
+
     fn prepare(
         &mut self,
         _context_length: u32,

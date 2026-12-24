@@ -99,6 +99,10 @@ pub struct StreamOpStates<B: Backend> {
 }
 
 impl<B: Backend> StreamOpStates<B> {
+    pub fn has_unaccepted_suffix(&self) -> bool {
+        self.prologue.iter().chain(self.epilogue.iter()).flatten().any(StreamOpState::has_unaccepted_suffix)
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],

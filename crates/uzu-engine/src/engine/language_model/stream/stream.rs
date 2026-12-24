@@ -672,6 +672,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
     async fn capture_checkpoint_if_due(&mut self) -> Result<(), LanguageModelStreamError<B>> {
         let state = &self.model_state.transformer_state;
+        // During speculative decode the newest pass is accepted only when the next pass is queued, so a checkpoint
+        // that falls due here would snapshot a state with an unaccepted suffix (an assertion, then an abort in Drop).
+        // Defer it: the next call, or the one at close after the final accept, captures it.
+        if state.has_unaccepted_suffix() {
+            return Ok(());
+        }
         let current_tokens = state.context_length() as usize;
         let anchor = {
             let Some(coordinator) = self.prefix_coordinator.as_ref() else {
@@ -2351,13 +2357,21 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             self.submitter.resolve_take(job).await?;
         }
 
+        // A checkpoint deferred while a draft was in flight is captured now that everything is accepted (skipped again
+        // if a suffix is still pending). It is an optimisation for later turns, so a failure does not fail the close.
+        if let Err(error) = self.submitter.capture_checkpoint_if_due().await {
+            eprintln!("[prefix-cache] checkpoint at close skipped: {error}");
+        }
+
         Ok(())
     }
 }
 
 impl<'a, B: Backend> Drop for LanguageModelStream<'a, B> {
     fn drop(&mut self) {
+        // While a panic unwinds, the state may be mid-pass: closing it would panic again and abort the process.
         if !self.closed()
+            && !std::thread::panicking()
             && self
                 .submitter
                 .model

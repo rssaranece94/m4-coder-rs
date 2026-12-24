@@ -72,6 +72,13 @@ pub trait MixerState<B: Backend>: Any + Send {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error>;
 
+    /// True while a pass has left a suffix that `encode_accept` has not consumed yet. Snapshots, restores and the
+    /// next encode all assert this is false, so callers that may run mid-decode (checkpoint capture) must check it.
+    /// Stateless mixers (attention) never hold one.
+    fn has_unaccepted_suffix(&self) -> bool {
+        false
+    }
+
     /// Returns `(conv_bytes, ssm_bytes)` for recurrent mixers (`(0, 0)` for attention).
     fn recurrent_byte_sizes(&self) -> (usize, usize) {
         (0, 0)

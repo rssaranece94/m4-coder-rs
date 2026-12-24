@@ -805,3 +805,87 @@ fn state_snapshot_metal_sparse_page_reclaim() {
 
     let _ = fs::remove_file(&weights_path);
 }
+
+/// Runs a speculative (trie) pass of `rows` linear-chain rows on `state` and returns its batch, WITHOUT accepting it:
+/// the state is left with an in-flight suffix, as it is during decode with a drafter while the next pass is queued.
+fn run_draft_pass<B: Backend>(
+    context: &B::Context,
+    allocation_pool: &std::sync::Arc<B::AllocationPool>,
+    transformer: &Transformer<B>,
+    state: &mut TransformerState<B>,
+    model_dim: u32,
+    rows: u32,
+) -> BatchTopology<B> {
+    use crate::{
+        backends::common::{CpuBuffer, GlobalBufferCpuGpu, gpu_types::trie::TrieNode},
+        encodable_block::mixer::delta_net::chain_verify::linear_trie,
+    };
+
+    let nodes: Vec<TrieNode> = linear_trie(rows);
+    let node_bytes: &[u8] = bytemuck::cast_slice(&nodes);
+    let mut nodes_buffer = context.create_buffer_cpu_gpu(node_bytes.len()).expect("allocate trie nodes");
+    nodes_buffer.as_slice_mut::<u8>()[..node_bytes.len()].copy_from_slice(node_bytes);
+    let batch = BatchTopology::trie(nodes_buffer.handoff().expect("hand off trie nodes"), rows, true);
+
+    state.prepare(state.context_length(), rows).expect("prepare state");
+    let mut command_buffer =
+        context.create_command_buffer(None, Some(allocation_pool.clone())).expect("create command buffer");
+    let input = synthetic_activations(rows, model_dim, 2.3);
+    let input_bytes = size_for_shape(&[rows, model_dim], DataType::BF16);
+    let mut scratch = command_buffer.allocate_scratch(input_bytes).expect("allocate input scratch");
+    let input_const = command_buffer.allocate_constant_from_slice(&input).expect("allocate constant input");
+    command_buffer.encode_copy(&input_const, &mut scratch);
+    let output = transformer
+        .encode(scratch, None::<&B::ScratchBuffer>, &batch, Some((0..rows).into()), Some(state), &mut command_buffer)
+        .unwrap_or_else(|e| panic!("encode draft pass failed: {e}"));
+    drop(output);
+    drop(input_const);
+    block_on(command_buffer.end_encoding().submit().wait_until_completed()).expect("wait draft pass");
+    batch
+}
+
+/// Regression for the server crash "cannot snapshot ... with unaccepted suffix": during decode with a drafter the
+/// prefix cache captured a checkpoint while a draft pass was still in flight. A pending draft must make the state
+/// report an unaccepted suffix (so the stream skips the capture), and after the accept the state must snapshot again.
+#[uzu_test]
+fn draft_pass_blocks_snapshot_until_accepted() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::tests::helpers::for_each_non_cpu_backend;
+
+    let (config, weights_path) = build_qwen4_config_and_weights("qwen4-draft-suffix");
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let transformer = runtime.block_on(async {
+            let loader = ParameterLoader::<B>::new(&weights_path, &context).await.expect("load synthetic safetensors");
+            Transformer::new(DataType::BF16, DataType::BF16, None, &config, None, &loader.tree(), &context)
+                .await
+                .unwrap_or_else(|e| panic!("construct Transformer failed: {e}"))
+        });
+        let allocation_pool = context.create_allocation_pool();
+        let mut state = transformer.create_empty_state(Some(512), &context).expect("create TransformerState");
+        let prefill = synthetic_activations(6, config.model_dim, 0.3);
+        let _ = run_step::<B>(&context, &allocation_pool, &transformer, &mut state, config.model_dim, &prefill, 6);
+        assert!(!state.has_unaccepted_suffix(), "a fully accepted prefill leaves no suffix");
+
+        let batch = run_draft_pass::<B>(&context, &allocation_pool, &transformer, &mut state, config.model_dim, 4);
+        assert!(state.has_unaccepted_suffix(), "an un-accepted draft pass must be reported");
+        let snapshot = catch_unwind(AssertUnwindSafe(|| state.snapshot_cpu()));
+        let message = snapshot.err().and_then(|panic| panic.downcast_ref::<&str>().map(|s| s.to_string()));
+        assert!(
+            message.as_deref().is_some_and(|m| m.contains("unaccepted suffix")),
+            "snapshotting mid-draft must hit the unaccepted-suffix assertion (the server crash), got {message:?}"
+        );
+
+        // Accept the first two draft rows: the state is consistent again and snapshots.
+        let mut command_buffer =
+            context.create_command_buffer(None, Some(allocation_pool.clone())).expect("create command buffer");
+        state.encode_accept(&batch, &[0, 1], &mut command_buffer).expect("accept draft rows");
+        block_on(command_buffer.end_encoding().submit().wait_until_completed()).expect("wait accept");
+        assert!(!state.has_unaccepted_suffix(), "an accepted draft leaves no suffix");
+        let snapshot = state.snapshot_cpu().expect("snapshot after accept");
+        assert_eq!(snapshot.context_length, 8);
+    });
+    let _ = fs::remove_file(&weights_path);
+}

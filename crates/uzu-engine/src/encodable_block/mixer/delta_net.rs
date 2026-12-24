@@ -82,6 +82,10 @@ pub struct DeltaNetState<B: Backend> {
 }
 
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {
+    fn has_unaccepted_suffix(&self) -> bool {
+        self.suffix_status.is_some()
+    }
+
     fn prepare(
         &mut self,
         _context_length: u32,

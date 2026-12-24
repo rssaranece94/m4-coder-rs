@@ -338,6 +338,13 @@ impl<B: Backend> TransformerState<B> {
         &mut self.stream_ops
     }
 
+    /// True while any layer or stream op holds a suffix from a pass that has not been accepted yet (a speculative
+    /// pass in flight). Snapshot, restore and the next encode assert this is false.
+    pub fn has_unaccepted_suffix(&self) -> bool {
+        self.states.iter().any(|state| state.has_unaccepted_suffix())
+            || self.stream_ops.iter().any(StreamOpStates::has_unaccepted_suffix)
+    }
+
     /// Captures a CPU-side snapshot of all owned layer states and stream ops.
     pub fn snapshot_cpu(&self) -> Result<TransformerSnapshot, B::Error> {
         let layers = self.states.iter().map(|state| state.snapshot_cpu()).collect::<Result<Vec<_>, _>>()?;

@@ -70,6 +70,12 @@ impl<B: Backend> StreamOpState<B> {
         }
     }
 
+    pub fn has_unaccepted_suffix(&self) -> bool {
+        match self {
+            Self::NGramInjection(state) => state.has_unaccepted_suffix(),
+        }
+    }
+
     pub fn as_ngram_injection_mut(&mut self) -> Option<&mut NGramInjectionState<B>> {
         match self {
             Self::NGramInjection(state) => Some(state),

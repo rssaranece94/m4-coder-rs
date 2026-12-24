@@ -13,8 +13,10 @@
 #   UZU_LOOKUP_DEEP_ADAPTIVE=1   grow the deep cap only after full accepts (ADR-017); with 63: 1.45-1.48x on copy-heavy
 #                                prompts, 0.95-0.97x on low-copy prompts, output identical
 #   UZU_SCREENED_HEAD=1          exact screened LM head for 1-row greedy readouts (ADR-019); 1.00-1.07x, output identical
-#   UZU_PLE_PREWARM=1            pre-warm the PLE table in the OS page cache after load (ADR-021); +13% on the first
-#                                answer after a cold cache; only on Macs with 40 GiB or more of memory
+#   UZU_PLE_PREWARM=0            PLE page-cache pre-warm off (ADR-021): it holds 10.7 GiB of page cache and pushed
+#                                memory pressure into the red; set 1 for +13% on the first answer after a cold cache
+#   UZU_ANE_PREFILL_MAX_TOKENS=8192  sidecar prompts up to 8192 tokens prefill on the ANE (engine default 4096); above
+#                                4096 the ANE->Metal K/V import is multi-range, which has no hardware parity test
 #   UZU_KERNEL_CHECK=race        load-time bit check and race of the new kernels (ADR-022); a failed check falls back to
 #                                the old path; adds about 4 s to load
 set -euo pipefail
@@ -65,15 +67,11 @@ if [[ "${M4_CODER_ENGINE_FLAGS:-1}" != "0" ]]; then
   export UZU_LOOKUP_DEEP_ADAPTIVE="${UZU_LOOKUP_DEEP_ADAPTIVE:-1}"
   export UZU_SCREENED_HEAD="${UZU_SCREENED_HEAD:-1}"
   export UZU_KERNEL_CHECK="${UZU_KERNEL_CHECK:-race}"
-  engine_flags+=(UZU_LOOKUP_DEEP_VERIFY UZU_LOOKUP_DEEP_ADAPTIVE UZU_SCREENED_HEAD UZU_KERNEL_CHECK)
-  # The pre-warm reads 10.7 GiB into the page cache: a poor trade below 40 GiB of memory (ADR-021).
-  mem_gib=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
-  if [[ -n "${UZU_PLE_PREWARM:-}" ]]; then
-    engine_flags+=(UZU_PLE_PREWARM)
-  elif (( mem_gib >= 40 )); then
-    export UZU_PLE_PREWARM=1
-    engine_flags+=(UZU_PLE_PREWARM)
-  fi
+  # The pre-warm reads 10.7 GiB into the page cache and pushed memory pressure into the red on 48 GiB (ADR-021).
+  export UZU_PLE_PREWARM="${UZU_PLE_PREWARM:-0}"
+  export UZU_ANE_PREFILL_MAX_TOKENS="${UZU_ANE_PREFILL_MAX_TOKENS:-8192}"
+  engine_flags+=(UZU_LOOKUP_DEEP_VERIFY UZU_LOOKUP_DEEP_ADAPTIVE UZU_SCREENED_HEAD UZU_KERNEL_CHECK UZU_PLE_PREWARM \
+    UZU_ANE_PREFILL_MAX_TOKENS)
 fi
 
 if [[ "${M4_CODER_DRY_RUN:-0}" == "1" ]]; then
