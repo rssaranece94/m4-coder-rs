@@ -410,6 +410,74 @@ mod tests {
         }
     }
 
+    /// LFM3's template reads `bos_token`; the engine passes `<|startoftext|>` (id 124894).
+    fn render_lfm3(
+        renderer: &Renderer,
+        messages: Vec<ChatMessage>,
+    ) -> String {
+        let bos = Token {
+            id: 124_894,
+            value: "<|startoftext|>".into(),
+            is_special: true,
+        };
+        renderer.render(&messages, true, Some(bos), None, None).unwrap()
+    }
+
+    /// LFM3's official template (LiquidAI/LFM3-1.7B chat_template.jinja): ChatML turns, thinking on by
+    /// default (`<think>` prefill), `enable_thinking=False` prefills an empty `<think></think>`.
+    #[test]
+    fn lfm3_renders_the_official_prompt() {
+        let renderer = renderer(HanashiConfig::Lfm3);
+        let render = render_lfm3;
+        let system = ChatMessage::system().with_text("Be brief.".to_string());
+
+        let thinking = render(&renderer, vec![system.clone(), user_message()]);
+        assert_eq!(thinking, "<|startoftext|><|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>");
+        assert_eq!(render(&renderer, vec![user_message()]), "<|startoftext|><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>");
+
+        // A system message carrying only the effort renders no system turn.
+        let off = render(&renderer, vec![system_message_with_effort(ReasoningEffort::Disabled), user_message()]);
+        assert_eq!(off, "<|startoftext|><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        let on = render(&renderer, vec![system_message_with_effort(ReasoningEffort::Default), user_message()]);
+        assert!(on.ends_with("<|im_start|>assistant\n<think>"), "{on:?}");
+    }
+
+    #[test]
+    fn lfm3_renders_tool_calls_and_results_in_its_xml_format() {
+        let renderer = renderer(HanashiConfig::Lfm3);
+        let render = render_lfm3;
+        let messages = vec![
+            user_message(),
+            ChatMessage::assistant().with_tool_call(ToolCall {
+                identifier: Some("call_1".to_string()),
+                name: "echo".to_string(),
+                arguments: Value::from(serde_json::json!({"text": "hi", "count": 2})),
+            }),
+            ChatMessage::tool().with_block(ChatContentBlock::ToolCallResult {
+                identifier: Some("call_1".to_string()),
+                name: Some("echo".to_string()),
+                value: Value::from(serde_json::json!("ready")),
+            }),
+        ];
+        let prompt = render(&renderer, messages);
+        assert!(
+            prompt.contains(
+                "<|im_start|>assistant\n<think></think><tool_call>\n<function=echo>\n<parameter=text>\nhi\n</parameter>\n\
+                 <parameter=count>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+            ),
+            "{prompt:?}"
+        );
+        assert!(prompt.contains("<|im_start|>tool\n<tool_response>\nready\n</tool_response><|im_end|>\n"), "{prompt:?}");
+    }
+
+    #[test]
+    fn lfm3_reports_switchable_reasoning_and_tools() {
+        let capabilities = HanashiConfig::Lfm3.capabilities().unwrap();
+        assert!(capabilities.supports_reasoning);
+        assert!(capabilities.supports_disable_reasoning);
+        assert!(capabilities.supports_tools);
+    }
+
     #[test]
     fn absent_reasoning_effort_renders_like_default() {
         let renderer = renderer(HanashiConfig::Qwen35);

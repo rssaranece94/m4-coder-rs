@@ -56,6 +56,13 @@
         "ordering": "default"
     },
     {
+        "name": "lfm3",
+        "parsing": "qwen3.5",
+        "rendering": "lfm3",
+        "tokens": "lfm3",
+        "ordering": "default"
+    },
+    {
         "name": "llama-3.2",
         "parsing": "llama-3",
         "rendering": "llama-3.2",

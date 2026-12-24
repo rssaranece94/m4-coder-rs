@@ -124,13 +124,7 @@ impl Registry {
 async fn load_encoding(model_path: &Path) -> Option<Value> {
     if fs::is_file(model_path).await {
         let model_type = ollama_manifest_model_type(model_path).ok()?;
-        let name = if model_type.starts_with("qwen4") {
-            "qwen4"
-        } else if model_type.starts_with("lfm3") {
-            "lfm2.5-instruct"
-        } else {
-            return None;
-        };
+        let name = ollama_encoding_name(&model_type)?;
         let value = Value::from(serde_json::json!({
             "type": "hanashi",
             "name": name,
@@ -150,4 +144,40 @@ async fn load_encoding(model_path: &Path) -> Option<Value> {
         },
     };
     EncodingConfig::select(&encodings)
+}
+
+/// The bundled hanashi encoding for an ollama manifest's `model_type`.
+fn ollama_encoding_name(model_type: &str) -> Option<&'static str> {
+    if model_type.starts_with("qwen4") {
+        Some("qwen4")
+    } else if model_type.starts_with("lfm3") {
+        Some("lfm3")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hanashi::chat::hanashi::config::HanashiConfig;
+
+    use super::ollama_encoding_name;
+
+    /// Regression: LFM3 was mapped to LFM2.5's encoding, whose token ids belong to LFM2's vocabulary.
+    /// In LFM3's tokenizer they are newline runs: every prompt began with nine newlines instead of
+    /// `<|startoftext|>`, and a three-newline token stopped generation.
+    #[test]
+    fn lfm3_uses_its_own_encoding() {
+        assert_eq!(ollama_encoding_name("lfm3"), Some("lfm3"));
+        let tokens = HanashiConfig::Lfm3.resolve().unwrap().tokens;
+        assert_eq!(tokens.bos_token_id, Some(124_894), "<|startoftext|>");
+        assert_eq!(tokens.eos_token_id, Some(124_900), "<|im_end|>");
+        assert_eq!(tokens.stop_token_ids, vec![124_900]);
+    }
+
+    #[test]
+    fn other_model_types_keep_their_mapping() {
+        assert_eq!(ollama_encoding_name("qwen4_moe"), Some("qwen4"));
+        assert_eq!(ollama_encoding_name("llama"), None);
+    }
 }
