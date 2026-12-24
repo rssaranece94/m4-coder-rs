@@ -464,7 +464,10 @@ async fn run_sidecar_prompt(
     };
     let session: &AsyncMutex<ChatSession> = &sidecar.session;
     let session = session.lock().await;
-    if session.reset().await.is_err() {
+    let started = Instant::now();
+    let prompt_chars = prompt.chars().count();
+    if let Err(error) = session.reset().await {
+        tracing::warn!("lfm3-sidecar run failed: session reset error: {error} (prompt {prompt_chars} chars)");
         return None;
     }
     let config =
@@ -481,6 +484,8 @@ async fn run_sidecar_prompt(
     let input = vec![ChatMessage::user().with_text(prompt)];
     let stream = session.reply_with_stream(input, config).await;
     let mut final_text = None;
+    let mut finish_reason = None;
+    let mut has_reasoning = false;
     while let Some(chunk) = stream.next().await {
         match chunk {
             ChatSessionStreamChunk::Replies {
@@ -488,17 +493,35 @@ async fn run_sidecar_prompt(
             } => {
                 if let Some(reply) = replies.last() {
                     final_text = reply.message.text();
+                    finish_reason = reply.finish_reason.clone();
+                    has_reasoning = reply.message.reasoning().is_some_and(|r| !r.trim().is_empty());
                 }
             },
             ChatSessionStreamChunk::Error {
-                ..
-            } => return None,
+                error,
+            } => {
+                tracing::warn!(
+                    "lfm3-sidecar run failed after {} ms: {error} (prompt {prompt_chars} chars, limit {token_limit} tokens)",
+                    started.elapsed().as_millis()
+                );
+                return None;
+            },
             ChatSessionStreamChunk::ToolResults {
                 ..
             } => {},
         }
     }
-    final_text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    let text = final_text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if text.is_none() {
+        // Only the reason and sizes are logged, never the text: tool outputs may hold user data.
+        tracing::warn!(
+            "lfm3-sidecar run failed after {} ms: empty reply (finish {finish_reason:?}, reasoning {}, prompt \
+             {prompt_chars} chars, limit {token_limit} tokens)",
+            started.elapsed().as_millis(),
+            if has_reasoning { "present" } else { "none" },
+        );
+    }
+    text
 }
 
 /// Locks a compactor cache, recovering the data if a previous holder panicked. The caches
