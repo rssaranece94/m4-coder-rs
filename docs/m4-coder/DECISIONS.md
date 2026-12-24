@@ -416,3 +416,44 @@
 - **Launcher, same commit (user's request):** `UZU_PLE_PREWARM` now defaults to 0 (the 10.7 GiB page cache turned memory pressure red). `UZU_ANE_PREFILL_MAX_TOKENS` defaults to 8192 in the launcher only, not in the engine. Between 4096 and 8192 tokens the multi-range ANE→Metal import is used, which has no hardware parity test, and the engine logs a "not parity-verified" warning.
 - **Files:** `mixer/mod.rs`, `mixer/delta_net.rs`, `mixer/short_conv.rs`, `stream_op/{mod,ngram_injection}.rs`, `transformer_layer.rs`, `transformer.rs`, `stream/stream.rs`, `scripts/run-m4-coder-server.sh`, `unit/encodable_block/state_snapshot_test.rs`.
 - **Rollback:** revert the commit. To undo only the launcher defaults, export `UZU_PLE_PREWARM=1` and/or `UZU_ANE_PREFILL_MAX_TOKENS=4096`.
+
+## ADR-024: LFM3 Gets Its Own Chat Encoding; Sidecar Jobs Run With Thinking Off
+
+- **Status:** Accepted (2026-12-24). This is a fix, with no flag.
+- **Problem:** Every tool-output filter run on the LFM3 sidecar failed (`empty reply (finish Length, reasoning present)`, about 9 s each). Nothing was cached, so the 5–6 runs repeated before roughly every Hermes request once the 120 s failure window passed. The coder always got the head+tail fallback excerpt.
+  - The registry mapped ollama `model_type` `lfm3` to hanashi `lfm2.5-instruct`. That encoding's token ids are LFM2's vocabulary.
+  - In LFM3's tokenizer, BOS id 1 is nine newlines, not `<|startoftext|>` (124894). Stop id 7 is three newlines, not `<|im_end|>` (124900). So every prompt began off-format, and generation stopped on blank-line runs.
+  - LFM3 is a thinking model; the official template defaults to `enable_thinking=true`. The LFM2.5 encoding had no reasoning switch, so the server reported "model does not support reasoning", and LFM3 spent the 512-token limit thinking.
+  - Ollama's own metadata for the model says `renderer: lfm3, parser: lfm3, capabilities: [completion, tools, thinking]`.
+- **Decision:**
+  - New hanashi encoding `lfm3`:
+    - rendering = the official template (LiquidAI/LFM3-1.7B `chat_template.jinja`, sha256 `9587f19b…a094`), with only the HF-only `{% generation %}`/`{% endgeneration %}` lines removed. Those mark training masks and emit nothing; minijinja cannot parse them.
+    - `enable_thinking` is driven by the reasoning-effort block (`disabled` prefills `<think></think>`).
+    - parsing reuses `qwen3.5` (same `<think>`, `<tool_call><function=…><parameter=…>` and `<tool_response>` structure).
+    - tokens: BOS 124894, EOS/stop 124900.
+  - The registry maps `lfm3` to `lfm3`, through `ollama_encoding_name`.
+  - Compactor sidecar jobs ask for thinking off (a system message carrying `Disabled`, as the `lfm3-sidecar` route does). They also set `max_thinking_tokens = 0`.
+  - That budget only closes a `<think>` the model writes itself, which is what happened under the old encoding. It cannot close one the template prefills, so for LFM3 the effort message is the actual control.
+- **Results (real LFM3 1.7B mxfp8, M3 Pro, planted facts kept in the sidecar output):**
+
+  | Prompt | Before (LFM2.5 encoding) | After |
+  |---|---|---|
+  | Current filter prompt, thinking off, `cargo test` output (6 facts) | 2/6 | **6/6** (8.9 s) |
+  | Extraction-style prompt, thinking off, same output | 1/6, with invented paths | **6/6** (7.1 s) |
+  | Any variant, 420-line build log with one error line (3 facts) | 0/3 | 0/3 |
+
+  - End to end on the server: filter runs succeed (no failure log), and identical tool outputs are served from the cache on the next request (1.2–1.8 s total, no sidecar run). Answering from the filtered test output, the model named both failing tests with exact `file:line`.
+  - **Limit:** one error line in a long run of near-identical log lines is still missed. The head+tail fallback misses it too (the line sits at 71% of the log). It's the obvious next step: lift error-looking lines deterministically before the sidecar.
+  - Not adopted: `repetition_penalty 1.1` (the model card's setting) changed nothing on the loop case and made the plain prompt worse. A JSON-shaped prompt kept 3/6 and missed the build error. The filter prompt is unchanged.
+- **Review (separate agent):** no blocking bugs.
+  - Template fidelity was checked by diff.
+  - The field map matches `qwen3.5`.
+  - The `qwen3.5` parser resumes correctly after the `<think>` and `<think></think>` prefills.
+  - Nothing else is keyed on `lfm2.5-instruct` or LFM token ids; the ANE path keys on the model path.
+  - Applied: corrected the comments that overstated the thinking budget.
+  - Not done: an `Lfm3` case in `hanashi/tests/test_encoding.rs`, which needs the model's tokenizer and reference data checked into `tests/data`.
+- **Files:**
+  - `crates/legacy/hanashi/configs/{rendering,tokens}/lfm3.json`, `configs/configs.json`, `src/chat/hanashi/config/mod.rs`, renderer tests.
+  - `crates/legacy/uzu/src/registry/local/mod.rs`.
+  - `crates/legacy/cli/src/server/compactor.rs`.
+- **Rollback:** revert the commits; the registry then maps LFM3 back to `lfm2.5-instruct`.

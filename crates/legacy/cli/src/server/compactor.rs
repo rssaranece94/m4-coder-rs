@@ -11,7 +11,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uzu::{
     session::chat::{ChatSession, ChatSessionStreamChunk},
     types::{
-        basic::SamplingMethod,
+        basic::{ReasoningEffort, SamplingMethod},
         session::chat::{ChatMessage, ChatReplyConfig},
     },
 };
@@ -24,9 +24,12 @@ use uzu_engine::{
     },
 };
 
-use crate::server::{
-    chat_completions::{ChatModelSession, OaiMessage},
-    content_part::OaiContentPart,
+use crate::{
+    common::thinking::ThinkingSupport,
+    server::{
+        chat_completions::{ChatModelSession, OaiMessage},
+        content_part::OaiContentPart,
+    },
 };
 
 /// Raw tool dumps exceeding this token budget are summarized by `lfm3-sidecar`
@@ -470,18 +473,8 @@ async fn run_sidecar_prompt(
         tracing::warn!("lfm3-sidecar run failed: session reset error: {error} (prompt {prompt_chars} chars)");
         return None;
     }
-    let config =
-        ChatReplyConfig::default().with_token_limit(Some(token_limit)).with_sampling_method(SamplingMethod::Greedy {
-            temperature: None,
-            top_k: None,
-            top_p: None,
-            min_p: None,
-            repetition_penalty: None,
-            suffix_repetition_length: None,
-            presence_penalty: None,
-            frequency_penalty: None,
-        });
-    let input = vec![ChatMessage::user().with_text(prompt)];
+    let config = sidecar_reply_config(token_limit);
+    let input = sidecar_messages(sidecar.thinking_support, prompt);
     let stream = session.reply_with_stream(input, config).await;
     let mut final_text = None;
     let mut finish_reason = None;
@@ -522,6 +515,43 @@ async fn run_sidecar_prompt(
         );
     }
     text
+}
+
+/// Reply settings for one internal sidecar job (tool-output filter or episode summary): greedy,
+/// bounded by `token_limit`, with a zero thinking budget like the `lfm3-sidecar` chat route. The
+/// budget closes a `<think>` the model opens itself (as LFM3 did under the old LFM2.5 encoding); it
+/// cannot close one the template prefills, so [`sidecar_messages`] switching thinking off is the
+/// main control.
+fn sidecar_reply_config(token_limit: u32) -> ChatReplyConfig {
+    ChatReplyConfig::default()
+        .with_token_limit(Some(token_limit))
+        .with_max_thinking_tokens(Some(0))
+        .with_sampling_method(SamplingMethod::Greedy {
+        temperature: None,
+        top_k: None,
+        top_p: None,
+        min_p: None,
+        repetition_penalty: None,
+        suffix_repetition_length: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+    })
+}
+
+/// The messages for one internal sidecar job: thinking is switched off when the model allows it, the
+/// same way the `lfm3-sidecar` chat route does (a system message carrying the effort; for LFM3 the
+/// template then prefills an empty `<think></think>`). Without this, LFM3 spent the whole token limit
+/// thinking and returned no text, so every filter run failed and fell back to the excerpt.
+fn sidecar_messages(
+    thinking_support: ThinkingSupport,
+    prompt: String,
+) -> Vec<ChatMessage> {
+    let mut messages = Vec::with_capacity(2);
+    if let Ok(Some(effort)) = thinking_support.fulfill_requested_effort(ReasoningEffort::Disabled) {
+        messages.push(ChatMessage::system().with_reasoning_effort(effort));
+    }
+    messages.push(ChatMessage::user().with_text(prompt));
+    messages
 }
 
 /// Locks a compactor cache, recovering the data if a previous holder panicked. The caches
@@ -858,6 +888,47 @@ mod tests {
     use uzu_engine::engine::governor::{MemoryGovernorConfig, ModelRole};
 
     use super::*;
+
+    /// Regression: LFM3 spent the whole 512-token limit thinking and returned no text (`finish Length,
+    /// reasoning present`), so every tool-output filter run failed. With LFM3's own encoding thinking
+    /// is switchable, and sidecar jobs must ask for it off.
+    #[test]
+    fn sidecar_jobs_disable_reasoning_when_the_model_allows_it() {
+        use uzu::types::session::chat::ChatRole;
+
+        use crate::common::thinking::ReasoningEffortSet;
+
+        let prompt = || "summarise this".to_string();
+        for support in [
+            ThinkingSupport::Toggle(true),
+            ThinkingSupport::Levels {
+                effort: ReasoningEffort::Default,
+                supported: ReasoningEffortSet::ALL,
+            },
+        ] {
+            let messages = sidecar_messages(support, prompt());
+            assert_eq!(messages.len(), 2, "{support:?}: a system message carrying the effort, then the prompt");
+            assert_eq!(messages[0].role, ChatRole::System {});
+            assert_eq!(messages[0].reasoning_effort(), Some(ReasoningEffort::Disabled), "{support:?}");
+            assert_eq!(messages[1].role, ChatRole::User {});
+            assert_eq!(messages[1].text().as_deref(), Some("summarise this"));
+        }
+        // Nothing to switch off, or nothing that can be: the prompt goes alone, as before.
+        for support in [ThinkingSupport::Unsupported, ThinkingSupport::AlwaysOn] {
+            let messages = sidecar_messages(support, prompt());
+            assert_eq!(messages.len(), 1, "{support:?}");
+            assert_eq!(messages[0].reasoning_effort(), None, "{support:?}");
+        }
+    }
+
+    #[test]
+    fn sidecar_jobs_use_a_zero_thinking_budget() {
+        for limit in [512, 768] {
+            let config = sidecar_reply_config(limit);
+            assert_eq!(config.max_thinking_tokens, Some(0), "limit {limit}");
+            assert_eq!(config.token_limit, Some(limit));
+        }
+    }
 
     #[test]
     fn compactor_waits_for_coder_unless_auto_with_ane_and_eligible_prompt() {
