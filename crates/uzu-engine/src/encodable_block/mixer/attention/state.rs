@@ -21,7 +21,8 @@ use crate::{
 };
 
 #[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]
-use crate::backends::common::{BufferMut, BufferRef, GlobalBufferCpuGpu};
+use crate::backends::common::{BufferMut, BufferRef};
+use crate::backends::common::GlobalBufferCpuGpu;
 
 pub const ATTENTION_SUFFIX_CAPACITY: u32 = 4096; // TODO: remove hardcoded suffix capacity
 /// Maximum decoder prefill chunk. Sliding-window caches only reserve this many
@@ -194,6 +195,7 @@ pub struct AttentionState<B: Backend> {
     cache: KVCacheState,
     suffix_capacity: u32,
     pub kv: KVCache<B>,
+    pub k_mean_ready: bool,
     kv_cache_update: <B::Kernels as Kernels>::KVCacheUpdateKernel,
     paged_kv_update: Option<<<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::PagedKVCacheUpdate>,
     #[cfg(all(test, feature = "ane", target_os = "macos"))]
@@ -299,6 +301,21 @@ impl<B: Backend> AttentionState<B> {
     ) {
         self.cache.context_length += length;
         self.cache.rope_position += length;
+    }
+
+    /// Clears `k_mean_ready` and zeros CPU-accessible `k_mean` / `bf16_sinks` sidecars on full reset.
+    fn reset_paged_sidecars(&mut self) {
+        self.k_mean_ready = false;
+        if let Some(buf) = self.kv.k_mean.as_mut()
+            && let Some(bytes) = buf.cpu_bytes_mut()
+        {
+            bytes.fill(0);
+        }
+        if let Some(buf) = self.kv.bf16_sinks.as_mut()
+            && let Some(bytes) = buf.cpu_bytes_mut()
+        {
+            bytes.fill(0);
+        }
     }
 
     fn unmap_sparse_beyond(
@@ -427,11 +444,23 @@ impl<B: Backend> AttentionState<B> {
         };
         let bf16_sinks = paged_layout
             .filter(|paged| paged.format.uses_bf16_sinks())
-            .map(|paged| context.create_buffer_gpu(paged.bf16_sink_buffer_bytes()))
+            .map(|paged| {
+                let mut buf = context.create_buffer_cpu_gpu(paged.bf16_sink_buffer_bytes())?.handoff()?;
+                if let Some(bytes) = buf.cpu_bytes_mut() {
+                    bytes.fill(0);
+                }
+                Ok::<_, B::Error>(buf)
+            })
             .transpose()?;
         let k_mean = paged_layout
             .filter(|paged| paged.format.uses_k_mean())
-            .map(|paged| context.create_buffer_gpu(paged.k_mean_buffer_bytes()))
+            .map(|paged| {
+                let mut buf = context.create_buffer_cpu_gpu(paged.k_mean_buffer_bytes())?.handoff()?;
+                if let Some(bytes) = buf.cpu_bytes_mut() {
+                    bytes.fill(0);
+                }
+                Ok::<_, B::Error>(buf)
+            })
             .transpose()?;
         let kv = KVCache {
             k_codes,
@@ -472,6 +501,7 @@ impl<B: Backend> AttentionState<B> {
             cache,
             suffix_capacity,
             kv,
+            k_mean_ready: false,
             kv_cache_update,
             paged_kv_update,
             #[cfg(all(test, feature = "ane", target_os = "macos"))]
@@ -624,6 +654,16 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             Some(indexer) => indexer.snapshot_cpu(self.cache.prefix_len()),
             None => (None, None),
         };
+        let k_mean = if self.k_mean_ready {
+            self.kv.k_mean.as_ref().and_then(|buf| buf.cpu_bytes().map(|b| b.to_vec()))
+        } else {
+            None
+        };
+        let bf16_sinks = if context_length > 0 {
+            self.kv.bf16_sinks.as_ref().and_then(|buf| buf.cpu_bytes().map(|b| b.to_vec()))
+        } else {
+            None
+        };
 
         Ok(LayerStateSnapshot::Attention {
             context_length,
@@ -631,6 +671,9 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             swa_ring,
             indexer_unpooled_keys,
             indexer_unpooled_rope,
+            k_mean,
+            k_mean_ready: self.k_mean_ready,
+            bf16_sinks,
         })
     }
 
@@ -644,6 +687,9 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             swa_ring,
             indexer_unpooled_keys,
             indexer_unpooled_rope,
+            k_mean,
+            k_mean_ready,
+            bf16_sinks,
         } = snapshot
         else {
             panic!("mismatched snapshot type for AttentionState");
@@ -677,6 +723,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         if *context_length == 0 {
             self.cache.context_length = 0;
             self.cache.rope_position = *rope_position;
+            self.reset_paged_sidecars();
             if let Some(indexer) = &mut self.indexer {
                 indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
             }
@@ -695,6 +742,19 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         }
         self.cache.context_length = *context_length;
         self.cache.rope_position = *rope_position;
+        if let Some(src) = k_mean
+            && let Some(buf) = self.kv.k_mean.as_mut()
+            && let Some(dst) = buf.cpu_bytes_mut()
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        self.k_mean_ready = *k_mean_ready;
+        if let Some(src) = bf16_sinks
+            && let Some(buf) = self.kv.bf16_sinks.as_mut()
+            && let Some(dst) = buf.cpu_bytes_mut()
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
         if let Some(indexer) = &mut self.indexer {
             indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
         }
@@ -745,6 +805,9 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         }
         self.cache.context_length = target_context_length;
         self.cache.rope_position = target_rope_position;
+        if target_context_length == 0 {
+            self.reset_paged_sidecars();
+        }
         let reclaimed = if unmap_freed_sparse {
             self.unmap_sparse_beyond(target_context_length)?
         } else {

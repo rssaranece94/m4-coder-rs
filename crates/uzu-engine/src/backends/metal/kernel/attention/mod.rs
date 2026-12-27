@@ -431,6 +431,86 @@ impl AttentionKernel for AttentionMetalKernel {
         Ok(())
     }
 
+    fn protect_paged_boundary_k8v4(
+        &mut self,
+        context: &MetalContext,
+    ) -> Result<(), MetalError> {
+        let Some((layout, paged)) = &self.paged else {
+            return Ok(());
+        };
+        if layout.format != KVQuantFormat::Nvfp4Wht {
+            return Ok(());
+        }
+        if std::env::var("UZU_KV_LAYOUT").as_deref() != Ok("paged_nvfp4") {
+            return Ok(());
+        }
+        if std::env::var("UZU_PAGED_NVFP4_BOUNDARY_K8V4").as_deref() == Ok("0") {
+            return Ok(());
+        }
+        let k8v4 = KVQuantFormat::AsymmetricWht {
+            k_bits: 8,
+            v_bits: 4,
+        };
+        let max_context = self.config.max_context_length.or(self.config.sliding_window_size).unwrap_or(4096);
+        let provisional = PageBlockedHeadMajorLayout::new(self.config.head_dim, self.config.num_kv_heads, 1, k8v4, None);
+        let max_pages = max_context
+            .saturating_add(ATTENTION_SUFFIX_CAPACITY)
+            .div_ceil(provisional.unified_page_offsets().tokens_per_page)
+            .max(1);
+        let new_layout =
+            PageBlockedHeadMajorLayout::new(self.config.head_dim, self.config.num_kv_heads, max_pages, k8v4, None);
+        let new_config = PagedAttentionConfig {
+            layout: new_layout,
+            num_q_heads: self.config.num_q_heads,
+            data_type: self.config.data_type,
+            is_causal: self.config.is_causal,
+            sliding_window_size: self.config.sliding_window_size,
+            scale: self.config.scale,
+            has_sinks: self.config.has_sinks,
+        };
+        let mut new_spec = paged.spec();
+        new_spec.has_bf16_sinks = false;
+        new_spec.has_k_mean = false;
+        let new_paged = paged::PagedAttentionMetal::new_with_prepare_spec(context, new_config, new_spec)?;
+        self.paged = Some((new_layout, new_paged));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_paged_k_mean_compute(
+        &self,
+        qkvg: impl BufferRef<Backend = Metal>,
+        k_mean: impl BufferMut<Backend = Metal>,
+        rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
+        rope_grid: Option<crate::backends::common::gpu_types::rope::RoPEGridParams>,
+        key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        norm_params: crate::backends::common::gpu_types::qkv_norm::QKVNormParams,
+        rope_dim: Option<u32>,
+        rope_scale: Option<f32>,
+        rope_position_offset: Option<u32>,
+        input_row_stride: u32,
+        suffix_length: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        if let Some((_, paged)) = &self.paged {
+            paged.encode_k_mean_compute(
+                qkvg,
+                k_mean,
+                rope_inverse_frequencies,
+                rope_grid,
+                key_norm_scales,
+                norm_params,
+                rope_dim,
+                rope_scale,
+                rope_position_offset,
+                input_row_stride,
+                suffix_length,
+                command_buffer,
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_paged(
         &self,

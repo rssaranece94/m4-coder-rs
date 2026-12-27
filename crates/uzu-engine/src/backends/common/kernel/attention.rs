@@ -44,6 +44,32 @@ pub trait AttentionKernel: Sized + Send + Sync {
         Ok(())
     }
 
+    fn protect_paged_boundary_k8v4(
+        &mut self,
+        _context: &<Self::Backend as Backend>::Context,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_paged_k_mean_compute(
+        &self,
+        _qkvg: impl BufferRef<Backend = Self::Backend>,
+        _k_mean: impl BufferMut<Backend = Self::Backend>,
+        _rope_inverse_frequencies: Option<impl BufferRef<Backend = Self::Backend>>,
+        _rope_grid: Option<RoPEGridParams>,
+        _key_norm_scales: Option<impl BufferRef<Backend = Self::Backend>>,
+        _norm_params: QKVNormParams,
+        _rope_dim: Option<u32>,
+        _rope_scale: Option<f32>,
+        _rope_position_offset: Option<u32>,
+        _input_row_stride: u32,
+        _suffix_length: u32,
+        _command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        Ok(())
+    }
+
     fn create_paged_kv_update(
         _context: &<Self::Backend as Backend>::Context,
         _layout: PageBlockedHeadMajorLayout,

@@ -496,12 +496,21 @@ impl<B: Backend> Transformer<B> {
         let residual_config = transformer_config.residual_config.clone();
 
         let num_layers = transformer_config.layer_configs.len() as u32;
+        let is_full_attn = |cfg: &crate::config::transformer_layer::TransformerLayerConfig| match &cfg.mixer.body_config {
+            crate::config::token_mixer::AnyTokenMixerConfig::AttentionConfig(a) => a.sliding_window_size.is_none(),
+            crate::config::token_mixer::AnyTokenMixerConfig::SparseAttentionConfig(s) => {
+                s.attention_config.sliding_window_size.is_none()
+            },
+            _ => false,
+        };
+        let first_full_attn = transformer_config.layer_configs.iter().position(is_full_attn).map(|i| i as u32);
+        let last_full_attn = transformer_config.layer_configs.iter().rposition(is_full_attn).map(|i| i as u32);
         let mut layers = Vec::with_capacity(num_layers as usize);
         let mut files = SharedFiles::default();
         for (layer_config, layer_index) in transformer_config.layer_configs.iter().zip(0u32..) {
             let layer_loader = parameter_tree.subtree(&format!("layers.{}", layer_index));
 
-            let layer = TransformerLayer::new(
+            let mut layer = TransformerLayer::new(
                 transformer_config.model_dim,
                 transformer_config.hidden_dim,
                 num_layers,
@@ -518,6 +527,10 @@ impl<B: Backend> Transformer<B> {
                 layer_index,
                 source,
             })?;
+
+            if Some(layer_index) == first_full_attn || Some(layer_index) == last_full_attn {
+                layer.mixer.protect_paged_boundary_k8v4(context).map_err(TransformerNewError::Backend)?;
+            }
 
             layers.push(layer);
         }

@@ -430,24 +430,54 @@ impl<B: Backend> Attention<B> {
                 None
             };
             let mut scratch_kv;
-            let (mut kv, cache) = match state {
+            let (mut kv, cache, mut k_mean_ready_ref) = match state {
                 Some(MaybeMut::Mut(state)) => {
                     let cache = state.cache();
-                    (MaybeMut::Mut(&mut state.kv), cache)
+                    (MaybeMut::Mut(&mut state.kv), cache, Some(&mut state.k_mean_ready))
                 },
-                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache()),
+                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache(), None),
                 None => {
                     assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
                     assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
                     scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), batch_dim.size(), command_buffer)
                         .map_err(AttentionEncodeError::Backend)?;
-                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity))
+                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity), None)
                 },
             };
 
             let trie = batch_dim.nodes();
             {
                 let command_buffer = &mut *command_buffer.debug_group("attention split-k");
+                // Strict prefix_len == 0 lock: compute k_mean once on initial linear prefill >= 64 tokens.
+                if let Some(layout) = self.kernel.paged_kv_layout()
+                    && layout.format.uses_k_mean()
+                    && cache.prefix_len() == 0
+                    && batch_dim.size() >= 64
+                    && trie.is_none()
+                    && let Some(ready) = k_mean_ready_ref.as_deref_mut()
+                    && !*ready
+                    && let MaybeMut::Mut(kv_mut) = &mut kv
+                    && let Some(k_mean_buf) = kv_mut.k_mean.as_mut()
+                {
+                    let rope = self.rope.as_ref().map(|rope| rope.arguments(batch_dim.kind(), cache));
+                    self.kernel
+                        .encode_paged_k_mean_compute(
+                            &qkvg,
+                            k_mean_buf,
+                            rope.as_ref().map(|rope| rope.inverse_frequencies),
+                            rope.as_ref().and_then(|rope| rope.grid),
+                            self.qkv_norm_scales[1].as_ref(),
+                            self.qkv_norm_params,
+                            rope.as_ref().map(|rope| rope.dim),
+                            rope.as_ref().map(|rope| rope.scale),
+                            rope.as_ref().map(|rope| rope.position_offset),
+                            self.projection_dim,
+                            batch_dim.size(),
+                            command_buffer,
+                        )
+                        .map_err(AttentionEncodeError::Backend)?;
+                    *ready = true;
+                }
                 self.prepare(
                     &qkvg,
                     self.projection_dim,
@@ -636,6 +666,13 @@ impl<B: Backend> Mixer<B> for Attention<B> {
 
     fn max_context_length(&self) -> Option<u32> {
         self.rope.as_ref().map(|rope| rope.max_sequence_length)
+    }
+
+    fn protect_paged_boundary_k8v4(
+        &mut self,
+        context: &B::Context,
+    ) -> Result<(), B::Error> {
+        self.kernel.protect_paged_boundary_k8v4(context)
     }
 
     fn create_empty_state(

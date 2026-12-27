@@ -1759,3 +1759,246 @@ fn paged_kv_prepare_v2_cpu_vs_gpu_parity_and_four_over_six() {
         }
     }
 }
+
+#[uzu_test]
+fn paged_kv_nvfp4_wht_qwen_outlier_stress_test() {
+    use crate::backends::{
+        common::kernel::kv_page_layout::{KVQuantFormat, PageBlockedHeadMajorLayout, PagedAttentionConfig},
+        metal::kernel::attention::paged::{PagedAttentionMetal, PagedPrepareSpec},
+    };
+
+    let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
+    let head_dim = 256u32;
+    let num_kv_heads = 2u32;
+    let num_q_heads = 4u32;
+    let prefix_len = 8_191u32;
+    let suffix_len = 1u32;
+    let total_tokens = prefix_len + suffix_len;
+    let stride = (num_q_heads + 2 * num_kv_heads) * head_dim;
+    let tpp = PageBlockedHeadMajorLayout::new(head_dim, num_kv_heads, 1, KVQuantFormat::Nvfp4Wht, None)
+        .unified_page_offsets()
+        .tokens_per_page;
+    let max_pages = total_tokens.div_ceil(tpp);
+
+    let mut rng = SmallRng::seed_from_u64(2026);
+    let mut qkv = vec![bf16::ZERO; (total_tokens * stride) as usize];
+    for t in 0..total_tokens {
+        for qh in 0..num_q_heads {
+            let base = (t * stride + qh * head_dim) as usize;
+            for c in 0..head_dim as usize {
+                // Queries align with sink tokens (realistic ~50% sink attention mass over 8K)
+                // and with the persistent outlier K channels.
+                let mut qv = rng.random_range(-0.3..0.3);
+                if c == 5 || c == 128 {
+                    qv += 6.0; // with sink K=12.0: 2 * 6 * 12 / 16 = +9.0 logit (~50% sink weight)
+                }
+                if matches!(c, 13 | 71 | 149 | 223) {
+                    qv += 1.2;
+                }
+                qkv[base + c] = bf16::from_f32(qv);
+            }
+        }
+        for kvh in 0..num_kv_heads {
+            let kb = (t * stride + (num_q_heads + kvh) * head_dim) as usize;
+            let vb = (t * stride + (num_q_heads + num_kv_heads + kvh) * head_dim) as usize;
+            for c in 0..head_dim as usize {
+                let mut kv_val = rng.random_range(-0.35..0.35);
+                let mut vv_val = rng.random_range(-0.35..0.35);
+                // Persistent 10x channel mean bias on 4 outlier channels of K.
+                if matches!(c, 13 | 71 | 149 | 223) {
+                    kv_val += 3.5;
+                }
+                // Dynamic 10x+ massive-activation spikes on attention sink tokens 0..4.
+                if t < 4 && (c == 5 || c == 128) {
+                    kv_val += 12.0;
+                    vv_val += 3.5;
+                }
+                if t % 512 == 0 && c == 64 {
+                    vv_val += 3.5;
+                }
+                qkv[kb + c] = bf16::from_f32(kv_val);
+                qkv[vb + c] = bf16::from_f32(vv_val);
+            }
+        }
+    }
+
+    // Exact FP32 reference for the decode query at t = prefix_len.
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let gqa = num_q_heads / num_kv_heads;
+    let mut fp32_ref = vec![0.0f32; (num_q_heads * head_dim) as usize];
+    for qh in 0..num_q_heads {
+        let kvh = qh / gqa;
+        let qb = (prefix_len * stride + qh * head_dim) as usize;
+        let qv: Vec<f32> = qkv[qb..qb + head_dim as usize].iter().map(|v| v.to_f32()).collect();
+        let mut scores = vec![0.0f32; total_tokens as usize];
+        for k in 0..total_tokens {
+            let kb = (k * stride + (num_q_heads + kvh) * head_dim) as usize;
+            let dot: f32 = qv.iter().zip(&qkv[kb..kb + head_dim as usize]).map(|(&a, b)| a * b.to_f32()).sum();
+            scores[k as usize] = dot * scale;
+        }
+        let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let ex: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+        let den: f32 = ex.iter().sum();
+        let ob = (qh * head_dim) as usize;
+        for (k, &w) in ex.iter().enumerate() {
+            let p = w / den;
+            let vb = k * stride as usize + ((num_q_heads + num_kv_heads + kvh) * head_dim) as usize;
+            for c in 0..head_dim as usize {
+                fp32_ref[ob + c] += p * qkv[vb + c].to_f32();
+            }
+        }
+    }
+
+    // Helper to run one mode across prefix (linear, chunked at 4096) + decode token.
+    let run_mode = |format: KVQuantFormat, use_k_mean: bool, use_bf16_sinks: bool| -> Vec<f32> {
+        let layout = PageBlockedHeadMajorLayout::new(head_dim, num_kv_heads, max_pages, format, None);
+        let config = PagedAttentionConfig {
+            layout,
+            num_q_heads,
+            data_type: DataType::BF16,
+            is_causal: true,
+            sliding_window_size: None,
+            scale: None,
+            has_sinks: false,
+        };
+        let spec = PagedPrepareSpec {
+            has_bf16_sinks: use_bf16_sinks,
+            has_k_mean: use_k_mean,
+            ..Default::default()
+        };
+        let attn = PagedAttentionMetal::new_with_prepare_spec(&metal, config, spec).unwrap();
+        let mut kv_pages = create_buffer::<Metal, u8>(&metal, layout.total_buffer_bytes());
+        let mut sinks_buf = use_bf16_sinks.then(|| create_buffer::<Metal, bf16>(&metal, layout.bf16_sink_buffer_bytes() / 2));
+        let mut k_mean_buf = use_k_mean.then(|| create_buffer::<Metal, f32>(&metal, layout.k_mean_buffer_bytes() / 4));
+        let mut q_buf = create_buffer::<Metal, bf16>(&metal, (num_q_heads * head_dim) as usize);
+
+        let p_buf = create_buffer_with_data::<Metal, bf16>(&metal, &qkv[..(prefix_len * stride) as usize]);
+        let s_buf = create_buffer_with_data::<Metal, bf16>(&metal, &qkv[(prefix_len * stride) as usize..]);
+        let mut q_dummy = create_buffer::<Metal, bf16>(&metal, (num_q_heads * prefix_len * head_dim) as usize);
+
+        let mut cmd = metal.create_command_buffer(None, None).unwrap();
+        if use_k_mean {
+            attn.encode_k_mean_compute(
+                &p_buf,
+                k_mean_buf.as_mut().unwrap(),
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                Default::default(),
+                None,
+                None,
+                None,
+                stride,
+                prefix_len,
+                &mut cmd,
+            );
+        }
+        attn.encode_prepare_v2(
+            &p_buf,
+            Some(&mut q_dummy),
+            Some(&mut kv_pages),
+            sinks_buf.as_mut(),
+            k_mean_buf.as_ref(),
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            Default::default(),
+            None,
+            None,
+            None,
+            0,
+            stride,
+            prefix_len,
+            true,
+            true,
+            &mut cmd,
+        );
+        attn.encode_prepare_v2(
+            &s_buf,
+            Some(&mut q_buf),
+            Some(&mut kv_pages),
+            sinks_buf.as_mut(),
+            k_mean_buf.as_ref(),
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            Default::default(),
+            None,
+            None,
+            None,
+            prefix_len,
+            stride,
+            suffix_len,
+            true,
+            true,
+            &mut cmd,
+        );
+        let out = attn
+            .encode(
+                &q_buf,
+                &kv_pages,
+                sinks_buf.as_ref(),
+                None::<(&<Metal as Backend>::GlobalGpuBuffer, u32)>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None,
+                prefix_len,
+                suffix_len,
+                Some(16),
+                &mut cmd,
+            )
+            .unwrap();
+        let mut rb = create_buffer::<Metal, bf16>(&metal, fp32_ref.len());
+        cmd.encode_copy(&out, &mut rb);
+        submit_command_buffer(cmd);
+
+        if use_k_mean {
+            let gpu_mean = buffer_to_vec::<Metal, f32>(&metal, k_mean_buf.as_ref().unwrap());
+            let mut cpu_mean = vec![0.0f32; (num_kv_heads * head_dim) as usize];
+            let count = (prefix_len - 4) as f32;
+            for kvh in 0..num_kv_heads {
+                for t in 4..prefix_len {
+                    let kb = (t * stride + (num_q_heads + kvh) * head_dim) as usize;
+                    for c in 0..head_dim as usize {
+                        cpu_mean[(kvh * head_dim) as usize + c] += qkv[kb + c].to_f32();
+                    }
+                }
+                for c in 0..head_dim as usize {
+                    cpu_mean[(kvh * head_dim) as usize + c] /= count;
+                }
+            }
+            let mean_cos = cosine_sim(&cpu_mean, &gpu_mean);
+            assert!(mean_cos > 0.99999, "PagedKMeanCompute CPU-vs-GPU cosine {mean_cos} <= 0.99999");
+        }
+
+        buffer_to_vec::<Metal, bf16>(&metal, &rb).iter().map(|v| v.to_f32()).collect()
+    };
+
+    let out_nvfp4 = run_mode(KVQuantFormat::Nvfp4, false, false);
+    let out_unsmoothed = run_mode(KVQuantFormat::Nvfp4Wht, false, false);
+    let out_full = run_mode(KVQuantFormat::Nvfp4Wht, true, true);
+
+    let err_nvfp4 = 1.0 - cosine_sim(&fp32_ref, &out_nvfp4);
+    let err_unsmoothed = 1.0 - cosine_sim(&fp32_ref, &out_unsmoothed);
+    let err_full = 1.0 - cosine_sim(&fp32_ref, &out_full);
+    eprintln!(
+        "8K outlier stress: err_nvfp4={err_nvfp4:.6} err_unsmoothed_wht={err_unsmoothed:.6} err_nvfp4_wht_full={err_full:.6} (ratio={:.2}x)",
+        err_nvfp4 / err_full.max(1e-9)
+    );
+    assert!(
+        err_full * 5.0 < err_nvfp4,
+        "expected Nvfp4Wht full cosine error ({err_full}) < err_nvfp4/5 ({})",
+        err_nvfp4 / 5.0
+    );
+    assert!(
+        err_full < err_unsmoothed,
+        "expected Nvfp4Wht full cosine error ({err_full}) < unsmoothed WHT ({err_unsmoothed})"
+    );
+}

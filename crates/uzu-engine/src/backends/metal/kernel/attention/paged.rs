@@ -19,8 +19,8 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             kernel::{
-                PagedAttentionGqaV2MetalKernel, PagedKVCacheUpdateV2MetalKernel, PagedKVPrepareV2MetalKernel,
-                PagedSplitKCombineV2MetalKernel,
+                PagedAttentionGqaV2MetalKernel, PagedKMeanComputeMetalKernel, PagedKVCacheUpdateV2MetalKernel,
+                PagedKVPrepareV2MetalKernel, PagedSplitKCombineV2MetalKernel,
             },
         },
     },
@@ -200,6 +200,69 @@ impl PagedKVPrepareV2Metal {
     }
 }
 
+/// Metal 4 wrapper for `PagedKMeanCompute` (per-head post-norm, post-RoPE key mean over tokens `[4..suffix)`).
+pub struct PagedKMeanComputeMetal {
+    config: PagedAttentionConfig,
+    kernel: PagedKMeanComputeMetalKernel,
+}
+
+impl PagedKMeanComputeMetal {
+    pub fn new(
+        context: &MetalContext,
+        config: PagedAttentionConfig,
+        rope_kind: RoPEKind,
+        has_key_norm_scales: bool,
+        has_rope_grid: bool,
+    ) -> Result<Self, MetalError> {
+        let kernel = PagedKMeanComputeMetalKernel::new(
+            context,
+            config.data_type,
+            config.layout.head_dim,
+            rope_kind,
+            config.layout.num_kv_heads,
+            has_key_norm_scales,
+            has_rope_grid,
+        )?;
+        Ok(Self {
+            config,
+            kernel,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &self,
+        qkvg: impl BufferRef<Backend = Metal>,
+        k_mean: impl BufferMut<Backend = Metal>,
+        rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
+        rope_grid: Option<RoPEGridParams>,
+        key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        norm_params: QKVNormParams,
+        rope_dim: Option<u32>,
+        rope_scale: Option<f32>,
+        rope_position_offset: Option<u32>,
+        input_row_stride: u32,
+        suffix_length: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) {
+        self.kernel.encode(
+            qkvg,
+            k_mean,
+            rope_inverse_frequencies,
+            rope_grid,
+            key_norm_scales,
+            norm_params,
+            self.config.num_q_heads,
+            rope_dim,
+            rope_scale,
+            rope_position_offset,
+            input_row_stride,
+            suffix_length,
+            command_buffer,
+        );
+    }
+}
+
 /// Metal 4.1 Unified-Page, GQA-Grouped, Fused-Epilogue wrapper (`paged_kv` v2).
 ///
 /// Pre-compiles and caches `prepare_linear`, `prepare_trie`, `prepare_kv_only`, optional
@@ -212,6 +275,8 @@ pub struct PagedAttentionMetal {
     prepare_trie: PagedKVPrepareV2Metal,
     prepare_kv_only: PagedKVPrepareV2Metal,
     prepare_mrope_grid: Option<PagedKVPrepareV2Metal>,
+    k_mean_linear: Option<PagedKMeanComputeMetal>,
+    k_mean_mrope_grid: Option<PagedKMeanComputeMetal>,
     kv_update: PagedKVCacheUpdateV2Metal,
     /// `[is_sparse * 2 + is_trie]` with `is_split = false`, fused sinks/WHT/gate.
     direct: [PagedAttentionGqaV2MetalKernel; 4],
@@ -241,7 +306,7 @@ impl PagedAttentionMetal {
     ) -> Result<Self, MetalError> {
         let kv_mode = metal_kv_mode(config.layout.format)?;
         let head_dim = config.layout.head_dim;
-        let (prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid) =
+        let (prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid, k_mean_linear, k_mean_mrope_grid) =
             Self::compile_prepare_kernels(context, config, spec)?;
         let kv_update = PagedKVCacheUpdateV2Metal::new(context, config.layout)?;
 
@@ -292,6 +357,8 @@ impl PagedAttentionMetal {
             prepare_trie,
             prepare_kv_only,
             prepare_mrope_grid,
+            k_mean_linear,
+            k_mean_mrope_grid,
             kv_update,
             direct,
             split,
@@ -309,6 +376,8 @@ impl PagedAttentionMetal {
             PagedKVPrepareV2Metal,
             PagedKVPrepareV2Metal,
             Option<PagedKVPrepareV2Metal>,
+            Option<PagedKMeanComputeMetal>,
+            Option<PagedKMeanComputeMetal>,
         ),
         MetalError,
     > {
@@ -382,7 +451,14 @@ impl PagedAttentionMetal {
                 )
             })
             .transpose()?;
-        Ok((prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid))
+        let k_mean_linear = spec
+            .has_k_mean
+            .then(|| PagedKMeanComputeMetal::new(context, config, linear_rope_kind, spec.has_key_norm_scales, false))
+            .transpose()?;
+        let k_mean_mrope_grid = (spec.has_k_mean && is_mrope)
+            .then(|| PagedKMeanComputeMetal::new(context, config, spec.rope_kind, spec.has_key_norm_scales, true))
+            .transpose()?;
+        Ok((prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid, k_mean_linear, k_mean_mrope_grid))
     }
 
     /// Re-specializes the cached prepare pipelines once at model load time with the layer's exact
@@ -403,14 +479,61 @@ impl PagedAttentionMetal {
         if spec == self.spec {
             return Ok(());
         }
-        let (prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid) =
+        let (prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid, k_mean_linear, k_mean_mrope_grid) =
             Self::compile_prepare_kernels(context, self.config, spec)?;
         self.spec = spec;
         self.prepare_linear = prepare_linear;
         self.prepare_trie = prepare_trie;
         self.prepare_kv_only = prepare_kv_only;
         self.prepare_mrope_grid = prepare_mrope_grid;
+        self.k_mean_linear = k_mean_linear;
+        self.k_mean_mrope_grid = k_mean_mrope_grid;
         Ok(())
+    }
+
+    /// Returns the specialization spec currently cached in this wrapper.
+    pub fn spec(&self) -> PagedPrepareSpec {
+        self.spec
+    }
+
+    /// Dispatches the cached `PagedKMeanCompute` kernel over tokens `[4..suffix_length)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_k_mean_compute(
+        &self,
+        qkvg: impl BufferRef<Backend = Metal>,
+        k_mean: impl BufferMut<Backend = Metal>,
+        rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
+        rope_grid: Option<RoPEGridParams>,
+        key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        norm_params: QKVNormParams,
+        rope_dim: Option<u32>,
+        rope_scale: Option<f32>,
+        rope_position_offset: Option<u32>,
+        input_row_stride: u32,
+        suffix_length: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) {
+        let kernel = if rope_grid.is_some() {
+            self.k_mean_mrope_grid.as_ref().expect("k_mean_mrope_grid missing for mRoPE K-mean compute")
+        } else if let Some(kernel) = self.k_mean_linear.as_ref() {
+            kernel
+        } else {
+            return;
+        };
+        kernel.encode(
+            qkvg,
+            k_mean,
+            rope_inverse_frequencies,
+            rope_grid,
+            key_norm_scales,
+            norm_params,
+            rope_dim,
+            rope_scale,
+            rope_position_offset,
+            input_row_stride,
+            suffix_length,
+            command_buffer,
+        );
     }
 
     /// Whether this layer's paged layout allocates and reads the BF16 sink sidecar.

@@ -1256,3 +1256,135 @@ KERNEL(PagedSplitKCombineV2)(
     output[out_base + v] = bfloat(out_v);
   }
 }
+
+// Computes per-head post-norm, post-RoPE channel means k_mean[kv_head, d] over the initial
+// linear prefill tokens [4..suffix_length), excluding leading sink tokens [0..4).
+template <typename ElementT, uint HEAD_DIM>
+VARIANTS(ElementT, bfloat, float)
+VARIANTS(HEAD_DIM, 128, 256)
+KERNEL(PagedKMeanCompute)(
+    const device ElementT* qkvg,
+    device float* k_mean,
+    const device float* rope_inverse_frequencies OPTIONAL(rope_kind != RoPEKind::None),
+    const constant uzu::rope::RoPEGridParams& rope_grid OPTIONAL(has_rope_grid),
+    const device float* key_norm_scales OPTIONAL(has_key_norm_scales),
+    const constant uzu::qkv_norm::QKVNormParams& norm_params,
+    const constant uint32_t& num_q_heads,
+    const constant uint32_t& rope_dim OPTIONAL(rope_kind != RoPEKind::None),
+    const constant float& rope_scale OPTIONAL(rope_kind != RoPEKind::None),
+    const constant uint32_t& rope_position_offset OPTIONAL(rope_kind != RoPEKind::None),
+    const constant uint32_t& input_row_stride,
+    const constant uint32_t& suffix_length,
+    const RoPEKind rope_kind SPECIALIZE,
+    const uint32_t num_kv_heads SPECIALIZE,
+    const bool has_key_norm_scales SPECIALIZE,
+    const bool has_rope_grid SPECIALIZE,
+    const uint32_t kv_head GROUPS(num_kv_heads),
+    const uint32_t lane THREADS(METAL_SIMD_SIZE)
+) {
+  constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
+  const ushort lane_index = ushort(lane);
+  const size_t mean_base = size_t(kv_head) * HEAD_DIM;
+
+  if (suffix_length <= BF16_SINK_COUNT) {
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      k_mean[mean_base + uint(v) * METAL_SIMD_SIZE + lane_index] = 0.0f;
+    }
+    return;
+  }
+
+  constexpr uint NORM_IDX = 1u; // key norm
+  const uint32_t norm_op = norm_params.op[NORM_IDX];
+  const bool norm_enabled = norm_op != uint32_t(uzu::qkv_norm::QKVL2Op::None);
+  const bool norm_full_layer = norm_params.full_layer[NORM_IDX] != 0u;
+  const float norm_scale_offset = norm_params.scale_offset[NORM_IDX];
+  const bool has_rope = rope_kind != RoPEKind::None;
+  const bool use_mrope =
+      has_rope_grid && (rope_kind == RoPEKind::ContiguousGrid || rope_kind == RoPEKind::InterleavedGrid);
+  const uint32_t head_idx = num_q_heads + kv_head;
+
+  float acc[VALUES_PER_LANE] = {};
+  for (uint32_t tok = BF16_SINK_COUNT; tok < suffix_length; ++tok) {
+    const device ElementT* head = qkvg + size_t(tok) * input_row_stride + size_t(head_idx) * HEAD_DIM;
+
+    float row_scale = 1.0f;
+    if (norm_enabled) {
+      float sum = 0.0f;
+      METAL_PRAGMA_UNROLL
+      for (uint base = lane * 4u; base < HEAD_DIM; base += METAL_SIMD_SIZE * 4u) {
+        METAL_PRAGMA_UNROLL
+        for (uint i = 0; i < 4; ++i) {
+          const float value = float(head[base + i]);
+          sum += value * value;
+        }
+      }
+      const float sum_sq = simd_sum(sum);
+      const float epsilon = norm_params.epsilon[NORM_IDX];
+      row_scale = norm_op == uint32_t(uzu::qkv_norm::QKVL2Op::Clip)
+                      ? min(1.0f, norm_params.clip_threshold[NORM_IDX] / (sqrt(sum_sq) + epsilon))
+                      : rsqrt(sum_sq / float(HEAD_DIM) + epsilon);
+    }
+
+    uint32_t rope_position = has_rope ? (rope_position_offset + tok) : 0u;
+    uint32_t grid_row = 0u;
+    uint32_t grid_column = 0u;
+    if (use_mrope) {
+      const uint3 coordinates = mrope_coordinates(rope_grid, rope_position_offset, tok);
+      rope_position = coordinates.x;
+      grid_column = coordinates.y;
+      grid_row = coordinates.z;
+    }
+
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      const uint32_t channel = uint32_t(v) * METAL_SIMD_SIZE + lane_index;
+      ElementT element = paged_prepare_norm(
+          head[channel],
+          channel,
+          row_scale,
+          key_norm_scales,
+          has_key_norm_scales,
+          norm_enabled,
+          norm_full_layer,
+          norm_scale_offset
+      );
+      if (has_rope && channel < rope_dim) {
+        const uint half_dim = rope_dim / 2u;
+        const uint paired_channel = channel < half_dim ? channel + half_dim : channel - half_dim;
+        const float paired = float(paged_prepare_norm(
+            head[paired_channel],
+            paired_channel,
+            row_scale,
+            key_norm_scales,
+            has_key_norm_scales,
+            norm_enabled,
+            norm_full_layer,
+            norm_scale_offset
+        ));
+        uint32_t pos = rope_position;
+        if (use_mrope) {
+          pos += mrope_axis_offset(
+              channel % half_dim,
+              half_dim,
+              grid_row,
+              grid_column,
+              rope_grid.height_pairs,
+              rope_grid.width_pairs,
+              rope_kind == RoPEKind::InterleavedGrid
+          );
+        }
+        element = ElementT(
+            rope_rotate(float(element), paired, rope_inverse_frequencies, rope_scale, pos, channel, rope_dim)
+        );
+      }
+      acc[v] += float(element);
+    }
+  }
+
+  const float inv_count = 1.0f / float(suffix_length - BF16_SINK_COUNT);
+  METAL_PRAGMA_UNROLL
+  for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+    k_mean[mean_base + uint(v) * METAL_SIMD_SIZE + lane_index] = acc[v] * inv_count;
+  }
+}
