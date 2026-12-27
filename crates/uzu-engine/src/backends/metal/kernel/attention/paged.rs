@@ -5,7 +5,7 @@ use crate::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding,
             gpu_types::{qkv_norm::QKVNormParams, rope::RoPEKind},
-            kernel::kv_page_layout::{KVQuantFormat, PagedAttentionConfig},
+            kernel::kv_page_layout::{KVQuantFormat, PagedAttentionConfig, QSA_BLOCK_TOKENS},
         },
         metal::{
             Metal,
@@ -178,14 +178,40 @@ impl PagedAttentionMetal {
         })
     }
 
-    /// Selects a Split-K partition count in `[16, 32]` to saturate Apple Silicon GPU cores.
+    /// Selects a Split-K partition count in `[1, 32]` scaled to both active rows and KV length.
+    ///
+    /// Short contexts and prefills whose query rows already saturate GPU cores stay in `1..=4`,
+    /// avoiding unnecessary FP32 partial scratch. Small decode batches scale up toward `32` as
+    /// `kv_len` grows enough to keep at least 128 keys per split.
     pub fn recommended_splits(
         gpu_core_count: u32,
         num_q_heads: u32,
         suffix_length: u32,
+        kv_len: u32,
     ) -> u32 {
-        let rows = (num_q_heads * suffix_length).max(1);
-        (gpu_core_count.max(1) * 4).div_ceil(rows).clamp(16, 32)
+        const MIN_KEYS_PER_SPLIT: u32 = 128;
+        const MAX_SPLITS: u32 = 32;
+        const TARGET_TG_PER_CORE: u32 = 4;
+        const LONG_KV_FILL_MULTIPLIER: u32 = 8;
+
+        let cores = gpu_core_count.max(1);
+        let rows = num_q_heads.saturating_mul(suffix_length).max(1);
+        let key_cap = kv_len.max(1).div_ceil(MIN_KEYS_PER_SPLIT).clamp(1, MAX_SPLITS);
+        let base_fill = cores.saturating_mul(TARGET_TG_PER_CORE).div_ceil(rows).clamp(1, MAX_SPLITS);
+
+        let desired = if suffix_length > 1 && rows >= cores {
+            base_fill.min(key_cap).min(4)
+        } else if rows < cores.saturating_mul(TARGET_TG_PER_CORE) {
+            let max_fill = cores
+                .saturating_mul(TARGET_TG_PER_CORE)
+                .saturating_mul(LONG_KV_FILL_MULTIPLIER)
+                .div_ceil(rows)
+                .clamp(1, MAX_SPLITS);
+            key_cap.min(max_fill)
+        } else {
+            base_fill.min(key_cap)
+        };
+        desired.clamp(1, MAX_SPLITS)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -270,9 +296,26 @@ impl PagedAttentionMetal {
         let layout = self.config.layout;
         let head_dim = layout.head_dim;
         let num_q_heads = self.config.num_q_heads;
+        let effective_kv_len = match &selected_blocks {
+            Some((_, blocks_per_query)) => blocks_per_query.saturating_mul(QSA_BLOCK_TOKENS),
+            None => {
+                let total = prefix_length.saturating_add(suffix_length);
+                self.config.sliding_window_size.map_or(total, |window| total.min(window))
+            },
+        };
+        let max_useful_splits = match &selected_blocks {
+            Some((_, blocks_per_query)) => (*blocks_per_query).max(1),
+            None => effective_kv_len.max(1),
+        };
         let splits = num_splits
             .unwrap_or_else(|| {
-                Self::recommended_splits(command_buffer.context().gpu_core_count, num_q_heads, suffix_length)
+                Self::recommended_splits(
+                    command_buffer.context().gpu_core_count,
+                    num_q_heads,
+                    suffix_length,
+                    effective_kv_len,
+                )
+                .min(max_useful_splits)
             })
             .max(1);
         let q_rows = num_q_heads * suffix_length;

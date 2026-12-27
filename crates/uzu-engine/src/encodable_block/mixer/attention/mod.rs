@@ -433,6 +433,11 @@ impl<B: Backend> Attention<B> {
             };
 
             let trie = batch_dim.nodes();
+            if self.kernel.paged_kv_layout().is_some() && trie.is_some() {
+                return Err(AttentionEncodeError::UnsupportedConfiguration(
+                    "paged KV layout does not support trie attention; unset UZU_KV_LAYOUT or set UZU_KV_LAYOUT=int8_wht",
+                ));
+            }
             {
                 let command_buffer = &mut *command_buffer.debug_group("attention split-k");
                 self.prepare(
@@ -512,6 +517,10 @@ impl<B: Backend> Attention<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), B::Error> {
         if let Some(layout) = self.kernel.paged_kv_layout() {
+            assert!(
+                trie.is_none(),
+                "paged KV prepare does not support trie RoPE positions; unset UZU_KV_LAYOUT or set UZU_KV_LAYOUT=int8_wht"
+            );
             let (k_pages, v_pages) = match kv {
                 MaybeMut::Mut(kv) => (Some(kv.k_codes.as_mut()), Some(kv.v_codes.as_mut())),
                 MaybeMut::Const(_) => (None, None),
@@ -553,7 +562,7 @@ impl<B: Backend> Attention<B> {
                 suffix_length,
                 command_buffer,
             )?;
-            let _ = (query_scales, trie);
+            let _ = query_scales;
             return Ok(());
         }
         assert_eq!(kv.layout, self.kernel.kv_layout(), "shared KV layout mismatch");

@@ -63,10 +63,117 @@ fn attention_selects_paged_kv_by_head_dimension() {
 
     let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
     let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, false).unwrap();
+    assert!(kernel.paged_kv_layout().is_none(), "unset UZU_KV_LAYOUT must default to non-paged int8_wht");
+    let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &config, false, "auto").unwrap();
     assert_eq!(kernel.paged_kv_layout().unwrap().format, KVQuantFormat::Int8Wht);
     config.head_dim = 256;
     let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, false).unwrap();
+    assert!(kernel.paged_kv_layout().is_none(), "unset UZU_KV_LAYOUT must default to non-paged int8_wht");
+    let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &config, false, "auto").unwrap();
     assert_eq!(kernel.paged_kv_layout().unwrap().format, KVQuantFormat::Nvfp4);
+}
+
+#[uzu_test]
+fn paged_recommended_splits_scales_with_kv_len_and_rows() {
+    use crate::backends::metal::kernel::attention::paged::PagedAttentionMetal;
+
+    // Apple M4 Pro: 20 GPU cores, 16 query heads.
+    let cores = 20;
+    let heads = 16;
+
+    // Short contexts stay in 1..=4 even for single-token decode.
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 0), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 64), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 128), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 256), 2);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 512), 4);
+
+    // Single-token decode scales up smoothly toward 32 on long contexts.
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 1024), 8);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 2048), 16);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 4096), 32);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 65_536), 32);
+
+    // Multi-token verify and prefill (rows >= cores) stay in 1..=4.
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 2, 4096), 3);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 4, 256), 2);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 4, 4096), 2);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 8, 4096), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 256, 256), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 256, 16_384), 1);
+
+    // Large head count saturates cores without splitting.
+    assert_eq!(PagedAttentionMetal::recommended_splits(cores, 128, 1, 4096), 1);
+}
+
+#[uzu_test]
+fn paged_attention_rejects_trie_input() {
+    use crate::backends::metal::error::MetalError;
+
+    let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
+    for head_dim in [128u32, 256] {
+        let config = AttentionKernelConfig {
+            head_dim,
+            num_groups: 2,
+            num_kv_heads: 2,
+            num_q_heads: 4,
+            max_context_length: Some(4096),
+            has_sinks: false,
+            gate_row_stride: None,
+            per_head_gate: false,
+            is_kv_cache_ring: false,
+            is_causal: true,
+            sliding_window_size: None,
+            scale: None,
+            data_type: DataType::BF16,
+            sparse_compression_ratio: None,
+        };
+        let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &config, false, "auto").unwrap();
+        let layout = kernel.paged_kv_layout().expect("auto enables paged KV");
+        let suffix = 4u32;
+        let trie_nodes: Vec<GpuTrieNode> = bytemuck::cast_slice::<[u32; 4], GpuTrieNode>(&[
+            [0, 3, 0, u32::MAX],
+            [1, 1, 1, 0],
+            [2, 3, 1, 0],
+            [3, 3, 2, 2],
+        ])
+        .to_vec();
+        let q = create_buffer::<Metal, bf16>(&metal, (config.num_q_heads * suffix * head_dim) as usize);
+        let q_scales = create_buffer::<Metal, bf16>(&metal, (config.num_q_heads * suffix) as usize);
+        let k_pages = create_buffer::<Metal, u8>(&metal, layout.total_buffer_bytes());
+        let v_pages = create_buffer::<Metal, u8>(&metal, layout.total_buffer_bytes());
+        let dummy_scales = create_buffer::<Metal, u8>(&metal, 1);
+        let trie = create_buffer_with_data::<Metal, u32>(&metal, bytemuck::cast_slice(&trie_nodes));
+        let mut command = metal.create_command_buffer(None, None).unwrap();
+        let result = kernel.encode(
+            AttentionInput {
+                query_codes: &q,
+                query_scales: &q_scales,
+                k_codes: &k_pages,
+                k_scales: &dummy_scales,
+                v_codes: &v_pages,
+                v_scales: &dummy_scales,
+            },
+            AttentionArguments {
+                suffix_length: suffix,
+                trie: Some(&trie),
+                key_blocks: None::<KeyBlocks<&<Metal as Backend>::GlobalGpuBuffer>>,
+                sinks: None,
+                cache: KVCacheState::new(0, None),
+                gate: None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            },
+            &mut command,
+        );
+        assert!(
+            matches!(result, Err(MetalError::InvalidArgument(_))),
+            "expected InvalidArgument for paged head_dim={head_dim} with trie, got {}",
+            if result.is_ok() {
+                "Ok"
+            } else {
+                "unexpected Err"
+            }
+        );
+    }
 }
 
 const COMPRESSION_RATIO: usize = 4;

@@ -400,3 +400,122 @@ fn live_paged_ane_import_packs_sliding_and_sliced_full_attention() {
         let _ = fs::remove_file(&fixture.weights_path);
     }
 }
+
+#[uzu_test]
+fn live_paged_rejects_branching_trie() {
+    use crate::backends::common::gpu_types::trie::TrieNode as GpuTrieNode;
+
+    let context = create_context::<Metal>();
+    for (head_dim, selection, qsa, window) in [(128, "auto", false, Some(256)), (256, "paged", true, None)] {
+        let fixture = make_fixture(&context, head_dim, selection, qsa, window);
+        let mut state = AttentionState::create_empty(&fixture.attention, Some(8192), &context).unwrap();
+        let rows = 4u32;
+        state.prepare(0, rows).unwrap();
+        let input = synthetic_input(rows, fixture.model_dim, 9.0);
+        let trie_nodes: Vec<GpuTrieNode> = bytemuck::cast_slice::<[u32; 4], GpuTrieNode>(&[
+            [0, 3, 0, u32::MAX],
+            [1, 1, 1, 0],
+            [2, 3, 1, 0],
+            [3, 3, 2, 2],
+        ])
+        .to_vec();
+        let mut command = context.create_command_buffer(None, None).unwrap();
+        let mut input_scratch =
+            command.allocate_scratch(size_for_shape(&[rows, fixture.model_dim], DataType::BF16)).unwrap();
+        let input_const = command.allocate_constant_from_slice(&input).unwrap();
+        command.encode_copy(&input_const, &mut input_scratch);
+        let trie_buf = crate::tests::helpers::create_buffer_with_data::<Metal, u32>(
+            &context,
+            bytemuck::cast_slice(&trie_nodes),
+        );
+        let batch = BatchTopology::trie(trie_buf, rows, false);
+        let result = fixture.attention.encode(
+            SublayerInput::Single(input_scratch),
+            &batch,
+            Some(MaybeMut::Mut(&mut state as &mut dyn MixerState<Metal>)),
+            &mut command,
+        );
+        assert!(
+            matches!(result, Err(MixerEncodeError::Attention(AttentionEncodeError::UnsupportedConfiguration(_)))),
+            "expected UnsupportedConfiguration for paged head_dim={head_dim} selection={selection} with trie"
+        );
+        assert_eq!(state.cache().prefix_len(), 0, "rejected trie must not advance cache");
+        let _ = fs::remove_file(&fixture.weights_path);
+    }
+}
+
+#[uzu_test]
+fn live_paged_swa_matches_non_paged_past_window() {
+    let context = create_context::<Metal>();
+    let window = Some(256u32);
+    for selection in ["auto", "paged"] {
+        let paged = make_fixture(&context, 128, selection, false, window);
+        let legacy = make_fixture(&context, 128, "int8_wht", false, window);
+        let model_dim = paged.model_dim;
+
+        // Scenario A: fill 256 tokens, then step past the 256-token window across multiple chunk sizes.
+        let mut paged_state = AttentionState::create_empty(&paged.attention, Some(8192), &context).unwrap();
+        let mut legacy_state = AttentionState::create_empty(&legacy.attention, Some(8192), &context).unwrap();
+        assert!(
+            paged_state.cache().ring_params().is_none(),
+            "paged SWA tracks linear positions (ring_capacity=None in KVCacheState)"
+        );
+        assert_eq!(paged_state.kv.sliding_window_size, window);
+        assert!(legacy_state.cache().ring_params().is_some());
+
+        let mut total = 0u32;
+        for (step, rows) in [256u32, 16, 40, 1, 7].into_iter().enumerate() {
+            let input = synthetic_input(rows, model_dim, total as f32 * 0.31 + step as f32);
+            let paged_out = run_live_step(&context, &paged.attention, &mut paged_state, &input, rows);
+            let legacy_out = run_live_step(&context, &legacy.attention, &mut legacy_state, &input, rows);
+            total += rows;
+            assert_eq!(paged_state.cache().prefix_len(), total);
+            assert_eq!(legacy_state.cache().prefix_len(), total.min(256));
+            compare_outputs(&format!("swa selection={selection} step={step} total={total} rows={rows}"), &paged_out, &legacy_out);
+        }
+
+        // Scenario B: single chunk straddling the 256-token boundary (200 + 100 + 8 = 308).
+        let mut paged_wrap = AttentionState::create_empty(&paged.attention, Some(8192), &context).unwrap();
+        let mut legacy_wrap = AttentionState::create_empty(&legacy.attention, Some(8192), &context).unwrap();
+        let chunk0 = synthetic_input(200, model_dim, 11.0);
+        let chunk1 = synthetic_input(100, model_dim, 211.0);
+        let chunk2 = synthetic_input(8, model_dim, 311.0);
+        for (label, chunk, rows) in [("chunk0", &chunk0, 200u32), ("chunk1", &chunk1, 100), ("chunk2", &chunk2, 8)] {
+            let paged_out = run_live_step(&context, &paged.attention, &mut paged_wrap, chunk, rows);
+            let legacy_out = run_live_step(&context, &legacy.attention, &mut legacy_wrap, chunk, rows);
+            compare_outputs(&format!("swa wrap selection={selection} {label}"), &paged_out, &legacy_out);
+        }
+
+        // Scenario C: exact boundary eviction at window=256. Mutating token 0 must affect
+        // position 255 (window [0, 255]) and must leave positions 256..260 (window >= [1, 256]) bitwise identical.
+        let mut base_state = AttentionState::create_empty(&paged.attention, Some(8192), &context).unwrap();
+        let mut mut_state = AttentionState::create_empty(&paged.attention, Some(8192), &context).unwrap();
+        let prefix_200 = synthetic_input(200, model_dim, 41.0);
+        let mut prefix_mut = prefix_200.clone();
+        for val in &mut prefix_mut[..model_dim as usize] {
+            *val = bf16::from_f32(-val.to_f32() * 3.0 + 1.5);
+        }
+        let suffix_60 = synthetic_input(60, model_dim, 241.0);
+        let _ = run_live_step(&context, &paged.attention, &mut base_state, &prefix_200, 200);
+        let _ = run_live_step(&context, &paged.attention, &mut mut_state, &prefix_mut, 200);
+        let base_out = run_live_step(&context, &paged.attention, &mut base_state, &suffix_60, 60);
+        let mut_out = run_live_step(&context, &paged.attention, &mut mut_state, &suffix_60, 60);
+
+        let dim = model_dim as usize;
+        let pos_255 = 55 * dim..56 * dim;
+        let pos_256_to_259 = 56 * dim..60 * dim;
+        assert_ne!(
+            &base_out[pos_255.clone()],
+            &mut_out[pos_255],
+            "token 0 is inside position 255's window [0, 255] for selection={selection}"
+        );
+        assert_eq!(
+            &base_out[pos_256_to_259.clone()],
+            &mut_out[pos_256_to_259],
+            "token 0 must be evicted for positions 256..260 for selection={selection}"
+        );
+
+        let _ = fs::remove_file(&paged.weights_path);
+        let _ = fs::remove_file(&legacy.weights_path);
+    }
+}

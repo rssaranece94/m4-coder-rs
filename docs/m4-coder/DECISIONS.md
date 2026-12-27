@@ -457,3 +457,35 @@
   - `crates/legacy/uzu/src/registry/local/mod.rs`.
   - `crates/legacy/cli/src/server/compactor.rs`.
 - **Rollback:** revert the commits; the registry then maps LFM3 back to `lfm2.5-instruct`.
+
+## ADR-025: Paged KV Safe Default, Trie Guard Boundary, Split-K Scaling, and SWA Ring Check
+
+- **Date:** 2026-12-27
+- **Status:** Accepted (branch `fix/p0-paged-kv-trie-and-splits`)
+- **Context:** Audit of the paged KV path found three P0 issues:
+  1. `UZU_KV_LAYOUT` defaulted to `"auto"`, activating `PageBlockedHeadMajorLayout` (`Nvfp4` for `head_dim == 256`, `Int8Wht` for `head_dim == 128` with `max_context_length.is_some()`). In `encodable_block/mixer/attention/mod.rs::prepare()`, `trie` was discarded (`let _ = (query_scales, trie);`), and `AttentionMetalKernel::encode()` short-circuited into `paged.encode` / `paged.encode_gated` without `trie`, silently breaking branching speculative tree verification (DFlash2 / Weaver).
+  2. `PagedAttentionMetal::recommended_splits` hard-clamped to `clamp(16, 32)` without considering `kv_len`, allocating 16–32× unnecessary FP32 partial scratch and launching 16–32× redundant Split-K threadgroups on short contexts and large prefills.
+  3. `AttentionState::create_empty` forces `KVCacheState::ring_capacity = None` when `paged_layout.is_some()`, which had not been tested past LFM3's 256-token sliding window.
+- **Hardware Confirmation (AC + `iogpu.wired_limit_mb=43008`, user-reported):** `UZU_KV_LAYOUT=auto` (`paged_kv`) vs. `int8_wht`:
+  - `+1,536 MiB` more wired memory.
+  - Diverged on greedy trajectory (`15/7` vs. `85/44`).
+  - `+6.95 ms/pass` slower greedy decode (`48.05` vs. `41.10 ms/pass`) and `+5.04 ms/pass` slower Hermes (`33.6` vs. `39.3 tok/s`).
+- **Decision:**
+  1. **Default `UZU_KV_LAYOUT` to `"int8_wht"`** when unset; keep `"auto"` and `"paged"` explicitly selectable via `UZU_KV_LAYOUT`.
+  2. **Fail fast on any `trie` when paged KV is active:**
+     - `Attention::attend` returns `Err(AttentionEncodeError::UnsupportedConfiguration(...))` before calling `prepare_paged` (so KV pages are never mutated).
+     - `Attention::prepare` asserts `trie.is_none()` in the paged branch.
+     - `AttentionMetalKernel::encode` returns `Err(MetalError::InvalidArgument(...))` when `self.paged.is_some() && trie.is_some()`.
+     - Runtime fallback to the legacy attention kernel is intentionally *not* used because live KV pages are already packed in `PageBlockedHeadMajorLayout` with 1-byte dummy scale buffers.
+  3. **Flat linear chains vs. branching tries boundary:** `paged_kv.metal` cannot safely accept *any* `trie` today without shader and trait changes:
+     - *Branching tries (`is_flat == false`):* `PagedKVPrepare` lacks `trie` and applies linear RoPE `rope_position_offset + token_idx` instead of `trie[i].height`; `PagedSplitKAttention` lacks `trie` and leaks sibling/cousin branches under linear causal masking; `AttentionState::encode_accept` invokes legacy `kv_cache_update.metal` on paged buffers (and 1-byte dummy scale buffers) for non-contiguous accepts.
+     - *Flat linear chains (`is_flat == true`):* active chain rows `0..chain` have `height == row` and linear causal visibility, *but* padding rows (`chain..batch_size`, `trie_start == u32::MAX`, `height == 0`) receive linear RoPE positions; QSA sparse layers pass draft-completed `block_id`s offset by `contiguous_blocks = prefix_length / 4` backed by `block_token_rows`, whereas `paged_kv.metal` multiplies `block_id * 4` directly and ignores `block_token_rows`; and `AttentionArguments` only passes a GPU `trie` buffer (not `is_flat`), so `AttentionMetalKernel::encode` cannot distinguish flat chains from branching tries without changing the shared `AttentionKernel` trait.
+  4. **Scale `recommended_splits(gpu_core_count, num_q_heads, suffix_length, kv_len)` in `1..=32`:**
+     - Uses `MIN_KEYS_PER_SPLIT = 128`, `TARGET_TG_PER_CORE = 4`, `LONG_KV_FILL_MULTIPLIER = 8`, `MAX_SPLITS = 32`.
+     - When `suffix_length > 1 && rows >= cores`, caps splits to `1..=4` (e.g., `suffix=256` prefills → `1`, `suffix=4` with 16 heads on 20 cores → `2`).
+     - When `rows < cores * 4` (decode / small batch), scales smoothly with `kv_len.div_ceil(128)` (`kv=64/128 → 1`, `256 → 2`, `512 → 4`, `1024 → 8`, `2048 → 16`, `>=4096 → 32`).
+     - `encode_inner` passes `effective_kv_len` (window-clamped for dense SWA, `blocks_per_query * QSA_BLOCK_TOKENS` with splits capped at `blocks_per_query.max(1)` for sparse QSA).
+     - `paged_kv.metal` is left untouched for this P0 fix: `PagedSplitKAttention` writes unnormalized FP32 partials and relies on `PagedSplitKCombine` for normalization, `sinks`, inverse WHT + sign rotation (`KV_MODE != 0`), and `f32 -> bf16` output conversion. Adding a `direct_output` specialization to skip `PagedSplitKCombine` when `splits == 1` is deferred to avoid doubling shader variants in a P0 correctness fix.
+  5. **LFM3 SWA `ring_capacity = None` confirmed required:** `PagedKVPrepare` writes linearly to `abs_tok = cache.prefix_len() + token_idx`; setting `KVCacheState::ring_capacity = Some(256)` would clamp `prefix_len()` at 256 and overwrite slot 256. `PagedSplitKAttention` enforces the window via `self.config.sliding_window_size` (`Some(256)`). Verified past 256 tokens (both `"auto"`/`Int8Wht` and `"paged"`/`K8V4`) against non-paged ring SWA, including exact eviction at position 255 vs 256..259 (`live_paged_swa_matches_non_paged_past_window`).
+     - *Known lifecycle caveat:* `unmap_sparse_beyond` uses `self.kv.sliding_window_size` (`Some(256)`). If `rewind_kv(..., unmap_freed_sparse = true)` unmaps earlier pages and a later `restore_cpu` / `rewind_kv` jumps back into those unmapped pages, `cache.ring_capacity == None` will not trigger the ring-overwrite assertion.
+- **Rollback:** set `UZU_KV_LAYOUT=auto` to re-enable paged KV selection, or revert the commits on `fix/p0-paged-kv-trie-and-splits`.

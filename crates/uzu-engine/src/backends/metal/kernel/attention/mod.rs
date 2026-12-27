@@ -98,7 +98,7 @@ impl AttentionMetalKernel {
         config: &AttentionKernelConfig,
         use_mxu: bool,
     ) -> Result<Self, MetalError> {
-        let selection = std::env::var("UZU_KV_LAYOUT").unwrap_or_else(|_| "auto".into());
+        let selection = std::env::var("UZU_KV_LAYOUT").unwrap_or_else(|_| "int8_wht".into());
         Self::new_with_kv_layout_selection(context, config, use_mxu, &selection)
     }
 
@@ -408,6 +408,11 @@ impl AttentionKernel for AttentionMetalKernel {
         let kv_length = prefix_len + suffix_length;
 
         if let Some((_, paged)) = &self.paged {
+            if trie.is_some() {
+                return Err(MetalError::InvalidArgument(
+                    "paged KV attention does not support trie RoPE or ancestor masks; unset UZU_KV_LAYOUT or set UZU_KV_LAYOUT=int8_wht".into(),
+                ));
+            }
             let selected_blocks = key_blocks.map(|blocks| (blocks.query_blocks, blocks.blocks_per_query));
             if let Some(gate) = gate {
                 return paged.encode_gated(
