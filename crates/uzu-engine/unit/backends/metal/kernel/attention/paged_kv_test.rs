@@ -1072,7 +1072,7 @@ fn real_weights_paged_v2_prefill_and_needles() {
             sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: None,
             grammar: None,
-            max_thinking_tokens: if target == "prefill" { Some(0) } else { Some(4) },
+            max_thinking_tokens: if target.starts_with("lfm3") { None } else { Some(0) },
             anchor_c0_tokens: None,
         };
 

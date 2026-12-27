@@ -19,7 +19,8 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             kernel::{
-                PagedAttentionDecodeV2MetalKernel, PagedAttentionPrefillV2MetalKernel, PagedKMeanComputeMetalKernel,
+                PagedAttentionDecodeV2MetalKernel, PagedAttentionPrefillV2MetalKernel,
+                PagedAttentionSparsePrefillV2MetalKernel, PagedKMeanComputeMetalKernel,
                 PagedKVCacheUpdateV2MetalKernel, PagedKVPrepareV2MetalKernel, PagedSplitKCombineV2MetalKernel,
             },
         },
@@ -290,6 +291,10 @@ pub struct PagedAttentionMetal {
     prefill_direct: [PagedAttentionPrefillV2MetalKernel; 2],
     /// Q-tiled Flash prefill/deep-verify `[is_trie]`, split (`is_split`).
     prefill_split: [PagedAttentionPrefillV2MetalKernel; 2],
+    /// Sparse QSA MMA prefill/deep-verify `[is_trie]`, direct (`!is_split`).
+    sparse_prefill_direct: [PagedAttentionSparsePrefillV2MetalKernel; 2],
+    /// Sparse QSA MMA prefill/deep-verify `[is_trie]`, split (`is_split`).
+    sparse_prefill_split: [PagedAttentionSparsePrefillV2MetalKernel; 2],
     /// `[is_trie]`, reducing BF16 partials in FP32 with fused sinks/WHT/gate.
     combine: [PagedSplitKCombineV2MetalKernel; 2],
 }
@@ -374,6 +379,22 @@ impl PagedAttentionMetal {
         };
         let prefill_direct = [make_prefill(false, false)?, make_prefill(true, false)?];
         let prefill_split = [make_prefill(false, true)?, make_prefill(true, true)?];
+        let make_sparse_prefill = |is_trie: bool, is_split: bool| {
+            PagedAttentionSparsePrefillV2MetalKernel::new(
+                context,
+                head_dim,
+                kv_mode,
+                config.is_causal,
+                is_trie,
+                is_split,
+                !is_split && spec.has_gate,
+                !is_split && spec.has_gate && spec.per_head_gate,
+                !is_split && config.has_sinks,
+                spec.has_bf16_sinks,
+            )
+        };
+        let sparse_prefill_direct = [make_sparse_prefill(false, false)?, make_sparse_prefill(true, false)?];
+        let sparse_prefill_split = [make_sparse_prefill(false, true)?, make_sparse_prefill(true, true)?];
         let make_combine = |is_trie: bool| {
             PagedSplitKCombineV2MetalKernel::new(
                 context,
@@ -403,6 +424,8 @@ impl PagedAttentionMetal {
             decode_q2_split,
             prefill_direct,
             prefill_split,
+            sparse_prefill_direct,
+            sparse_prefill_split,
             combine,
         })
     }
@@ -741,6 +764,7 @@ impl PagedAttentionMetal {
         let is_sparse = selected_blocks.is_some();
         let is_trie = trie.is_some();
         let use_prefill = !is_sparse && suffix_length >= 16;
+        let use_sparse_prefill = is_sparse && suffix_length >= 16 && gqa_factor <= 8;
         let q_per_sg = if gqa_factor <= 4 && (is_sparse || suffix_length == 1) {
             1u32
         } else {
@@ -748,6 +772,8 @@ impl PagedAttentionMetal {
         };
         let rows_per_tg = if use_prefill {
             if head_dim == 128 { 64u32 } else { 32u32 }
+        } else if use_sparse_prefill {
+            8u32
         } else {
             4 * q_per_sg
         };
@@ -764,6 +790,7 @@ impl PagedAttentionMetal {
             None => prefix_length.saturating_add(suffix_length),
         };
         let max_useful_splits = match &selected_blocks {
+            Some((_, blocks_per_query)) if use_sparse_prefill => effective_kv_len.div_ceil(16).max(1),
             Some((_, blocks_per_query)) => blocks_per_query.saturating_add(1).max(1),
             None if use_prefill => effective_kv_len.div_ceil(32).max(1),
             None => effective_kv_len.max(1),
@@ -773,6 +800,13 @@ impl PagedAttentionMetal {
                 let cores = command_buffer.context().gpu_core_count;
                 let auto = if use_prefill {
                     Self::recommended_prefill_splits_v2(cores, num_kv_heads, q_tiles_per_kv, effective_kv_len)
+                } else if use_sparse_prefill {
+                    let base_tgs = num_kv_heads.saturating_mul(suffix_length).max(1);
+                    if base_tgs >= cores.saturating_mul(4) || effective_kv_len <= 128 {
+                        1
+                    } else {
+                        cores.saturating_mul(4).div_ceil(base_tgs).min(effective_kv_len.div_ceil(64)).clamp(1, 32)
+                    }
                 } else {
                     Self::recommended_splits_v2(
                         cores,
@@ -816,6 +850,33 @@ impl PagedAttentionMetal {
                     suffix_length,
                     prefix_length,
                     q_tiles_per_kv,
+                    1,
+                    attn_scale,
+                    gate_row_stride,
+                    command_buffer,
+                );
+            } else if use_sparse_prefill {
+                let (b_buf, bpq) = match (blocks_buf, blocks_per_query) {
+                    (Some(b), Some(p)) => (b, p),
+                    _ => unreachable!("use_sparse_prefill requires selected_blocks"),
+                };
+                self.sparse_prefill_direct[usize::from(is_trie)].encode(
+                    q_prepared,
+                    kv_pages,
+                    bf16_sinks,
+                    b_buf,
+                    trie,
+                    gate,
+                    sinks,
+                    &mut output,
+                    None::<&mut <Metal as Backend>::ScratchBuffer>,
+                    None::<&mut <Metal as Backend>::ScratchBuffer>,
+                    meta,
+                    num_q_heads,
+                    num_kv_heads,
+                    suffix_length,
+                    prefix_length,
+                    bpq,
                     1,
                     attn_scale,
                     gate_row_stride,
@@ -879,6 +940,33 @@ impl PagedAttentionMetal {
                 suffix_length,
                 prefix_length,
                 q_tiles_per_kv,
+                splits,
+                attn_scale,
+                None,
+                command_buffer,
+            );
+        } else if use_sparse_prefill {
+            let (b_buf, bpq) = match (blocks_buf, blocks_per_query) {
+                (Some(b), Some(p)) => (b, p),
+                _ => unreachable!("use_sparse_prefill requires selected_blocks"),
+            };
+            self.sparse_prefill_split[usize::from(is_trie)].encode(
+                q_prepared,
+                kv_pages,
+                bf16_sinks,
+                b_buf,
+                trie,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                &mut partial_out,
+                Some(&mut partial_maxs),
+                Some(&mut partial_sums),
+                meta,
+                num_q_heads,
+                num_kv_heads,
+                suffix_length,
+                prefix_length,
+                bpq,
                 splits,
                 attn_scale,
                 None,

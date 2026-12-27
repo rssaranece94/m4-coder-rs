@@ -429,7 +429,7 @@ METAL_FUNC void load_v_vec_sg(
 }
 
 // Preload raw V codes for a 16-element chunk into registers to overlap DRAM latency with Q@K^T.
-template <uint HEAD_DIM, uint KV_MODE>
+template <uint HEAD_DIM, uint KV_MODE, uint THREADS_COUNT = 256u, uint BK = 32u>
 METAL_FUNC void preload_paged_v_chunks(
     const device uchar* kv_pages,
     uint kv_head,
@@ -438,17 +438,17 @@ METAL_FUNC void preload_paged_v_chunks(
     const threadgroup uint* chunk_toks,
     const threadgroup uint* chunk_page_tip,
     uint tid,
-    thread uint4 (&v_raw)[HEAD_DIM / 128u]
+    thread uint4 (&v_raw)[(BK * (HEAD_DIM / 16u)) / THREADS_COUNT]
 ) {
   constexpr uint CHUNKS_PER_ROW = HEAD_DIM / 16u;
-  constexpr uint V_PER_THREAD = HEAD_DIM / 128u;
+  constexpr uint V_PER_THREAD = (BK * CHUNKS_PER_ROW) / THREADS_COUNT;
   const size_t head_page_base = size_t(kv_head) * size_t(meta.max_pages_per_head);
   const size_t code_off = size_t(meta.v_code_off);
   const size_t code_bt = size_t(meta.v_code_bytes_tok);
 
   METAL_PRAGMA_UNROLL
   for (uint i = 0; i < V_PER_THREAD; ++i) {
-    const uint c = tid + i * 256u;
+    const uint c = tid + i * THREADS_COUNT;
     const uint k_in_blk = c / CHUNKS_PER_ROW;
     const uint ch_grp = c % CHUNKS_PER_ROW;
     const uint abs_tok = chunk_toks[k_in_blk];
@@ -472,9 +472,9 @@ METAL_FUNC void preload_paged_v_chunks(
   }
 }
 
-// Helper: stage 16-element chunks of a BK=32 paged K or V tile into threadgroup half tile [BK, HEAD_DIM+8].
+// Helper: stage 16-element chunks of a BK paged K or V tile into threadgroup half tile [BK, HEAD_DIM+8].
 // When IS_VALUE && KV_MODE != 2, consumes preloaded `v_raw` words instead of issuing DRAM loads.
-template <uint HEAD_DIM, uint KV_MODE, bool IS_VALUE>
+template <uint HEAD_DIM, uint KV_MODE, bool IS_VALUE, uint THREADS_COUNT = 256u, uint BK = 32u>
 METAL_FUNC void stage_paged_tile(
     const device uchar* kv_pages,
     const device bfloat* bf16_sinks,
@@ -485,13 +485,13 @@ METAL_FUNC void stage_paged_tile(
     const threadgroup uint* chunk_page_tip,
     const threadgroup float* chunk_v_scales,
     const threadgroup float* chunk_v_zeros,
-    const thread uint4 (&v_raw)[HEAD_DIM / 128u],
+    const thread uint4 (&v_raw)[(BK * (HEAD_DIM / 16u)) / THREADS_COUNT],
     threadgroup half* kv_tile,
     uint tid
 ) {
   constexpr uint ROW_STRIDE = HEAD_DIM + 8u;
   constexpr uint CHUNKS_PER_ROW = HEAD_DIM / 16u;
-  constexpr uint V_PER_THREAD = HEAD_DIM / 128u;
+  constexpr uint V_PER_THREAD = (BK * CHUNKS_PER_ROW) / THREADS_COUNT;
   const size_t head_page_base = size_t(kv_head) * size_t(meta.max_pages_per_head);
   const size_t code_off = IS_VALUE ? size_t(meta.v_code_off) : size_t(meta.k_code_off);
   const size_t scale_off = IS_VALUE ? size_t(meta.v_scale_off) : size_t(meta.k_scale_off);
@@ -500,7 +500,7 @@ METAL_FUNC void stage_paged_tile(
 
   METAL_PRAGMA_UNROLL
   for (uint i = 0; i < V_PER_THREAD; ++i) {
-    const uint c = tid + i * 256u;
+    const uint c = tid + i * THREADS_COUNT;
     const uint k_in_blk = c / CHUNKS_PER_ROW;
     const uint ch_grp = c % CHUNKS_PER_ROW;
     const uint ch = ch_grp * 16u;
@@ -1252,6 +1252,153 @@ KERNEL(PagedAttentionDecodeV2)(
     }
   };
 
+  // Parallel 8-key-row x 4-keys/lane tile matching vector.metal (CHANNEL_LANES=4, 2 shuffles vs 160).
+  // Used on full 32-key dense prefix tiles (zero barriers, zero TG SRAM, full DRAM coalescing).
+  const auto attend_tile_32_par = [&](
+      const device uchar* k_codes_base,
+      const device uchar* v_codes_base,
+      const device uchar* k_scales_base,
+      const device uchar* v_scales_base,
+      uint abs_base,
+      uint tip_base
+  ) {
+    constexpr uint CHANNEL_LANES = 4u;
+    constexpr uint KEY_ROWS = 8u;
+    constexpr uint KEYS_PER_LANE = 4u;
+    const uint key_row = lane / CHANNEL_LANES;
+    const uint ch_grp = lane % CHANNEL_LANES;
+    const size_t kc_bt = size_t(meta.k_code_bytes_tok);
+    const size_t ks_bt = size_t(meta.k_scale_bytes_tok);
+
+    float4 scores[Q_PER_SG] = {};
+    if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+      METAL_PRAGMA_UNROLL
+      for (uint f = 0; f < HEAD_DIM / 16u; ++f) {
+        const uint ch_f = f * 16u + ch_grp * 4u;
+        float4 qv[Q_PER_SG];
+        METAL_PRAGMA_UNROLL
+        for (uint r = 0; r < Q_PER_SG; ++r) {
+          if (active_r[r]) {
+            const size_t qb = (size_t(q_head_r[r]) * suffix_length + q_tok_r[r]) * HEAD_DIM + ch_f;
+            qv[r] = float4(*reinterpret_cast<const device bfloat4*>(q_prepared + qb)) * log2_scale;
+          } else {
+            qv[r] = float4(0.0f);
+          }
+        }
+        METAL_PRAGMA_UNROLL
+        for (uint i = 0; i < KEYS_PER_LANE; ++i) {
+          const uint tok_i = abs_base + key_row + i * KEY_ROWS;
+          const uint tip_i = tip_base + key_row + i * KEY_ROWS;
+          float4 kv;
+          if (has_bf16_sinks && tok_i < BF16_SINK_COUNT) {
+            const size_t sb = (size_t(kv_head) * BF16_SINK_COUNT + tok_i) * 2ul * HEAD_DIM + ch_f;
+            kv = float4(*reinterpret_cast<const device bfloat4*>(bf16_sinks + sb));
+          } else {
+            const ushort packed = *reinterpret_cast<const device ushort*>(k_codes_base + size_t(tip_i) * kc_bt + (ch_f >> 1u));
+            const float s = float(uzu::e4m3_to_half(k_scales_base[size_t(tip_i) * ks_bt + (ch_f >> 4u)]));
+            kv = float4(
+                float(uzu::fp4_to_half(uchar((packed >> 0u) & 0xFu))),
+                float(uzu::fp4_to_half(uchar((packed >> 4u) & 0xFu))),
+                float(uzu::fp4_to_half(uchar((packed >> 8u) & 0xFu))),
+                float(uzu::fp4_to_half(uchar((packed >> 12u) & 0xFu)))
+            ) * s;
+          }
+          METAL_PRAGMA_UNROLL
+          for (uint r = 0; r < Q_PER_SG; ++r) {
+            scores[r][i] += dot(qv[r], kv);
+          }
+        }
+      }
+    } else {
+      for (uint f = 0; f < HEAD_DIM / 16u; ++f) {
+        const uint ch_f = f * 16u + ch_grp * 4u;
+        float4 qv[Q_PER_SG];
+        METAL_PRAGMA_UNROLL
+        for (uint r = 0; r < Q_PER_SG; ++r) {
+          if (active_r[r]) {
+            const size_t qb = (size_t(q_head_r[r]) * suffix_length + q_tok_r[r]) * HEAD_DIM + ch_f;
+            qv[r] = float4(*reinterpret_cast<const device bfloat4*>(q_prepared + qb)) * log2_scale;
+          } else {
+            qv[r] = float4(0.0f);
+          }
+        }
+        METAL_PRAGMA_UNROLL
+        for (uint i = 0; i < KEYS_PER_LANE; ++i) {
+          const uint tip_i = tip_base + key_row + i * KEY_ROWS;
+          const float4 kv = float4(*reinterpret_cast<const device char4*>(k_codes_base + size_t(tip_i) * kc_bt + ch_f));
+          METAL_PRAGMA_UNROLL
+          for (uint r = 0; r < Q_PER_SG; ++r) {
+            scores[r][i] += dot(qv[r], kv);
+          }
+        }
+      }
+      float4 k_scl;
+      METAL_PRAGMA_UNROLL
+      for (uint i = 0; i < KEYS_PER_LANE; ++i) {
+        const uint tip_i = tip_base + key_row + i * KEY_ROWS;
+        k_scl[i] = float(*reinterpret_cast<const device bfloat*>(k_scales_base + size_t(tip_i) * ks_bt));
+      }
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < Q_PER_SG; ++r) {
+        scores[r] *= k_scl;
+      }
+    }
+
+    float4 probs[Q_PER_SG];
+    float4 max_p4 = float4(0.0f);
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < Q_PER_SG; ++r) {
+      METAL_PRAGMA_UNROLL
+      for (ushort off = 1; off < CHANNEL_LANES; off *= 2) {
+        scores[r] += simd_shuffle_xor(scores[r], off);
+      }
+      if (active_r[r]) {
+        const float tile_max = simd_max(max(max(scores[r].x, scores[r].y), max(scores[r].z, scores[r].w)));
+        const float next_max = max(m_r[r], tile_max);
+        if (l_r[r] > 0.0f && next_max > m_r[r]) {
+          const float corr = fast::exp2(m_r[r] - next_max);
+          METAL_PRAGMA_UNROLL
+          for (uint e = 0; e < ELEMS; ++e) {
+            o_reg[r][e] *= corr;
+          }
+          l_r[r] *= corr;
+        }
+        probs[r] = fast::exp2(scores[r] - next_max);
+        l_r[r] += simd_sum(probs[r].x + probs[r].y + probs[r].z + probs[r].w) / float(CHANNEL_LANES);
+        m_r[r] = next_max;
+        max_p4 = max(max_p4, probs[r]);
+      } else {
+        probs[r] = float4(0.0f);
+      }
+    }
+
+    // Check only active keys using 4 ballot masks (skips 97%+ of V loads on long contexts!).
+    METAL_PRAGMA_UNROLL
+    for (uint i = 0; i < KEYS_PER_LANE; ++i) {
+      uint mask = static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot((ch_grp == 0u) && (max_p4[i] >= SPARSE_V_EPS))));
+      while (mask != 0u) {
+        const uint src_lane = ctz(mask);
+        mask &= mask - 1u;
+        const uint key_off = (src_lane / CHANNEL_LANES) + i * KEY_ROWS;
+        float v_vals[ELEMS];
+        load_v_vec_sg<HEAD_DIM, KV_MODE, ELEMS>(
+            v_codes_base, v_scales_base, bf16_sinks, kv_head, abs_base + key_off, tip_base + key_off, meta,
+            has_bf16_sinks, ch, v_vals
+        );
+        METAL_PRAGMA_UNROLL
+        for (uint r = 0; r < Q_PER_SG; ++r) {
+          const float pr = simd_shuffle(probs[r][i], ushort(src_lane));
+          if (pr >= SPARSE_V_EPS) {
+            METAL_PRAGMA_UNROLL
+            for (uint e = 0; e < ELEMS; ++e) {
+              o_reg[r][e] = fma(pr, v_vals[e], o_reg[r][e]);
+            }
+          }
+        }
+      }
+    }
+  };
+
   if (any_active) {
     // --- PHASE 1: COMMITTED PREFIX [0 .. prefix_length) ---
     if (is_sparse) {
@@ -1308,7 +1455,11 @@ KERNEL(PagedAttentionDecodeV2)(
           const uint end_tip = min(tpp, tip + (k_end - k));
           while (tip < end_tip) {
             const uint n_keys = min(32u, end_tip - tip);
-            attend_tile(kc, vc, ks, vs, k, tip, n_keys, false);
+            if (n_keys == 32u && !(has_bf16_sinks && k < BF16_SINK_COUNT)) {
+              attend_tile_32_par(kc, vc, ks, vs, k, tip);
+            } else {
+              attend_tile(kc, vc, ks, vs, k, tip, n_keys, false);
+            }
             tip += n_keys;
             k += n_keys;
           }
@@ -1801,6 +1952,339 @@ KERNEL(PagedAttentionPrefillV2)(
       if (has_gate) {
         const uint gate_ch = per_head_gate ? qh : (qh * HEAD_DIM + channel);
         const size_t gate_off = size_t(qt) * gate_row_stride + gate_ch;
+        out_v = sigmoid_gate(out_v, float(gate[gate_off]));
+      }
+      out_or_partial[out_base + channel] = bfloat(out_v);
+    }
+  }
+}
+
+// Sparse QSA MMA prefill / deep-verify kernel for unified 256 KiB pages.
+// Mirrors matrix_simd.h's IS_SPARSE path: 4 simdgroups (128 threads), BK=16 keys (4 QSA blocks),
+// half8x8 simdgroup_matrix MMA, 1 q_tok x up to 8 GQA heads per TG (zero padding overhead on Qwen4),
+// full support for selected_blocks sentinel guard, prefix_len % 4 tail, IS_TRIE, bf16_sinks, sinks, gate,
+// and parallel 4-simdgroup inverse WHT epilogue.
+template <uint HEAD_DIM, uint KV_MODE>
+VARIANTS(HEAD_DIM, 128, 256)
+VARIANTS(KV_MODE, 0, 1, 2, 3, 4)
+KERNEL(PagedAttentionSparsePrefillV2)(
+    const device bfloat* q_prepared,
+    const device uchar* kv_pages,
+    const device bfloat* bf16_sinks OPTIONAL(has_bf16_sinks),
+    const device int* selected_blocks,
+    const device uzu::trie::TrieNode* trie OPTIONAL(is_trie),
+    const device bfloat* gate OPTIONAL(!is_split && has_gate),
+    const device bfloat* attn_sinks OPTIONAL(!is_split && has_sinks),
+    device bfloat* out_or_partial,
+    device float* partial_maxs OPTIONAL(is_split),
+    device float* partial_sums OPTIONAL(is_split),
+    const constant uzu::kv_page_layout::UnifiedPageMeta& meta,
+    const constant uint32_t& num_q_heads,
+    const constant uint32_t& num_kv_heads,
+    const constant uint32_t& suffix_length,
+    const constant uint32_t& prefix_length,
+    const constant uint32_t& blocks_per_query,
+    const constant uint32_t& num_splits,
+    const constant float& attn_scale,
+    const constant uint32_t& gate_row_stride OPTIONAL(!is_split && has_gate),
+    const bool is_causal SPECIALIZE,
+    const bool is_trie SPECIALIZE,
+    const bool is_split SPECIALIZE,
+    const bool has_gate SPECIALIZE,
+    const bool per_head_gate SPECIALIZE,
+    const bool has_sinks SPECIALIZE,
+    const bool has_bf16_sinks SPECIALIZE,
+    threadgroup half kv_tile[(HEAD_DIM == 256 ? 4224 : 2176)],
+    threadgroup float exchange[512],
+    threadgroup float2 tile_stats[8],
+    threadgroup uint chunk_toks[16],
+    threadgroup uint chunk_page_tip[16],
+    threadgroup float chunk_k_scales[16],
+    threadgroup float chunk_v_scales[16],
+    threadgroup float chunk_v_zeros[16],
+    const uint32_t kv_head GROUPS(num_kv_heads),
+    const uint32_t q_tok GROUPS(suffix_length),
+    const uint32_t split_idx GROUPS(num_splits),
+    const uint32_t tid THREADS(128)
+) {
+  constexpr uint BK = 16u;
+  constexpr uint ROW_STRIDE = HEAD_DIM + 8u;
+  constexpr uint SLICES = HEAD_DIM / 64u; // 4 (D=256) or 2 (D=128)
+  constexpr uint SLICE_COLS = 64u;
+  using Ops = SimdgroupFragmentOps;
+  constexpr uint DEPTH_FRAGMENTS = SLICE_COLS / Ops::FRAGMENT_ROWS; // 8
+  constexpr uint KEY_FRAGMENTS = BK / Ops::FRAGMENT_COLS;           // 2
+  constexpr uint VALUE_FRAGMENTS = SLICE_COLS / Ops::FRAGMENT_COLS; // 8
+  using Query = Fragment<half, 1, 1, Ops>;
+  using Keys = Fragment<half, 1, KEY_FRAGMENTS, Ops, ReadTranspose>;
+  using Scores = Fragment<float, 1, KEY_FRAGMENTS, Ops>;
+  using Value = Fragment<half, 1, 1, Ops>;
+  using Output = Fragment<float, 1, VALUE_FRAGMENTS, Ops>;
+
+  const ushort lane = ushort(tid & 31u);
+  const uint sg_id = tid >> 5u;
+  const bool slice_active = sg_id < SLICES;
+  const uint slice = slice_active ? sg_id : 0u;
+  const uint gqa_factor = num_q_heads / num_kv_heads;
+  const uint channel_base = slice * SLICE_COLS;
+  const short2 position = Ops::get_position(lane);
+  const uint q_head_local = uint(position.y);
+  const bool head_valid = q_head_local < gqa_factor;
+  const bool is_pad = is_trie && (trie[q_tok].trie_start == 0xFFFFFFFFu);
+  const bool row_active = slice_active && head_valid && !is_pad;
+  const size_t q_row_global = size_t(kv_head * gqa_factor + min(q_head_local, gqa_factor - 1u)) * suffix_length + q_tok;
+  const float log2_scale = attn_scale * M_LOG2E_F;
+
+  Query queries[DEPTH_FRAGMENTS];
+  METAL_PRAGMA_UNROLL
+  for (ushort depth = 0; depth < DEPTH_FRAGMENTS; ++depth) {
+    const size_t off = q_row_global * HEAD_DIM + channel_base + depth * Ops::FRAGMENT_COLS + uint(position.x);
+    if (row_active) {
+      queries[depth].fragment_at(0, 0) = half2(float2(
+          float(q_prepared[off]) * log2_scale,
+          float(q_prepared[off + 1u]) * log2_scale
+      ));
+    } else {
+      queries[depth].fragment_at(0, 0) = half2(0.0h);
+    }
+  }
+
+  const uint num_full_blocks = prefix_length / QSA_BLOCK_TOKENS;
+  const uint tail_start = num_full_blocks * QSA_BLOCK_TOKENS;
+  const uint tail_len = prefix_length - tail_start;
+  const uint prefix_sparse_keys = blocks_per_query * QSA_BLOCK_TOKENS;
+  const uint total_keys = prefix_sparse_keys + tail_len + suffix_length;
+  const uint total_blocks = (total_keys + BK - 1u) / BK;
+  const uint b_per_split = (total_blocks + num_splits - 1u) / num_splits;
+  const uint b_start = split_idx * b_per_split;
+  const uint b_end = min(total_blocks, b_start + b_per_split);
+  const uint tpp = meta.tokens_per_page;
+  const size_t head_page_base = size_t(kv_head) * size_t(meta.max_pages_per_head);
+  const device int* q_blocks = selected_blocks + size_t(q_tok) * blocks_per_query;
+
+  Output output;
+  output.clear();
+  float running_max = -INFINITY;
+  float denominator = 0.0f;
+  threadgroup float* score_slot = exchange + sg_id * (8u * BK);
+
+  for (uint block = b_start; block < b_end; ++block) {
+    const uint key_base = block * BK;
+    if (tid < BK) {
+      const uint k_idx = key_base + tid;
+      uint abs_tok = 0xFFFFFFFFu;
+      if (k_idx < prefix_sparse_keys) {
+        const int blk = q_blocks[k_idx / QSA_BLOCK_TOKENS];
+        if (blk >= 0 && uint(blk) < num_full_blocks) {
+          abs_tok = uint(blk) * QSA_BLOCK_TOKENS + (k_idx & (QSA_BLOCK_TOKENS - 1u));
+        }
+      } else if (k_idx < prefix_sparse_keys + tail_len) {
+        abs_tok = tail_start + (k_idx - prefix_sparse_keys);
+      } else if (k_idx < total_keys) {
+        const uint k_rel = k_idx - prefix_sparse_keys - tail_len;
+        bool vis = true;
+        if (is_trie) {
+          const uzu::trie::TrieNode node = trie[k_rel];
+          vis = (node.trie_start != 0xFFFFFFFFu) && (q_tok >= node.trie_start) && (q_tok <= node.trie_end);
+        } else if (is_causal) {
+          vis = k_rel <= q_tok;
+        }
+        if (vis) {
+          abs_tok = prefix_length + k_rel;
+        }
+      }
+      chunk_toks[tid] = abs_tok;
+      if (abs_tok != 0xFFFFFFFFu) {
+        const uint page = abs_tok / tpp;
+        const uint tip = abs_tok % tpp;
+        const size_t pbase = (head_page_base + size_t(page)) * PAGE_BYTES;
+        chunk_page_tip[tid] = (page << 16u) | tip;
+        if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+          chunk_k_scales[tid] = 1.0f;
+          chunk_v_scales[tid] = 1.0f;
+          chunk_v_zeros[tid] = 0.0f;
+        } else if (has_bf16_sinks && abs_tok < BF16_SINK_COUNT) {
+          chunk_k_scales[tid] = 1.0f;
+          chunk_v_scales[tid] = 1.0f;
+          chunk_v_zeros[tid] = 0.0f;
+        } else {
+          chunk_k_scales[tid] = float(*reinterpret_cast<const device bfloat*>(
+              kv_pages + pbase + size_t(meta.k_scale_off) + size_t(tip) * size_t(meta.k_scale_bytes_tok)
+          ));
+          const device bfloat* vp = reinterpret_cast<const device bfloat*>(
+              kv_pages + pbase + size_t(meta.v_scale_off) + size_t(tip) * size_t(meta.v_scale_bytes_tok)
+          );
+          chunk_v_scales[tid] = float(vp[0]);
+          chunk_v_zeros[tid] = (KV_MODE == 3) ? 0.0f : float(vp[1]);
+        }
+      } else {
+        chunk_page_tip[tid] = 0u;
+        chunk_k_scales[tid] = 0.0f;
+        chunk_v_scales[tid] = 0.0f;
+        chunk_v_zeros[tid] = 0.0f;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint4 v_raw[(BK * (HEAD_DIM / 16u)) / 128u];
+    stage_paged_tile<HEAD_DIM, KV_MODE, false, 128u, BK>(
+        kv_pages, bf16_sinks, kv_head, meta, has_bf16_sinks,
+        chunk_toks, chunk_page_tip, chunk_v_scales, chunk_v_zeros, v_raw, kv_tile, tid
+    );
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if constexpr (KV_MODE != 2) {
+      preload_paged_v_chunks<HEAD_DIM, KV_MODE, 128u, BK>(
+          kv_pages, kv_head, meta, has_bf16_sinks, chunk_toks, chunk_page_tip, tid, v_raw
+      );
+    }
+
+    Scores scores;
+    scores.clear();
+    if (slice_active) {
+      METAL_PRAGMA_UNROLL
+      for (ushort depth = 0; depth < DEPTH_FRAGMENTS; ++depth) {
+        Keys keys;
+        keys.load_from(lane, fragment_source(kv_tile + channel_base + depth * Ops::FRAGMENT_ROWS, int(ROW_STRIDE)));
+        fragment_mma(scores, queries[depth], keys);
+      }
+      scores.store(lane, score_slot, int(BK));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (slice_active) {
+      METAL_PRAGMA_UNROLL
+      for (ushort other = 1; other < SLICES; ++other) {
+        Scores partial;
+        partial.load_from(lane, fragment_source(exchange + ((slice + other) % SLICES) * (8u * BK), int(BK)));
+        scores.for_each_lane([&](ushort, ushort, thread float& score, thread float& value) { score += value; }, partial);
+      }
+    }
+
+    stage_paged_tile<HEAD_DIM, KV_MODE, true, 128u, BK>(
+        kv_pages, bf16_sinks, kv_head, meta, has_bf16_sinks,
+        chunk_toks, chunk_page_tip, chunk_v_scales, chunk_v_zeros, v_raw, kv_tile, tid
+    );
+
+    if (slice_active) {
+      if constexpr (KV_MODE != 0 && KV_MODE != 4) {
+        scores.map_coords(lane, [&](short, short col, float score) {
+          return score * chunk_k_scales[col];
+        });
+      }
+      scores.for_each_lane([&](ushort, ushort lane_col, thread float& score) {
+        const uint col = lane_col / Ops::THREAD_ELEMENT_COLS * Ops::FRAGMENT_COLS + uint(position.x) +
+                         lane_col % Ops::THREAD_ELEMENT_COLS;
+        score = (row_active && chunk_toks[col] != 0xFFFFFFFFu) ? score : -INFINITY;
+      });
+      float block_max;
+      scores.row_reduce(&block_max, -INFINITY, [](float a, float b) { return metal::max(a, b); });
+      const float next_max = metal::max(running_max, block_max);
+      const float rescale = isfinite(running_max) ? fast::exp2(running_max - next_max) : 0.0f;
+      scores.map([&](float score) { return isfinite(next_max) ? fast::exp2(score - next_max) : 0.0f; });
+      float block_sum;
+      scores.row_reduce(&block_sum, 0.0f, [](float a, float b) { return a + b; });
+      denominator = denominator * rescale + block_sum;
+      running_max = next_max;
+      output.map([&](float value) { return value * rescale; });
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (slice_active) {
+      METAL_PRAGMA_UNROLL
+      for (ushort key_fragment = 0; key_fragment < KEY_FRAGMENTS; ++key_fragment) {
+        METAL_PRAGMA_UNROLL
+        for (ushort col = 0; col < VALUE_FRAGMENTS; ++col) {
+          Value value;
+          value.load_from(
+              lane,
+              fragment_source(
+                  kv_tile + key_fragment * Ops::FRAGMENT_ROWS * ROW_STRIDE + channel_base + col * Ops::FRAGMENT_COLS,
+                  int(ROW_STRIDE)
+              )
+          );
+          SimdgroupMMA<float, 8, 8, float, half>::mma(
+              output.fragment_at(0, col),
+              scores.fragment_at(0, key_fragment),
+              value.fragment_at(0, 0),
+              output.fragment_at(0, col)
+          );
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup bfloat* tile_values = reinterpret_cast<threadgroup bfloat*>(kv_tile);
+  if (slice_active) {
+    output.store(lane, tile_values + channel_base, int(HEAD_DIM));
+    if (slice == 0u && position.x == 0) {
+      tile_stats[q_head_local] = float2(running_max, denominator);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
+  if (is_split) {
+    const size_t total_q_rows = size_t(num_q_heads) * suffix_length;
+    for (uint qh_local = sg_id; qh_local < gqa_factor; qh_local += 4u) {
+      const uint qh = kv_head * gqa_factor + qh_local;
+      const size_t partial_slot = size_t(split_idx) * total_q_rows + size_t(qh) * suffix_length + q_tok;
+      METAL_PRAGMA_UNROLL
+      for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+        const uint ch_idx = uint(v) * METAL_SIMD_SIZE + lane;
+        out_or_partial[partial_slot * HEAD_DIM + ch_idx] = tile_values[qh_local * HEAD_DIM + ch_idx];
+      }
+      if (lane == 0u) {
+        const float2 stats = tile_stats[qh_local];
+        partial_maxs[partial_slot] = stats.x;
+        partial_sums[partial_slot] = stats.y;
+      }
+    }
+    return;
+  }
+
+  for (uint qh_local = sg_id; qh_local < gqa_factor; qh_local += 4u) {
+    const uint qh = kv_head * gqa_factor + qh_local;
+    const size_t out_base = (size_t(q_tok) * num_q_heads + qh) * HEAD_DIM;
+    if (is_pad) {
+      METAL_PRAGMA_UNROLL
+      for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+        out_or_partial[out_base + uint(v) * METAL_SIMD_SIZE + lane] = bfloat(0.0f);
+      }
+      continue;
+    }
+    const float2 stats = tile_stats[qh_local];
+    float denom = stats.y;
+    float corr = 1.0f;
+    if (has_sinks) {
+      const float sink_score = float(attn_sinks[qh]) * M_LOG2E_F;
+      const float gmax = max(stats.x, sink_score);
+      if (isfinite(gmax)) {
+        corr = denom > 0.0f ? fast::exp2(stats.x - gmax) : 0.0f;
+        denom = denom * corr + fast::exp2(sink_score - gmax);
+      } else {
+        corr = 0.0f;
+        denom = 0.0f;
+      }
+    }
+    const float inv_denom = denom > 0.0f ? (corr / denom) : 0.0f;
+    float rotated[VALUES_PER_LANE];
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      rotated[v] = float(tile_values[qh_local * HEAD_DIM + uint(v) * METAL_SIMD_SIZE + lane]) * inv_denom;
+    }
+    if constexpr (KV_MODE != 0) {
+      hadamard::simdgroup_transform<VALUES_PER_LANE, METAL_SIMD_SIZE>(lane, rotated);
+    }
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      const uint channel = uint(v) * METAL_SIMD_SIZE + lane;
+      float out_v = (KV_MODE != 0) ? (rotated[v] * uzu::kv_layout::rotation_sign(channel)) : rotated[v];
+      if (has_gate) {
+        const uint gate_ch = per_head_gate ? qh : (qh * HEAD_DIM + channel);
+        const size_t gate_off = size_t(q_tok) * gate_row_stride + gate_ch;
         out_v = sigmoid_gate(out_v, float(gate[gate_off]));
       }
       out_or_partial[out_base + channel] = bfloat(out_v);
