@@ -79,15 +79,36 @@ cargo build --release -p cli --features ane
 ./scripts/run-m4-coder-server.sh
 ```
 
-The launcher checks `iogpu.wired_limit_mb`, warns when it is still `0`, and starts Qwen4, DFlash2, and LFM3 with ANE enabled on `127.0.0.1:8000` (the server's default port is `8000`).
+The launcher checks `iogpu.wired_limit_mb`, warns when it is still `0`, and starts Qwen4, DFlash2, and LFM3 (Metal-only by default for desktop RAM headroom; ANE opt-in) on `127.0.0.1:8000` (the server's default port is `8000`).
 
-It exposes `qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, and `lfm3-sidecar` through `/v1/models` and `/v1/chat/completions`.
+It exposes `qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, and (when `M4_CODER_ENABLE_SIDECAR=1`) `lfm3-sidecar` through `/v1/models` and `/v1/chat/completions`.
+
+Launch profiles:
+
+```bash
+# Desktop default (ANE off, pread PLE, 4+1 checkpoint slots — keeps 48 GiB RAM in green):
+./scripts/run-m4-coder-server.sh
+
+# Maximum coder headroom (no LFM3 sidecar loaded):
+M4_CODER_ENABLE_SIDECAR=0 ./scripts/run-m4-coder-server.sh
+
+# Concurrent ANE sidecar prefill (+~2.7-3.2 GiB duplicated wired FP16 weights):
+M4_CODER_ENABLE_ANE=1 ./scripts/run-m4-coder-server.sh
+
+# Max-throughput benchmark profile (mmap PLE + background prewarm; +10.7 GiB page cache):
+M4_CODER_ENABLE_ANE=1 UZU_PLE_BACKING=mmap UZU_PLE_PREWARM=1 UZU_HOT_GPU_SLOTS=16 ./scripts/run-m4-coder-server.sh
+```
 
 Launcher options (environment variables; any extra arguments are forwarded to `cli server`):
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `M4_CODER_LOSSLESS_SPEEDUPS` | on | The launcher passes `--prompt-lookup --sidecar-routing auto` unless this is `0`. Prompt lookup is output-identical by design (same exact trie verify path as DFlash; hardware confirmation by gate7 pending). `--sidecar-routing auto` runs the same LFM3 model on Metal when the GPU is free and on the ANE while the coder is busy; ANE and Metal numerics differ slightly (gate6c tolerances), so sidecar text can differ run to run depending on timing (same model, not lower precision). The code defaults of the flags stay off. |
+| `M4_CODER_ENABLE_SIDECAR` | `1` | `0` omits `--sidecar-model` (also disables ANE and `--sidecar-routing auto`) to save sidecar RAM. |
+| `M4_CODER_ENABLE_ANE` | `0` | `1` passes `--enable-ane-lfm3`, ANE env vars, and (when `M4_CODER_LOSSLESS_SPEEDUPS!=0`) `--sidecar-routing auto`. Default `0` saves ~2.7–3.2 GiB of duplicated wired FP16 weights and avoids spurious ANE routing warnings. |
+| `M4_CODER_LOSSLESS_SPEEDUPS` | on | The launcher passes `--prompt-lookup` (and `--sidecar-routing auto` only when `M4_CODER_ENABLE_ANE=1`) unless this is `0`. Prompt lookup is output-identical by design (same exact trie verify path as DFlash; hardware confirmation by gate7 pending). `--sidecar-routing auto` runs the same LFM3 model on Metal when the GPU is free and on the ANE while the coder is busy; ANE and Metal numerics differ slightly (gate6c tolerances), so sidecar text can differ run to run depending on timing (same model, not lower precision). The code defaults of the flags stay off. |
+| `UZU_PLE_BACKING` | `pread` | Sharded PLE backing mode: `pread` (uses `F_NOCACHE` + `F_RDAHEAD=0` so random n-gram lookups stay inside the single unified 256 MiB LRU tracked under `ModelRole::PleCache`) or `mmap` (opt-in `MADV_RANDOM` mapping; enables `UZU_PLE_PREWARM=1`). |
+| `UZU_PLE_PREWARM` | `0` | Background page-cache pre-warm of Qwen4's 10.73 GiB PLE shards (ADR-021). Only takes effect with `UZU_PLE_BACKING=mmap`. |
+| `UZU_HOT_GPU_SLOTS` | `4` | Wired Tier-1 DeltaNet checkpoint slots (default `4`, down from `16`; staging ring default `1`, down from `2` — saves ~0.80 GiB at idle). |
 | `M4_CODER_DRY_RUN` | `0` | `1` prints the assembled command instead of running it (the release binary need not exist). |
 
 

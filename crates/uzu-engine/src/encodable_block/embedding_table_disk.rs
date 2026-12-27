@@ -39,7 +39,10 @@ pub const DEFAULT_HOT_ROW_CACHE_BYTES: usize = 256 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const PLE_CACHE_MODEL_ID: &str = "ple-hot-row-lru";
 
-/// Backing I/O strategy for [`EmbeddingTableDisk`] lookups.
+/// Environment variable selecting PLE / disk-table backing mode: `pread` (default) or `mmap`.
+pub const PLE_BACKING_ENV: &str = "UZU_PLE_BACKING";
+
+/// Backing I/O strategy for [`EmbeddingTableDisk`] and sharded PLE lookups.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskBackingMode {
@@ -51,14 +54,66 @@ pub enum DiskBackingMode {
 
 impl Default for DiskBackingMode {
     fn default() -> Self {
-        #[cfg(unix)]
-        {
-            Self::Mmap
-        }
-        #[cfg(not(unix))]
-        {
-            Self::Pread
-        }
+        Self::Pread
+    }
+}
+
+/// Pure parser over `UZU_PLE_BACKING` (`None`/blank -> `Pread` silently; invalid -> `Pread` with warning).
+pub fn parse_ple_backing(raw: Option<&str>) -> (DiskBackingMode, Vec<String>) {
+    let mut warnings = Vec::new();
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (DiskBackingMode::Pread, warnings);
+    };
+    let mode = if raw.eq_ignore_ascii_case("pread") {
+        DiskBackingMode::Pread
+    } else if raw.eq_ignore_ascii_case("mmap") {
+        DiskBackingMode::Mmap
+    } else {
+        warnings.push(format!(
+            "[ple-backing] ignoring invalid {PLE_BACKING_ENV}={raw:?} (expected pread|mmap); using pread"
+        ));
+        DiskBackingMode::Pread
+    };
+    (mode, warnings)
+}
+
+// 0 = unset, 1 = pread, 2 = mmap.
+#[cfg(not(target_arch = "wasm32"))]
+static PLE_BACKING_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the process-wide PLE backing mode, overriding `UZU_PLE_BACKING`.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
+pub fn set_ple_backing_mode(mode: DiskBackingMode) {
+    let encoded = match mode {
+        DiskBackingMode::Pread => 1,
+        DiskBackingMode::Mmap => 2,
+    };
+    PLE_BACKING_STATE.store(encoded, Ordering::SeqCst);
+}
+
+/// Effective PLE backing mode. Read once from `UZU_PLE_BACKING` unless overridden via [`set_ple_backing_mode`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ple_backing_mode() -> DiskBackingMode {
+    match PLE_BACKING_STATE.load(Ordering::SeqCst) {
+        1 => return DiskBackingMode::Pread,
+        2 => return DiskBackingMode::Mmap,
+        _ => {},
+    }
+    let (mode, warnings) = parse_ple_backing(std::env::var(PLE_BACKING_ENV).ok().as_deref());
+    let wanted = match mode {
+        DiskBackingMode::Pread => 1,
+        DiskBackingMode::Mmap => 2,
+    };
+    match PLE_BACKING_STATE.compare_exchange(0, wanted, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => {
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+            mode
+        },
+        Err(2) => DiskBackingMode::Mmap,
+        Err(_) => DiskBackingMode::Pread,
     }
 }
 
@@ -383,7 +438,7 @@ impl Default for SharedFiles {
     fn default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Self::with_config(DiskBackingMode::default(), DEFAULT_HOT_ROW_CACHE_BYTES, None)
+            Self::with_config(ple_backing_mode(), DEFAULT_HOT_ROW_CACHE_BYTES, None)
         }
         #[cfg(target_arch = "wasm32")]
         {

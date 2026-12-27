@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
     time::Instant,
@@ -19,7 +19,9 @@ use thiserror::Error;
 use crate::{
     backends::common::{Backend, Context, CpuBuffer, GlobalBufferCpuGpu, gpu_types::microfloat::MicrofloatFormat},
     data_type::DataType,
-    encodable_block::embedding_table_disk::{DEFAULT_HOT_ROW_CACHE_BYTES, HotRowLruCache, PleCacheStats},
+    encodable_block::embedding_table_disk::{
+        DEFAULT_HOT_ROW_CACHE_BYTES, DiskBackingMode, HotRowLruCache, PleCacheStats, ple_backing_mode,
+    },
     engine::governor::MemoryGovernor,
     utils::file::{MmapRegion, open_random_access},
 };
@@ -560,25 +562,104 @@ impl OllamaManifest {
     }
 }
 
+/// High-bit tag separating decoded BF16 rows from packed `(shard_idx, row_idx)` rows inside the
+/// single unified [`HotRowLruCache`] so packed + decoded DRAM share one budget and governor reservation.
+const DECODED_CACHE_KEY_TAG: u64 = 1u64 << 63;
+
+enum PleShardBacking {
+    /// Random-access `pread` on an `open_random_access` fd (`F_NOCACHE` + `F_RDAHEAD=0` on Apple Silicon).
+    Pread {
+        file: std::fs::File,
+        code_off: u64,
+        code_len: usize,
+        scale_off: u64,
+        scale_len: usize,
+    },
+    /// Opt-in `mmap(..., PROT_READ | MAP_PRIVATE)` + `madvise(MADV_RANDOM)` (`UZU_PLE_BACKING=mmap`).
+    Mmap {
+        codes: MmapRegion,
+        scales: MmapRegion,
+    },
+}
+
+impl PleShardBacking {
+    fn read_codes(
+        &self,
+        rel_offset: usize,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        match self {
+            Self::Pread {
+                file,
+                code_off,
+                code_len,
+                ..
+            } => {
+                let end = rel_offset
+                    .checked_add(dst.len())
+                    .filter(|&end| end <= *code_len)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                let _ = end;
+                let file_offset = code_off
+                    .checked_add(rel_offset as u64)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                file.read_exact_at(dst, file_offset)
+            },
+            Self::Mmap {
+                codes,
+                ..
+            } => codes.read_slice(rel_offset, dst),
+        }
+    }
+
+    fn read_scales(
+        &self,
+        rel_offset: usize,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        match self {
+            Self::Pread {
+                file,
+                scale_off,
+                scale_len,
+                ..
+            } => {
+                let end = rel_offset
+                    .checked_add(dst.len())
+                    .filter(|&end| end <= *scale_len)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                let _ = end;
+                let file_offset = scale_off
+                    .checked_add(rel_offset as u64)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                file.read_exact_at(dst, file_offset)
+            },
+            Self::Mmap {
+                scales,
+                ..
+            } => scales.read_slice(rel_offset, dst),
+        }
+    }
+}
+
 struct MappedPleShard {
     shard_idx: usize,
     num_rows: usize,
     code_row_bytes: usize,
     scale_row_bytes: usize,
-    codes_mmap: MmapRegion,
-    scales_mmap: MmapRegion,
+    backing: PleShardBacking,
     global_scale: f32,
 }
 
-/// Multi-shard NVMe `mmap(MADV_RANDOM)` + 256 MiB DRAM [`HotRowLruCache`] wrapper over
+/// Multi-shard NVMe (`pread` with `F_NOCACHE` by default, or opt-in `mmap(MADV_RANDOM)` via
+/// `UZU_PLE_BACKING=mmap`) + single unified 256 MiB DRAM [`HotRowLruCache`] wrapper over
 /// Ollama's `model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}` blobs.
 pub struct OllamaShardedPleTable {
     shards: Vec<MappedPleShard>,
+    /// Single unified LRU cache holding both packed `(shard_idx, row_idx)` rows and decoded BF16
+    /// `(DECODED_CACHE_KEY_TAG, global_row)` rows under one byte budget and one `ModelRole::PleCache`
+    /// reservation in `MemoryGovernor`.
     hot_cache: Arc<HotRowLruCache>,
-    /// Decoded BF16 rows (key `(0, global_row)`), created lazily by the opt-in fast lookup; see
-    /// [`Self::lookup_global_bf16_rows_fast`]. Its budget equals the packed cache's, so enabling the fast path can
-    /// add up to that many bytes of DRAM (256 MiB by default; a decoded row is ~3.6x the size of a packed one).
-    decoded_cache: OnceLock<HotRowLruCache>,
     total_mapped_bytes: usize,
 }
 
@@ -695,6 +776,14 @@ impl OllamaShardedPleTable {
     /// drop; the last shard's read can delay the actual free by that one shard). Lookups may run meanwhile; it only
     /// reads. The returned handle may be dropped to detach the thread.
     pub fn start_prewarm(self: &Arc<Self>) -> io::Result<std::thread::JoinHandle<PlePrewarmSummary>> {
+        if !self.is_mmap_backed() {
+            eprintln!(
+                "[ple-prewarm] skipped: PLE backing is pread (set UZU_PLE_BACKING=mmap to enable mmap pre-warming)"
+            );
+            return std::thread::Builder::new()
+                .name("ple-prewarm".into())
+                .spawn(PlePrewarmSummary::default);
+        }
         let table = Arc::downgrade(self);
         let total = self.total_mapped_bytes;
         std::thread::Builder::new().name("ple-prewarm".into()).spawn(move || {
@@ -734,7 +823,14 @@ impl OllamaShardedPleTable {
             let Some(shard) = table.shards.get(summary.shards) else {
                 break;
             };
-            summary.bytes += (shard.codes_mmap.prewarm() + shard.scales_mmap.prewarm()) as u64;
+            let bytes = match &shard.backing {
+                PleShardBacking::Mmap {
+                    codes,
+                    scales,
+                } => (codes.prewarm() + scales.prewarm()) as u64,
+                PleShardBacking::Pread { .. } => 0,
+            };
+            summary.bytes += bytes;
             summary.shards += 1;
         }
         summary
@@ -746,6 +842,17 @@ impl OllamaShardedPleTable {
         num_shards: usize,
         cache_bytes: usize,
         governor: Option<Arc<MemoryGovernor>>,
+    ) -> io::Result<Self> {
+        Self::open_qwen4_shards_with_backing(manifest, prefix, num_shards, cache_bytes, governor, ple_backing_mode())
+    }
+
+    pub fn open_qwen4_shards_with_backing(
+        manifest: &OllamaManifest,
+        prefix: &str,
+        num_shards: usize,
+        cache_bytes: usize,
+        governor: Option<Arc<MemoryGovernor>>,
+        backing_mode: DiskBackingMode,
     ) -> io::Result<Self> {
         // Every shard needs its own manifest layers, so never reserve more than the manifest can possibly hold.
         let mut shards = Vec::with_capacity(num_shards.min(manifest.layer_count()));
@@ -788,8 +895,30 @@ impl OllamaShardedPleTable {
             let file = open_random_access(&header.path)?;
             let global_scale = read_global_scale_f32(&file, &header, &gs_key, gs_meta)?;
 
-            let codes_mmap = MmapRegion::map_random_access(&file, code_off, code_len)?;
-            let scales_mmap = MmapRegion::map_random_access(&file, scale_off, scale_len)?;
+            let backing = match backing_mode {
+                DiskBackingMode::Pread => {
+                    let file_len = file.metadata()?.len();
+                    for (label, off, len) in [("code", code_off, code_len), ("scale", scale_off, scale_len)] {
+                        let end = off
+                            .checked_add(len as u64)
+                            .ok_or_else(|| invalid_data(format!("{key} {label} range overflow")))?;
+                        if end > file_len {
+                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        }
+                    }
+                    PleShardBacking::Pread {
+                        file,
+                        code_off,
+                        code_len,
+                        scale_off,
+                        scale_len,
+                    }
+                },
+                DiskBackingMode::Mmap => PleShardBacking::Mmap {
+                    codes: MmapRegion::map_random_access(&file, code_off, code_len)?,
+                    scales: MmapRegion::map_random_access(&file, scale_off, scale_len)?,
+                },
+            };
             total_mapped_bytes = total_mapped_bytes
                 .checked_add(code_len)
                 .and_then(|bytes| bytes.checked_add(scale_len))
@@ -800,8 +929,7 @@ impl OllamaShardedPleTable {
                 num_rows,
                 code_row_bytes: code_len / num_rows,
                 scale_row_bytes: scale_len / num_rows,
-                codes_mmap,
-                scales_mmap,
+                backing,
                 global_scale,
             });
         }
@@ -814,9 +942,12 @@ impl OllamaShardedPleTable {
         Ok(Self {
             shards,
             hot_cache: Arc::new(HotRowLruCache::new(cache_cap, governor)),
-            decoded_cache: OnceLock::new(),
             total_mapped_bytes,
         })
+    }
+
+    pub fn is_mmap_backed(&self) -> bool {
+        !self.shards.is_empty() && self.shards.iter().all(|s| matches!(s.backing, PleShardBacking::Mmap { .. }))
     }
 
     pub fn shard_count(&self) -> usize {
@@ -864,9 +995,9 @@ impl OllamaShardedPleTable {
         }
 
         let mut row = vec![0u8; packed_len];
-        // `row_idx < num_rows` and `num_rows * row_bytes` is the mapped length, so these cannot overflow.
-        shard.codes_mmap.read_slice(row_idx * shard.code_row_bytes, &mut row[..shard.code_row_bytes])?;
-        shard.scales_mmap.read_slice(row_idx * shard.scale_row_bytes, &mut row[shard.code_row_bytes..])?;
+        // `row_idx < num_rows` and `num_rows * row_bytes` is the shard byte length, so these cannot overflow.
+        shard.backing.read_codes(row_idx * shard.code_row_bytes, &mut row[..shard.code_row_bytes])?;
+        shard.backing.read_scales(row_idx * shard.scale_row_bytes, &mut row[shard.code_row_bytes..])?;
         self.hot_cache.insert(cache_key, &row);
         Ok((row, shard.global_scale, false))
     }
@@ -983,24 +1114,18 @@ impl OllamaShardedPleTable {
         })
     }
 
-    /// Test-facing: empties the packed and decoded row caches (not the OS page cache). Counters are cumulative and
-    /// untouched; a no-op unless called.
+    /// Test-facing: empties the unified packed+decoded row cache (not the OS page cache). Counters are cumulative
+    /// and untouched; a no-op unless called.
     pub(crate) fn clear_row_caches(&self) {
         self.hot_cache.clear();
-        if let Some(decoded) = self.decoded_cache.get() {
-            decoded.clear();
-        }
-    }
-
-    fn decoded_cache(&self) -> &HotRowLruCache {
-        self.decoded_cache.get_or_init(|| HotRowLruCache::new(self.hot_cache.stats().max_bytes, None))
     }
 
     /// Opt-in fast batch lookup (`UZU_PLE_FAST_LOOKUP`): returns each requested row as BF16 bytes, in `rows`
-    /// order, byte-identical to [`Self::lookup_global_bf16_row`]. Rows already decoded are served from a BF16
-    /// LRU (no packed fetch, no dequant); the rest are resolved in parallel across up to
-    /// [`FAST_MAX_THREADS`] scoped threads, each writing its own row buffers, then inserted in the cache.
-    /// Errors are per row, exactly as the scalar path reports them.
+    /// order, byte-identical to [`Self::lookup_global_bf16_row`]. Rows already decoded are served from the
+    /// shared `hot_cache` (keyed with [`DECODED_CACHE_KEY_TAG`], skipping packed fetch and dequant while
+    /// sharing the same DRAM budget and `ModelRole::PleCache` reservation); the rest are resolved in parallel
+    /// across up to [`FAST_MAX_THREADS`] scoped threads, each writing its own row buffers, then inserted in the
+    /// shared cache. Errors are per row, exactly as the scalar path reports them.
     pub fn lookup_global_bf16_rows_fast(
         &self,
         rows: &[u32],
@@ -1008,11 +1133,11 @@ impl OllamaShardedPleTable {
     ) -> (Vec<io::Result<Arc<[u8]>>>, PleLookupStats) {
         let wall_start = Instant::now();
         let mut stats = PleLookupStats::default();
-        let cache = self.decoded_cache();
+        let cache = &self.hot_cache;
         let mut out: Vec<Option<io::Result<Arc<[u8]>>>> = Vec::with_capacity(rows.len());
         let mut misses: Vec<(usize, u32)> = Vec::new();
         for (i, &row) in rows.iter().enumerate() {
-            match cache.get((0, row as u64)) {
+            match cache.get((DECODED_CACHE_KEY_TAG, row as u64)) {
                 Some(hit) if hit.len() == row_elems * 2 => {
                     stats.decoded_hits += 1;
                     out.push(Some(Ok(hit)));
@@ -1061,7 +1186,7 @@ impl OllamaShardedPleTable {
             stats.accumulate(&local);
             for (i, res) in results {
                 if let Ok(bytes) = &res {
-                    cache.insert((0, rows[i] as u64), bytes);
+                    cache.insert((DECODED_CACHE_KEY_TAG, rows[i] as u64), bytes);
                 }
                 out[i] = Some(res);
             }
