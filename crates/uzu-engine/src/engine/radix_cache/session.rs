@@ -741,6 +741,16 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         })
     }
 
+    /// Resets `state` to empty (context length `0`, empty recurrent state, and unmapped sparse KV
+    /// pages when `unmap_freed_sparse` is true), returning reclaimed sparse bytes.
+    pub fn reset_state(
+        &self,
+        state: &mut TransformerState<B>,
+        unmap_freed_sparse: bool,
+    ) -> Result<usize, CheckpointError<B>> {
+        reset_state_to_empty(state, unmap_freed_sparse)
+    }
+
     /// Rewinds `lm_state` (including DeltaNet/ShortConv recurrent states, Attention KV, sparse KV
     /// physical pages via `MetalSparseBuffer::unmap_range`, and tracked token history) directly
     /// to pinned `Anchor C0`, returning a [`PrefixResumePlan`] and [`CompactionReport`].

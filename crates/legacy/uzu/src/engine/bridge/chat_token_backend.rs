@@ -151,12 +151,15 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                 self.engine.context().as_ref(),
             )
             .map_err(|error| ShojiBackendError::from(error.to_string()))?;
-            Ok(Box::new(UzuChatTokenBackendInstanceState::new(
-                value,
-                coordinator,
-                Arc::clone(self.engine.context()),
-                sampling_seed,
-            )) as Box<dyn State>)
+            Ok(Box::new(
+                UzuChatTokenBackendInstanceState::new(
+                    value,
+                    coordinator,
+                    Arc::clone(self.engine.context()),
+                    sampling_seed,
+                )
+                .with_ane_lfm3(self.model.has_ane_lfm3()),
+            ) as Box<dyn State>)
         })
     }
 
