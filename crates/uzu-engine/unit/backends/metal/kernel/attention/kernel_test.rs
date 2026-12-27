@@ -114,46 +114,35 @@ fn attention_selects_paged_kv_by_head_dimension() {
 fn paged_recommended_splits_scales_with_kv_len_and_rows() {
     use crate::backends::metal::kernel::attention::paged::PagedAttentionMetal;
 
-    // Apple M4 Pro: 20 GPU cores, 16 query heads.
+    // Apple M4 Pro: 20 GPU cores.
     let cores = 20;
-    let heads = 16;
 
-    // Short contexts stay in 1..=4 even for single-token decode.
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 0), 1);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 64), 1);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 128), 1);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 256), 2);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 512), 4);
+    // Qwen4 dense decode (2 KV heads, GQA=8, B=1 -> base_tgs=2).
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 0, false), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 128, false), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 256, false), 2);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 4096, false), 32);
 
-    // Single-token decode scales up smoothly toward 32 on long contexts.
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 1024), 8);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 2048), 16);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 4096), 32);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 1, 65_536), 32);
+    // Qwen4 prefill / wide verify (2 KV heads, GQA=8, B=24 -> base_tgs=48 >= 2*20) stays at 1 split!
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 24, 16_384, false), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 256, 16_384, true), 1);
 
-    // Multi-token verify and prefill (rows >= cores) stay in 1..=4.
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 2, 4096), 3);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 4, 256), 2);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 4, 4096), 2);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 8, 4096), 1);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 256, 256), 1);
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, heads, 256, 16_384), 1);
-
-    // Large head count saturates cores without splitting.
-    assert_eq!(PagedAttentionMetal::recommended_splits(cores, 128, 1, 4096), 1);
+    // LFM3 global decode (4 KV heads, GQA=4, B=1 -> q_tiles=1, base_tgs=4).
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 4, 4, 1, 128, false), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 4, 4, 1, 4096, false), 20);
+    // LFM3 prefill (B=256 -> base_tgs=512 >= 40) stays at 1 split!
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 4, 4, 256, 8192, false), 1);
 }
 
 #[uzu_test]
-fn paged_attention_rejects_trie_input() {
-    use crate::backends::metal::error::MetalError;
-
+fn paged_attention_accepts_trie_input() {
     let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
     for head_dim in [128u32, 256] {
         let config = AttentionKernelConfig {
             head_dim,
             num_groups: 2,
             num_kv_heads: 2,
-            num_q_heads: 4,
+            num_q_heads: 8,
             max_context_length: Some(4096),
             has_sinks: false,
             gate_row_stride: None,
@@ -175,41 +164,232 @@ fn paged_attention_rejects_trie_input() {
             [3, 3, 2, 2],
         ])
         .to_vec();
-        let q = create_buffer::<Metal, bf16>(&metal, (config.num_q_heads * suffix * head_dim) as usize);
+        let q: Vec<bf16> = (0..(config.num_q_heads * suffix * head_dim)).map(|i| bf16::from_f32((i as f32 * 0.03).sin())).collect();
+        let q = create_buffer_with_data::<Metal, bf16>(&metal, &q);
         let q_scales = create_buffer::<Metal, bf16>(&metal, (config.num_q_heads * suffix) as usize);
-        let k_pages = create_buffer::<Metal, u8>(&metal, layout.total_buffer_bytes());
-        let v_pages = create_buffer::<Metal, u8>(&metal, layout.total_buffer_bytes());
-        let dummy_scales = create_buffer::<Metal, u8>(&metal, 1);
+        let kv_pages = create_buffer::<Metal, u8>(&metal, layout.total_buffer_bytes());
+        let dummy = create_buffer::<Metal, u8>(&metal, 1);
         let trie = create_buffer_with_data::<Metal, u32>(&metal, bytemuck::cast_slice(&trie_nodes));
         let mut command = metal.create_command_buffer(None, None).unwrap();
-        let result = kernel.encode(
-            AttentionInput {
-                query_codes: &q,
-                query_scales: &q_scales,
-                k_codes: &k_pages,
-                k_scales: &dummy_scales,
-                v_codes: &v_pages,
-                v_scales: &dummy_scales,
-            },
-            AttentionArguments {
-                suffix_length: suffix,
-                trie: Some(&trie),
-                key_blocks: None::<KeyBlocks<&<Metal as Backend>::GlobalGpuBuffer>>,
-                sinks: None,
-                cache: KVCacheState::new(0, None),
-                gate: None::<&<Metal as Backend>::GlobalGpuBuffer>,
-            },
-            &mut command,
-        );
-        assert!(
-            matches!(result, Err(MetalError::InvalidArgument(_))),
-            "expected InvalidArgument for paged head_dim={head_dim} with trie, got {}",
-            if result.is_ok() {
-                "Ok"
-            } else {
-                "unexpected Err"
+        let out = kernel
+            .encode(
+                AttentionInput {
+                    query_codes: &q,
+                    query_scales: &q_scales,
+                    k_codes: &kv_pages,
+                    k_scales: &dummy,
+                    v_codes: &dummy,
+                    v_scales: &dummy,
+                },
+                AttentionArguments {
+                    suffix_length: suffix,
+                    trie: Some(&trie),
+                    key_blocks: None::<KeyBlocks<&<Metal as Backend>::GlobalGpuBuffer>>,
+                    sinks: None,
+                    cache: KVCacheState::new(0, None),
+                    gate: None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                },
+                &mut command,
+            )
+            .expect("paged v2 must accept branching trie input");
+        let mut readback = create_buffer::<Metal, bf16>(&metal, (suffix * config.num_q_heads * head_dim) as usize);
+        command.encode_copy(&out, &mut readback);
+        submit_command_buffer(command);
+        let host = buffer_to_vec::<Metal, bf16>(&metal, &readback);
+        assert!(host.iter().all(|v| v.to_f32().is_finite()), "trie output must be finite");
+    }
+}
+
+#[uzu_test]
+fn paged_attention_gqa_v2_lfm3_gqa4_odd_batch_and_trie() {
+    use crate::backends::{
+        common::kernel::kv_page_layout::{KVQuantFormat, PageBlockedHeadMajorLayout, PagedAttentionConfig},
+        metal::kernel::attention::paged::PagedAttentionMetal,
+    };
+
+    let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
+    let head_dim = 128u32;
+    let num_kv_heads = 2u32;
+    let gqa_factor = 4u32;
+    let num_q_heads = num_kv_heads * gqa_factor;
+    let format = KVQuantFormat::AsymmetricWht {
+        k_bits: 8,
+        v_bits: 4,
+    };
+    let layout = PageBlockedHeadMajorLayout::new(head_dim, num_kv_heads, 1, format, None);
+    let config = PagedAttentionConfig {
+        layout,
+        num_q_heads,
+        data_type: DataType::BF16,
+        is_causal: true,
+        sliding_window_size: None,
+        scale: None,
+        has_sinks: false,
+    };
+    let attn = PagedAttentionMetal::new(&metal, config).unwrap();
+    let stride = (num_q_heads + 2 * num_kv_heads) * head_dim;
+    let prefix = 6u32;
+    let mut rng = SmallRng::seed_from_u64(314);
+
+    // Odd batches B=1 and B=3 (exercises half-TG guard on LFM3 gqa_factor=4!).
+    for suffix in [1u32, 3u32] {
+        let total = prefix + suffix;
+        let qkv: Vec<bf16> = (0..(total * stride)).map(|_| bf16::from_f32(rng.random_range(-0.5..0.5))).collect();
+        let trie_nodes: Option<Vec<GpuTrieNode>> = (suffix == 3).then(|| {
+            // Root 0 -> branch 1, branch 2 (1 and 2 must NOT attend to each other!).
+            vec![
+                GpuTrieNode {
+                    trie_start: 0,
+                    trie_end: 2,
+                    height: 0,
+                    parent: -1,
+                },
+                GpuTrieNode {
+                    trie_start: 1,
+                    trie_end: 1,
+                    height: 1,
+                    parent: 0,
+                },
+                GpuTrieNode {
+                    trie_start: 2,
+                    trie_end: 2,
+                    height: 1,
+                    parent: 0,
+                },
+            ]
+        });
+
+        let mut kv_pages = create_buffer::<Metal, u8>(&metal, layout.total_buffer_bytes());
+        let mut q_buf = create_buffer::<Metal, bf16>(&metal, (num_q_heads * suffix * head_dim) as usize);
+        let kv_stride = 2 * num_kv_heads * head_dim;
+        let p_kv: Vec<bf16> = (0..prefix as usize)
+            .flat_map(|t| {
+                let start = t * stride as usize + (num_q_heads * head_dim) as usize;
+                qkv[start..start + kv_stride as usize].iter().copied()
+            })
+            .collect();
+        let p_buf = create_buffer_with_data::<Metal, bf16>(&metal, &p_kv);
+        let s_buf = create_buffer_with_data::<Metal, bf16>(&metal, &qkv[(prefix * stride) as usize..]);
+        let t_buf = trie_nodes.as_ref().map(|n| create_buffer_with_data::<Metal, u32>(&metal, bytemuck::cast_slice(n)));
+
+        // Compute FP32 reference with exact trie visibility.
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut expected = vec![0.0f32; (suffix * num_q_heads * head_dim) as usize];
+        for qt in 0..suffix {
+            for qh in 0..num_q_heads {
+                let kvh = qh / gqa_factor;
+                let qb = ((prefix + qt) * stride + qh * head_dim) as usize;
+                let qv: Vec<f32> = qkv[qb..qb + head_dim as usize].iter().map(|v| v.to_f32()).collect();
+                let mut scores = Vec::with_capacity(total as usize);
+                for k in 0..total {
+                    let vis = if k < prefix {
+                        true
+                    } else if let Some(nodes) = &trie_nodes {
+                        let nd = nodes[(k - prefix) as usize];
+                        qt >= nd.trie_start && qt <= nd.trie_end
+                    } else {
+                        (k - prefix) <= qt
+                    };
+                    if !vis {
+                        scores.push(f32::NEG_INFINITY);
+                    } else {
+                        let kb = (k * stride + (num_q_heads + kvh) * head_dim) as usize;
+                        let dot: f32 = qv.iter().zip(&qkv[kb..kb + head_dim as usize]).map(|(&a, b)| a * b.to_f32()).sum();
+                        scores.push(dot * scale);
+                    }
+                }
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                let den: f32 = ex.iter().sum();
+                let ob = ((qt * num_q_heads + qh) * head_dim) as usize;
+                for (k, &w) in ex.iter().enumerate() {
+                    let p = w / den;
+                    if p == 0.0 {
+                        continue;
+                    }
+                    let vb = k * stride as usize + ((num_q_heads + num_kv_heads + kvh) * head_dim) as usize;
+                    for c in 0..head_dim as usize {
+                        expected[ob + c] += p * qkv[vb + c].to_f32();
+                    }
+                }
             }
-        );
+        }
+
+        for splits in [1u32, 4u32] {
+            let mut cmd = metal.create_command_buffer(None, None).unwrap();
+            attn.encode_prepare_v2(
+                &p_buf,
+                None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+                Some(&mut kv_pages),
+                None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                Default::default(),
+                None,
+                None,
+                None,
+                0,
+                kv_stride,
+                prefix,
+                true,
+                false,
+                &mut cmd,
+            );
+            attn.encode_prepare_v2(
+                &s_buf,
+                Some(&mut q_buf),
+                Some(&mut kv_pages),
+                None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None,
+                t_buf.as_ref(),
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                Default::default(),
+                None,
+                None,
+                None,
+                prefix,
+                stride,
+                suffix,
+                true,
+                true,
+                &mut cmd,
+            );
+            let out = attn
+                .encode(
+                    &q_buf,
+                    &kv_pages,
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    None::<(&<Metal as Backend>::GlobalGpuBuffer, u32)>,
+                    t_buf.as_ref(),
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    None,
+                    prefix,
+                    suffix,
+                    Some(splits),
+                    &mut cmd,
+                )
+                .unwrap();
+            let mut rb = create_buffer::<Metal, bf16>(&metal, expected.len());
+            cmd.encode_copy(&out, &mut rb);
+            submit_command_buffer(cmd);
+            let got: Vec<f32> = buffer_to_vec::<Metal, bf16>(&metal, &rb).iter().map(|v| v.to_f32()).collect();
+            let cos = cosine_sim(&expected, &got);
+            assert!(
+                cos > 0.99,
+                "LFM3 gqa4 parity cos={cos} <= 0.99 suffix={suffix} splits={splits} trie={}",
+                t_buf.is_some()
+            );
+        }
     }
 }
 

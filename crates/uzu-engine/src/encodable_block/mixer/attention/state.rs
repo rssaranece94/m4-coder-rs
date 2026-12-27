@@ -140,6 +140,7 @@ impl KVCacheState {
 pub struct KVCache<B: Backend> {
     pub layout: KVLayout,
     pub paged_layout: Option<PageBlockedHeadMajorLayout>,
+    #[allow(dead_code)]
     pub sliding_window_size: Option<u32>,
     pub k_codes: Box<dyn GpuBuffer<Backend = B>>,
     pub v_codes: Box<dyn GpuBuffer<Backend = B>>,
@@ -305,24 +306,23 @@ impl<B: Backend> AttentionState<B> {
         target_context_length: u32,
     ) -> Result<usize, B::Error> {
         if let Some(layout) = self.kv.paged_layout {
-            let active_pages = layout.active_page_indices(target_context_length, 0, self.kv.sliding_window_size);
+            let tpp = layout.unified_page_offsets().tokens_per_page;
+            let end_page = if target_context_length == 0 {
+                0
+            } else {
+                target_context_length.div_ceil(tpp).min(layout.max_pages_per_head)
+            };
             let mut reclaimed_bytes = 0usize;
-            for buffer in [&mut self.kv.k_codes, &mut self.kv.v_codes] {
-                let Some(sparse) = (buffer.as_mut() as &mut dyn Any).downcast_mut::<B::SparseBuffer>() else {
-                    continue;
-                };
+            if let Some(sparse) = (self.kv.k_codes.as_mut() as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
                 for head in 0..layout.num_kv_heads {
                     let base = head as usize * layout.head_stride_bytes();
-                    let keep_start = base + active_pages.start as usize * SPARSE_PAGE_BYTES;
-                    let keep_end = base + active_pages.end as usize * SPARSE_PAGE_BYTES;
+                    let keep_end = base + end_page as usize * SPARSE_PAGE_BYTES;
                     let head_end = base + layout.head_stride_bytes();
-                    for range in [base..keep_start, keep_end..head_end] {
-                        if range.start < range.end {
-                            let before = sparse.mapped_page_count();
-                            sparse.unmap_range(range.clone())?;
-                            let after = sparse.mapped_page_count();
-                            reclaimed_bytes += before.saturating_sub(after) * sparse.page_size();
-                        }
+                    if keep_end < head_end {
+                        let before = sparse.mapped_page_count();
+                        sparse.unmap_range(keep_end..head_end)?;
+                        let after = sparse.mapped_page_count();
+                        reclaimed_bytes += before.saturating_sub(after) * sparse.page_size();
                     }
                 }
             }
@@ -403,11 +403,12 @@ impl<B: Backend> AttentionState<B> {
         let allocate_dense = |bytes| -> Result<Box<dyn GpuBuffer<Backend = B>>, B::Error> {
             Ok(Box::new(context.create_buffer_gpu(bytes)?))
         };
-        // Keep v_codes sized and mapped alongside k_codes until the unified v2 shader cuts over in Prompt 3.
+        // Unified v2 paged KV: single sparse `k_codes` buffer + 1-byte dense dummies for `v_codes`/scales.
         let (k_codes, v_codes, k_scales, v_scales) = if let Some(paged) = paged_layout {
+            let _ = paged.unified_page_offsets();
             (
                 allocate(paged.total_buffer_bytes())?,
-                allocate(paged.total_buffer_bytes())?,
+                allocate_dense(1)?,
                 allocate_dense(1)?,
                 allocate_dense(1)?,
             )
@@ -490,22 +491,22 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         assert!(suffix_length <= self.suffix_capacity, "suffix exceeds allocated capacity");
 
         if let Some(layout) = self.kv.paged_layout {
-            let pages = layout.active_page_indices(context_length, suffix_length, self.kv.sliding_window_size);
-            let map_pages = |buffer: &mut dyn GpuBuffer<Backend = B>| -> Result<(), B::Error> {
-                let Some(sparse) = (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() else {
-                    return Ok(());
-                };
+            let tpp = layout.unified_page_offsets().tokens_per_page;
+            let total = context_length.saturating_add(suffix_length);
+            let end_page = if total == 0 {
+                0
+            } else {
+                total.div_ceil(tpp).min(layout.max_pages_per_head)
+            };
+            if let Some(sparse) = (self.kv.k_codes.as_mut() as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
                 for head in 0..layout.num_kv_heads {
-                    let start = head as usize * layout.head_stride_bytes() + pages.start as usize * SPARSE_PAGE_BYTES;
-                    let end = head as usize * layout.head_stride_bytes() + pages.end as usize * SPARSE_PAGE_BYTES;
+                    let start = head as usize * layout.head_stride_bytes();
+                    let end = start + end_page as usize * SPARSE_PAGE_BYTES;
                     if start < end {
                         sparse.map_range(start..end)?;
                     }
                 }
-                Ok(())
-            };
-            map_pages(self.kv.k_codes.as_mut())?;
-            map_pages(self.kv.v_codes.as_mut())?;
+            }
             return Ok(());
         }
 

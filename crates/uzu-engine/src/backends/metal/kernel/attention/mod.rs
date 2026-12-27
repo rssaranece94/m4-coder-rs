@@ -238,7 +238,15 @@ impl AttentionMetalKernel {
                     scale: config.scale,
                     has_sinks: config.has_sinks,
                 };
-                paged::PagedAttentionMetal::new(context, paged_config).map(|kernel| (layout, kernel))
+                let spec = paged::PagedPrepareSpec {
+                    has_bf16_sinks: format.uses_bf16_sinks(),
+                    has_k_mean: format.uses_k_mean(),
+                    has_gate: config.gate_row_stride.is_some(),
+                    per_head_gate: config.per_head_gate,
+                    ..Default::default()
+                };
+                paged::PagedAttentionMetal::new_with_prepare_spec(context, paged_config, spec)
+                    .map(|kernel| (layout, kernel))
             })
             .transpose()?;
 
@@ -409,20 +417,34 @@ impl AttentionKernel for AttentionMetalKernel {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_paged(
-        &self,
-        config: PagedAttentionConfig,
+    fn configure_paged_prepare(
+        &mut self,
+        context: &MetalContext,
         rope_kind: crate::backends::common::gpu_types::rope::RoPEKind,
-        append_kv: bool,
-        has_queries: bool,
         has_query_norm_scales: bool,
         has_key_norm_scales: bool,
         has_value_norm_scales: bool,
+    ) -> Result<(), MetalError> {
+        if let Some((_, paged)) = &mut self.paged {
+            paged.configure_prepare(context, rope_kind, has_query_norm_scales, has_key_norm_scales, has_value_norm_scales)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_paged(
+        &self,
+        _config: PagedAttentionConfig,
+        _rope_kind: crate::backends::common::gpu_types::rope::RoPEKind,
+        append_kv: bool,
+        has_queries: bool,
+        _has_query_norm_scales: bool,
+        _has_key_norm_scales: bool,
+        _has_value_norm_scales: bool,
         qkvg: impl BufferRef<Backend = Metal>,
         q_out: Option<impl BufferMut<Backend = Metal>>,
         k_pages: Option<impl BufferMut<Backend = Metal>>,
-        v_pages: Option<impl BufferMut<Backend = Metal>>,
+        _v_pages: Option<impl BufferMut<Backend = Metal>>,
         rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
         query_norm_scales: Option<impl BufferRef<Backend = Metal>>,
         key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
@@ -436,23 +458,19 @@ impl AttentionKernel for AttentionMetalKernel {
         suffix_length: u32,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
-        let prepare = paged::PagedKVPrepareMetal::new_with_kv_only_input(
-            command_buffer.context(),
-            config,
-            rope_kind,
-            append_kv,
-            has_queries,
-            append_kv && !has_queries,
-            has_query_norm_scales,
-            has_key_norm_scales,
-            has_value_norm_scales,
-        )?;
-        prepare.encode(
+        let (_, paged) = self
+            .paged
+            .as_ref()
+            .ok_or_else(|| MetalError::InvalidArgument("prepare_paged called without paged layout".into()))?;
+        paged.encode_prepare_v2(
             qkvg,
             q_out,
             k_pages,
-            v_pages,
+            None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
             rope_inverse_frequencies,
+            None,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
             query_norm_scales,
             key_norm_scales,
             value_norm_scales,
@@ -463,6 +481,8 @@ impl AttentionKernel for AttentionMetalKernel {
             kv_token_offset,
             input_row_stride,
             suffix_length,
+            append_kv,
+            has_queries,
             command_buffer,
         );
         Ok(())
@@ -506,34 +526,20 @@ impl AttentionKernel for AttentionMetalKernel {
         let kv_length = prefix_len + suffix_length;
 
         if let Some((_, paged)) = &self.paged {
-            if trie.is_some() {
-                return Err(MetalError::InvalidArgument(
-                    "paged KV attention does not support trie RoPE or ancestor masks; unset UZU_KV_LAYOUT or set UZU_KV_LAYOUT=int8_wht".into(),
-                ));
-            }
             let selected_blocks = key_blocks.map(|blocks| (blocks.query_blocks, blocks.blocks_per_query));
-            if let Some(gate) = gate {
-                return paged.encode_gated(
-                    input.query_codes,
-                    input.k_codes,
-                    input.v_codes,
-                    selected_blocks,
-                    sinks,
-                    gate,
-                    self.config.gate_row_stride.expect("gate enabled without a gate row stride"),
-                    self.config.per_head_gate,
-                    prefix_len,
-                    suffix_length,
-                    None,
-                    command_buffer,
-                );
-            }
+            // For paged v2, `v_codes` carries optional `bf16_sinks` when `format.uses_bf16_sinks()`.
+            let bf16_sinks = paged
+                .config_uses_bf16_sinks()
+                .then_some(input.v_codes);
             return paged.encode(
                 input.query_codes,
                 input.k_codes,
-                input.v_codes,
+                bf16_sinks,
                 selected_blocks,
+                trie,
                 sinks,
+                gate,
+                self.config.gate_row_stride,
                 prefix_len,
                 suffix_length,
                 None,

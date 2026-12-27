@@ -19,8 +19,8 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             kernel::{
-                PagedApplyGateMetalKernel, PagedKVCacheUpdateV2MetalKernel, PagedKVPrepareMetalKernel,
-                PagedKVPrepareV2MetalKernel, PagedSplitKAttentionMetalKernel, PagedSplitKCombineMetalKernel,
+                PagedAttentionGqaV2MetalKernel, PagedKVCacheUpdateV2MetalKernel, PagedKVPrepareV2MetalKernel,
+                PagedSplitKCombineV2MetalKernel,
             },
         },
     },
@@ -33,120 +33,13 @@ fn metal_kv_mode(format: KVQuantFormat) -> Result<u32, MetalError> {
     })
 }
 
-/// Metal 4 wrapper for `PagedKVPrepare`, normalizing/RoPEing Q/K/V and packing K/V into 256 KiB head-major pages.
-pub struct PagedKVPrepareMetal {
-    config: PagedAttentionConfig,
-    num_q_heads: u32,
-    kernel: PagedKVPrepareMetalKernel,
-}
-
-impl PagedKVPrepareMetal {
-    pub fn new(
-        context: &MetalContext,
-        config: PagedAttentionConfig,
-        rope_kind: RoPEKind,
-        append_kv: bool,
-        has_queries: bool,
-        has_query_norm_scales: bool,
-        has_key_norm_scales: bool,
-        has_value_norm_scales: bool,
-    ) -> Result<Self, MetalError> {
-        Self::new_with_kv_only_input(
-            context,
-            config,
-            rope_kind,
-            append_kv,
-            has_queries,
-            false,
-            has_query_norm_scales,
-            has_key_norm_scales,
-            has_value_norm_scales,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_kv_only_input(
-        context: &MetalContext,
-        config: PagedAttentionConfig,
-        rope_kind: RoPEKind,
-        append_kv: bool,
-        has_queries: bool,
-        kv_only_input: bool,
-        has_query_norm_scales: bool,
-        has_key_norm_scales: bool,
-        has_value_norm_scales: bool,
-    ) -> Result<Self, MetalError> {
-        let kv_mode = metal_kv_mode(config.layout.format)?;
-        let kernel = PagedKVPrepareMetalKernel::new(
-            context,
-            config.data_type,
-            config.layout.head_dim,
-            kv_mode,
-            rope_kind,
-            config.layout.num_kv_heads,
-            append_kv,
-            has_queries,
-            has_query_norm_scales,
-            has_key_norm_scales,
-            has_value_norm_scales,
-        )?;
-        Ok(Self {
-            config,
-            num_q_heads: if kv_only_input {
-                0
-            } else {
-                config.num_q_heads
-            },
-            kernel,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode(
-        &self,
-        qkvg: impl BufferRef<Backend = Metal>,
-        q_out: Option<impl BufferMut<Backend = Metal>>,
-        k_pages: Option<impl BufferMut<Backend = Metal>>,
-        v_pages: Option<impl BufferMut<Backend = Metal>>,
-        rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
-        query_norm_scales: Option<impl BufferRef<Backend = Metal>>,
-        key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
-        value_norm_scales: Option<impl BufferRef<Backend = Metal>>,
-        norm_params: QKVNormParams,
-        rope_dim: Option<u32>,
-        rope_scale: Option<f32>,
-        rope_position_offset: Option<u32>,
-        kv_token_offset: u32,
-        input_row_stride: u32,
-        suffix_length: u32,
-        command_buffer: &mut MetalCommandBufferEncoding,
-    ) {
-        let layout = self.config.layout;
-        self.kernel.encode(
-            qkvg,
-            q_out,
-            k_pages,
-            v_pages,
-            rope_inverse_frequencies,
-            query_norm_scales,
-            key_norm_scales,
-            value_norm_scales,
-            norm_params,
-            self.num_q_heads,
-            rope_dim,
-            rope_scale,
-            rope_position_offset,
-            kv_token_offset,
-            input_row_stride,
-            suffix_length,
-            layout.tokens_per_page(),
-            layout.max_pages_per_head,
-            command_buffer,
-        );
+impl Default for RoPEKind {
+    fn default() -> Self {
+        Self::None
     }
 }
 
-/// Specialization flags used to pre-compile cached `PagedKVPrepareV2` pipelines.
+/// Specialization flags used to pre-compile cached `PagedKVPrepareV2` and `PagedAttentionGqaV2` pipelines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PagedPrepareSpec {
     pub rope_kind: RoPEKind,
@@ -155,12 +48,8 @@ pub struct PagedPrepareSpec {
     pub has_value_norm_scales: bool,
     pub has_bf16_sinks: bool,
     pub has_k_mean: bool,
-}
-
-impl Default for RoPEKind {
-    fn default() -> Self {
-        Self::None
-    }
+    pub has_gate: bool,
+    pub per_head_gate: bool,
 }
 
 /// Metal 4 wrapper for WAR-safe `PagedKVCacheUpdateV2`.
@@ -311,18 +200,25 @@ impl PagedKVPrepareV2Metal {
     }
 }
 
-/// Metal 4 Split-K FlashDecoding wrapper for 256 KiB page-blocked KV caches (`PagedSplitKAttention` + `PagedSplitKCombine`).
+/// Metal 4.1 Unified-Page, GQA-Grouped, Fused-Epilogue wrapper (`paged_kv` v2).
+///
+/// Pre-compiles and caches `prepare_linear`, `prepare_trie`, `prepare_kv_only`, optional
+/// `prepare_mrope_grid`, `kv_update`, `direct[is_sparse][is_trie]`, `split[is_sparse][is_trie]`,
+/// and `combine[is_trie]` once at model load time.
 pub struct PagedAttentionMetal {
     config: PagedAttentionConfig,
+    spec: PagedPrepareSpec,
     prepare_linear: PagedKVPrepareV2Metal,
     prepare_trie: PagedKVPrepareV2Metal,
     prepare_kv_only: PagedKVPrepareV2Metal,
     prepare_mrope_grid: Option<PagedKVPrepareV2Metal>,
     kv_update: PagedKVCacheUpdateV2Metal,
-    dense: PagedSplitKAttentionMetalKernel,
-    sparse: PagedSplitKAttentionMetalKernel,
-    combine: PagedSplitKCombineMetalKernel,
-    apply_gate: PagedApplyGateMetalKernel,
+    /// `[is_sparse * 2 + is_trie]` with `is_split = false`, fused sinks/WHT/gate.
+    direct: [PagedAttentionGqaV2MetalKernel; 4],
+    /// `[is_sparse * 2 + is_trie]` with `is_split = true`, writing BF16 partials + FP32 stats.
+    split: [PagedAttentionGqaV2MetalKernel; 4],
+    /// `[is_trie]`, reducing BF16 partials in FP32 with fused sinks/WHT/gate.
+    combine: [PagedSplitKCombineV2MetalKernel; 2],
 }
 
 impl PagedAttentionMetal {
@@ -345,7 +241,77 @@ impl PagedAttentionMetal {
     ) -> Result<Self, MetalError> {
         let kv_mode = metal_kv_mode(config.layout.format)?;
         let head_dim = config.layout.head_dim;
-        let is_sliding_window = config.sliding_window_size.is_some();
+        let (prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid) =
+            Self::compile_prepare_kernels(context, config, spec)?;
+        let kv_update = PagedKVCacheUpdateV2Metal::new(context, config.layout)?;
+
+        let make_core = |is_sparse: bool, is_trie: bool, is_split: bool| {
+            PagedAttentionGqaV2MetalKernel::new(
+                context,
+                head_dim,
+                kv_mode,
+                config.is_causal,
+                is_sparse,
+                is_trie,
+                is_split,
+                !is_split && spec.has_gate,
+                !is_split && spec.has_gate && spec.per_head_gate,
+                !is_split && config.has_sinks,
+                spec.has_bf16_sinks,
+            )
+        };
+        let direct = [
+            make_core(false, false, false)?,
+            make_core(false, true, false)?,
+            make_core(true, false, false)?,
+            make_core(true, true, false)?,
+        ];
+        let split = [
+            make_core(false, false, true)?,
+            make_core(false, true, true)?,
+            make_core(true, false, true)?,
+            make_core(true, true, true)?,
+        ];
+        let make_combine = |is_trie: bool| {
+            PagedSplitKCombineV2MetalKernel::new(
+                context,
+                head_dim,
+                kv_mode,
+                config.has_sinks,
+                spec.has_gate,
+                spec.has_gate && spec.per_head_gate,
+                is_trie,
+            )
+        };
+        let combine = [make_combine(false)?, make_combine(true)?];
+
+        Ok(Self {
+            config,
+            spec,
+            prepare_linear,
+            prepare_trie,
+            prepare_kv_only,
+            prepare_mrope_grid,
+            kv_update,
+            direct,
+            split,
+            combine,
+        })
+    }
+
+    fn compile_prepare_kernels(
+        context: &MetalContext,
+        config: PagedAttentionConfig,
+        spec: PagedPrepareSpec,
+    ) -> Result<
+        (
+            PagedKVPrepareV2Metal,
+            PagedKVPrepareV2Metal,
+            PagedKVPrepareV2Metal,
+            Option<PagedKVPrepareV2Metal>,
+        ),
+        MetalError,
+    > {
         let is_mrope = matches!(spec.rope_kind, RoPEKind::ContiguousGrid | RoPEKind::InterleavedGrid);
         let linear_rope_kind = if is_mrope {
             RoPEKind::Sequential
@@ -416,31 +382,40 @@ impl PagedAttentionMetal {
                 )
             })
             .transpose()?;
-        let kv_update = PagedKVCacheUpdateV2Metal::new(context, config.layout)?;
-        let dense = PagedSplitKAttentionMetalKernel::new(
-            context,
-            head_dim,
-            kv_mode,
-            config.is_causal,
-            is_sliding_window,
-            false,
-        )?;
-        let sparse = PagedSplitKAttentionMetalKernel::new(context, head_dim, kv_mode, config.is_causal, false, true)?;
-        let combine =
-            PagedSplitKCombineMetalKernel::new(context, config.data_type, head_dim, kv_mode, config.has_sinks)?;
-        let apply_gate = PagedApplyGateMetalKernel::new(context, config.data_type)?;
-        Ok(Self {
-            config,
-            prepare_linear,
-            prepare_trie,
-            prepare_kv_only,
-            prepare_mrope_grid,
-            kv_update,
-            dense,
-            sparse,
-            combine,
-            apply_gate,
-        })
+        Ok((prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid))
+    }
+
+    /// Re-specializes the cached prepare pipelines once at model load time with the layer's exact
+    /// RoPE kind and head-norm scale presence.
+    pub fn configure_prepare(
+        &mut self,
+        context: &MetalContext,
+        rope_kind: RoPEKind,
+        has_query_norm_scales: bool,
+        has_key_norm_scales: bool,
+        has_value_norm_scales: bool,
+    ) -> Result<(), MetalError> {
+        let mut spec = self.spec;
+        spec.rope_kind = rope_kind;
+        spec.has_query_norm_scales = has_query_norm_scales;
+        spec.has_key_norm_scales = has_key_norm_scales;
+        spec.has_value_norm_scales = has_value_norm_scales;
+        if spec == self.spec {
+            return Ok(());
+        }
+        let (prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid) =
+            Self::compile_prepare_kernels(context, self.config, spec)?;
+        self.spec = spec;
+        self.prepare_linear = prepare_linear;
+        self.prepare_trie = prepare_trie;
+        self.prepare_kv_only = prepare_kv_only;
+        self.prepare_mrope_grid = prepare_mrope_grid;
+        Ok(())
+    }
+
+    /// Whether this layer's paged layout allocates and reads the BF16 sink sidecar.
+    pub fn config_uses_bf16_sinks(&self) -> bool {
+        self.config.layout.format.uses_bf16_sinks()
     }
 
     /// Dispatches the cached WAR-safe `PagedKVCacheUpdateV2` kernel.
@@ -515,116 +490,51 @@ impl PagedAttentionMetal {
         );
     }
 
-    /// Selects a Split-K partition count in `[1, 32]` scaled to both active rows and KV length.
-    ///
-    /// Short contexts and prefills whose query rows already saturate GPU cores stay in `1..=4`,
-    /// avoiding unnecessary FP32 partial scratch. Small decode batches scale up toward `32` as
-    /// `kv_len` grows enough to keep at least 128 keys per split.
-    pub fn recommended_splits(
+    /// GQA-grouped Split-K policy that stays at 1 split whenever query tiles saturate
+    /// `2 * gpu_core_count` cores (eliminating prefill and wide-verify over-splitting).
+    pub fn recommended_splits_v2(
         gpu_core_count: u32,
-        num_q_heads: u32,
+        num_kv_heads: u32,
+        gqa_factor: u32,
         suffix_length: u32,
-        kv_len: u32,
+        effective_kv_len: u32,
+        is_sparse_qsa: bool,
     ) -> u32 {
         const MIN_KEYS_PER_SPLIT: u32 = 128;
         const MAX_SPLITS: u32 = 32;
         const TARGET_TG_PER_CORE: u32 = 4;
-        const LONG_KV_FILL_MULTIPLIER: u32 = 8;
 
         let cores = gpu_core_count.max(1);
-        let rows = num_q_heads.saturating_mul(suffix_length).max(1);
-        let key_cap = kv_len.max(1).div_ceil(MIN_KEYS_PER_SPLIT).clamp(1, MAX_SPLITS);
-        let base_fill = cores.saturating_mul(TARGET_TG_PER_CORE).div_ceil(rows).clamp(1, MAX_SPLITS);
-
-        let desired = if suffix_length > 1 && rows >= cores {
-            base_fill.min(key_cap).min(4)
-        } else if rows < cores.saturating_mul(TARGET_TG_PER_CORE) {
-            let max_fill = cores
-                .saturating_mul(TARGET_TG_PER_CORE)
-                .saturating_mul(LONG_KV_FILL_MULTIPLIER)
-                .div_ceil(rows)
-                .clamp(1, MAX_SPLITS);
-            key_cap.min(max_fill)
+        let q_tiles_per_kv = if is_sparse_qsa {
+            gqa_factor.div_ceil(8).saturating_mul(suffix_length)
         } else {
-            base_fill.min(key_cap)
+            gqa_factor.saturating_mul(suffix_length).div_ceil(8)
         };
-        desired.clamp(1, MAX_SPLITS)
+        let base_tgs = num_kv_heads.saturating_mul(q_tiles_per_kv).max(1);
+        let key_cap = effective_kv_len.max(1).div_ceil(MIN_KEYS_PER_SPLIT).clamp(1, MAX_SPLITS);
+
+        if base_tgs >= cores.saturating_mul(2) || effective_kv_len <= MIN_KEYS_PER_SPLIT {
+            return 1;
+        }
+        let fill = cores.saturating_mul(TARGET_TG_PER_CORE).div_ceil(base_tgs).clamp(1, MAX_SPLITS);
+        if suffix_length > 1 && base_tgs >= cores {
+            fill.min(key_cap).min(4)
+        } else {
+            fill.min(key_cap)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,
         q_prepared: impl BufferRef<Backend = Metal>,
-        k_pages: impl BufferRef<Backend = Metal>,
-        v_pages: impl BufferRef<Backend = Metal>,
+        kv_pages: impl BufferRef<Backend = Metal>,
+        bf16_sinks: Option<impl BufferRef<Backend = Metal>>,
         selected_blocks: Option<(impl BufferRef<Backend = Metal>, u32)>,
+        trie: Option<impl BufferRef<Backend = Metal>>,
         sinks: Option<impl BufferRef<Backend = Metal>>,
-        prefix_length: u32,
-        suffix_length: u32,
-        num_splits: Option<u32>,
-        command_buffer: &mut MetalCommandBufferEncoding,
-    ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
-        self.encode_inner(
-            q_prepared,
-            k_pages,
-            v_pages,
-            selected_blocks,
-            sinks,
-            prefix_length,
-            suffix_length,
-            num_splits,
-            command_buffer,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_gated(
-        &self,
-        q_prepared: impl BufferRef<Backend = Metal>,
-        k_pages: impl BufferRef<Backend = Metal>,
-        v_pages: impl BufferRef<Backend = Metal>,
-        selected_blocks: Option<(impl BufferRef<Backend = Metal>, u32)>,
-        sinks: Option<impl BufferRef<Backend = Metal>>,
-        gate: impl BufferRef<Backend = Metal>,
-        gate_row_stride: u32,
-        per_head_gate: bool,
-        prefix_length: u32,
-        suffix_length: u32,
-        num_splits: Option<u32>,
-        command_buffer: &mut MetalCommandBufferEncoding,
-    ) -> Result<<Metal as Backend>::ScratchBuffer, MetalError> {
-        let mut output = self.encode_inner(
-            q_prepared,
-            k_pages,
-            v_pages,
-            selected_blocks,
-            sinks,
-            prefix_length,
-            suffix_length,
-            num_splits,
-            command_buffer,
-        )?;
-        self.apply_gate.encode(
-            gate,
-            &mut output,
-            self.config.num_q_heads,
-            suffix_length,
-            self.config.layout.head_dim,
-            gate_row_stride,
-            per_head_gate,
-            command_buffer,
-        );
-        Ok(output)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_inner(
-        &self,
-        q_prepared: impl BufferRef<Backend = Metal>,
-        k_pages: impl BufferRef<Backend = Metal>,
-        v_pages: impl BufferRef<Backend = Metal>,
-        selected_blocks: Option<(impl BufferRef<Backend = Metal>, u32)>,
-        sinks: Option<impl BufferRef<Backend = Metal>>,
+        gate: Option<impl BufferRef<Backend = Metal>>,
+        gate_row_stride: Option<u32>,
         prefix_length: u32,
         suffix_length: u32,
         num_splits: Option<u32>,
@@ -633,97 +543,123 @@ impl PagedAttentionMetal {
         let layout = self.config.layout;
         let head_dim = layout.head_dim;
         let num_q_heads = self.config.num_q_heads;
+        let num_kv_heads = layout.num_kv_heads;
+        let gqa_factor = num_q_heads / num_kv_heads;
+        let is_sparse = selected_blocks.is_some();
+        let is_trie = trie.is_some();
+        let q_tiles_per_kv = if is_sparse {
+            gqa_factor.div_ceil(8).saturating_mul(suffix_length)
+        } else {
+            gqa_factor.saturating_mul(suffix_length).div_ceil(8)
+        };
         let effective_kv_len = match &selected_blocks {
-            Some((_, blocks_per_query)) => blocks_per_query.saturating_mul(QSA_BLOCK_TOKENS),
-            None => {
-                let total = prefix_length.saturating_add(suffix_length);
-                self.config.sliding_window_size.map_or(total, |window| total.min(window))
-            },
+            Some((_, blocks_per_query)) => blocks_per_query
+                .saturating_mul(QSA_BLOCK_TOKENS)
+                .saturating_add(prefix_length % QSA_BLOCK_TOKENS)
+                .saturating_add(suffix_length),
+            None => prefix_length.saturating_add(suffix_length),
         };
         let max_useful_splits = match &selected_blocks {
-            Some((_, blocks_per_query)) => (*blocks_per_query).max(1),
+            Some((_, blocks_per_query)) => blocks_per_query.saturating_add(1).max(1),
             None => effective_kv_len.max(1),
         };
         let splits = num_splits
             .unwrap_or_else(|| {
-                Self::recommended_splits(
+                Self::recommended_splits_v2(
                     command_buffer.context().gpu_core_count,
-                    num_q_heads,
+                    num_kv_heads,
+                    gqa_factor,
                     suffix_length,
                     effective_kv_len,
+                    is_sparse,
                 )
                 .min(max_useful_splits)
             })
             .max(1);
-        let q_rows = num_q_heads * suffix_length;
-        let partial_rows = splits * q_rows;
         let attn_scale = self.config.scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
+        let meta = layout.unified_page_meta();
+        let variant = usize::from(is_sparse) * 2 + usize::from(is_trie);
+        let (blocks_buf, blocks_per_query) = match selected_blocks {
+            Some((buf, bpq)) => (Some(buf), Some(bpq)),
+            None => (None, None),
+        };
 
-        let mut partial_out = command_buffer.allocate_scratch_for_shape(&[partial_rows, head_dim], DataType::F32)?;
-        let mut partial_maxs = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
-        let mut partial_sums = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
         let mut output = command_buffer
-            .allocate_scratch_for_shape(&[suffix_length, num_q_heads, head_dim], self.config.data_type)?;
+            .allocate_scratch_for_shape(&[suffix_length, num_q_heads, head_dim], DataType::BF16)?;
 
-        match selected_blocks {
-            Some((blocks_buf, blocks_per_query)) => {
-                self.sparse.encode(
-                    q_prepared,
-                    k_pages,
-                    v_pages,
-                    Some(blocks_buf),
-                    &mut partial_out,
-                    &mut partial_maxs,
-                    &mut partial_sums,
-                    num_q_heads,
-                    layout.num_kv_heads,
-                    suffix_length,
-                    prefix_length,
-                    layout.tokens_per_page(),
-                    layout.max_pages_per_head,
-                    None,
-                    Some(blocks_per_query),
-                    splits,
-                    attn_scale,
-                    command_buffer,
-                );
-            },
-            None => {
-                self.dense.encode(
-                    q_prepared,
-                    k_pages,
-                    v_pages,
-                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
-                    &mut partial_out,
-                    &mut partial_maxs,
-                    &mut partial_sums,
-                    num_q_heads,
-                    layout.num_kv_heads,
-                    suffix_length,
-                    prefix_length,
-                    layout.tokens_per_page(),
-                    layout.max_pages_per_head,
-                    self.config.sliding_window_size,
-                    None,
-                    splits,
-                    attn_scale,
-                    command_buffer,
-                );
-            },
+        if splits == 1 {
+            // 1 dispatch, 0 bytes partial scratch: fused sinks, single inverse WHT, fused gate.
+            self.direct[variant].encode(
+                q_prepared,
+                kv_pages,
+                bf16_sinks,
+                blocks_buf,
+                trie,
+                gate,
+                sinks,
+                &mut output,
+                None::<&mut <Metal as Backend>::ScratchBuffer>,
+                None::<&mut <Metal as Backend>::ScratchBuffer>,
+                meta,
+                num_q_heads,
+                num_kv_heads,
+                suffix_length,
+                prefix_length,
+                q_tiles_per_kv,
+                1,
+                attn_scale,
+                blocks_per_query,
+                gate_row_stride,
+                command_buffer,
+            );
+            return Ok(output);
         }
 
-        self.combine.encode(
+        // 2 dispatches: BF16 partial_out (half the DRAM traffic of FP32) + fused combine.
+        let q_rows = num_q_heads * suffix_length;
+        let partial_rows = splits * q_rows;
+        let mut partial_out =
+            command_buffer.allocate_scratch_for_shape(&[partial_rows, head_dim], DataType::BF16)?;
+        let mut partial_maxs = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
+        let mut partial_sums = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
+
+        self.split[variant].encode(
+            q_prepared,
+            kv_pages,
+            bf16_sinks,
+            blocks_buf,
+            trie,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            &mut partial_out,
+            Some(&mut partial_maxs),
+            Some(&mut partial_sums),
+            meta,
+            num_q_heads,
+            num_kv_heads,
+            suffix_length,
+            prefix_length,
+            q_tiles_per_kv,
+            splits,
+            attn_scale,
+            blocks_per_query,
+            None,
+            command_buffer,
+        );
+        self.combine[usize::from(is_trie)].encode(
             &partial_out,
             &partial_maxs,
             &partial_sums,
             &mut output,
             sinks,
+            gate,
+            trie,
             num_q_heads,
             suffix_length,
             splits,
+            gate_row_stride,
             command_buffer,
         );
-
         Ok(output)
     }
 }

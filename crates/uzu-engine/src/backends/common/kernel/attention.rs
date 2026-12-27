@@ -33,6 +33,17 @@ pub trait AttentionKernel: Sized + Send + Sync {
         None
     }
 
+    fn configure_paged_prepare(
+        &mut self,
+        _context: &<Self::Backend as Backend>::Context,
+        _rope_kind: RoPEKind,
+        _has_query_norm_scales: bool,
+        _has_key_norm_scales: bool,
+        _has_value_norm_scales: bool,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn create_paged_kv_update(
         _context: &<Self::Backend as Backend>::Context,
         _layout: PageBlockedHeadMajorLayout,
