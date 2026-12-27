@@ -305,11 +305,22 @@ step_unit() {
 
 # libtest-mimic takes one filter per run, so loop.
 # Real-weight tests are named uzu_engine::safetensors_ollama::tests::<fn>, so filter on the function-name prefix.
-run_filters() { # run_filters <logprefix> <filter>...
+run_filters() { # run_filters [--release] <logprefix> <filter>...
+  local is_release=0
+  if [[ "${1:-}" == "--release" ]]; then
+    is_release=1
+    shift
+  fi
   local prefix="$1"; shift
   local f rc=0
   for f in "$@"; do
-    if run_logged "$LOG_DIR/${prefix}.${f}.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" --lib -- "$f" --test-threads=1 --nocapture; then
+    local test_ok=0
+    if ((is_release)); then
+      run_logged "$LOG_DIR/${prefix}.${f}.log" cargo test --release -p uzu-engine --features "$ENGINE_FEATURES" --lib -- "$f" --test-threads=1 --nocapture && test_ok=1
+    else
+      run_logged "$LOG_DIR/${prefix}.${f}.log" cargo test -p uzu-engine --features "$ENGINE_FEATURES" --lib -- "$f" --test-threads=1 --nocapture && test_ok=1
+    fi
+    if ((test_ok)); then
       note "filter '$f': PASS"
     else
       note "filter '$f': FAIL (log: $LOG_DIR/${prefix}.${f}.log)"
@@ -317,8 +328,9 @@ run_filters() { # run_filters <logprefix> <filter>...
       rc=1
     fi
     grep -E "^\[(gate|real_weights|qwen4|lfm3|gate6c)[^]]*\]|tok/s" "$LOG_DIR/${prefix}.${f}.log" | head -n 12 | sed 's/^/      /' || true
-    # A filter that matches nothing "passes" with 0 tests; treat that as a failure.
-    if [[ "$(grep -oE '[0-9]+ passed' "$LOG_DIR/${prefix}.${f}.log" | awk '{s += $1} END {print s + 0}')" == 0 ]]; then
+    # A filter that matches nothing "passes" with 0 tests; treat that as a failure,
+    # without misreporting a real failure (0 passed; N failed) as "ran no tests".
+    if [[ "$(grep -oE '[0-9]+ (passed|failed)' "$LOG_DIR/${prefix}.${f}.log" | awk '{s += $1} END {print s + 0}')" == 0 ]]; then
       note "FAIL: filter '$f' ran no tests"
       rc=1
     fi
@@ -333,9 +345,12 @@ run_filters() { # run_filters <logprefix> <filter>...
 step_real_weights() {
   need_macos || return "$SKIP_RC"
   need_models "$QWEN4_MANIFEST" "$QWEN4_DFLASH2_MANIFEST" "$LFM3_MANIFEST" || return "$SKIP_RC"
-  command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC"; }
+  command -v cargo >/dev/null 2>&1 || { skip "cargo not found"; return "$SKIP_RC" ; }
   export UZU_REQUIRE_REAL_WEIGHTS=1
-  run_filters real-weights real_weights gate5 gate6 gate7 gate8
+  local rc=0
+  run_filters real-weights real_weights gate5 || rc=$?
+  run_filters --release real-weights gate6 gate7 gate8 || rc=$?
+  return "$rc"
 }
 
 step_server_crates() {
@@ -356,7 +371,7 @@ step_gate7_lookup() {
   fi
   # All gate7* tests (greedy parity+speed, stochastic parity) match the 'gate7' filter.
   local rc=0
-  run_filters gate7 gate7 || rc=$?
+  run_filters --release gate7 gate7 || rc=$?
   grep -h "\[gate7\]" "$LOG_DIR"/gate7.gate7.log 2>/dev/null | sed 's/^/      /' || true
   return "$rc"
 }
@@ -408,7 +423,7 @@ step_ane_cap() {
   [[ -x "$CLI_BIN" ]] || { note "FAIL: $CLI_BIN missing; run the metal-build step first"; return 1; }
   port_free "$PORT" || { note "FAIL: port $PORT busy"; return 1; }
   local log="$LOG_DIR/ane-cap.server.log"
-  start_server "$log" M4_CODER_LOSSLESS_SPEEDUPS=0 -- --sidecar-routing static
+  start_server "$log" M4_CODER_ENABLE_ANE=1 UZU_ANE_PREFILL_MAX_TOKENS=4096 M4_CODER_LOSSLESS_SPEEDUPS=0 -- --sidecar-routing static
   wait_ready "$log" || { stop_server "$log" || true; return 1; }
 
   local target label want_fallback words tok before after
@@ -456,7 +471,7 @@ step_server_smoke() {
   port_free "$PORT" || { skip "port $PORT already in use"; return "$SKIP_RC"; }
 
   local log="$LOG_DIR/server-smoke.server.log" rc=0 body out res http
-  start_server "$log" --
+  start_server "$log" M4_CODER_ENABLE_ANE=1 --
   wait_ready "$log" || { stop_server "$log" || true; return 1; }
   [[ -n "${M4_CODER_API_KEY:-}" ]] && note "auth: using M4_CODER_API_KEY from the environment (value not shown)"
 
@@ -631,7 +646,7 @@ step_compactor_contention() {
   [[ -x "$CLI_BIN" ]] || { skip "$CLI_BIN not built (run the metal-build step first)"; return "$SKIP_RC"; }
   port_free "$PORT" || { skip "port $PORT already in use"; return "$SKIP_RC"; }
   local log="$LOG_DIR/contention.server.log" rc=0 i solo conc s1=0 c1=0 n=3 v
-  start_server "$log" --
+  start_server "$log" M4_CODER_ENABLE_ANE=1 --
   wait_ready "$log" || { stop_server "$log" || true; return 1; }
   coder_toks warmup >/dev/null
   for i in $(seq "$n"); do

@@ -55,16 +55,16 @@ impl<B: Backend> SessionControl for UzuChatTokenBackendInstanceState<B> {
         target_tokens: &[u64],
     ) -> Result<SessionRewindReport, String> {
         let value = self.value.get_mut();
-        let current_context = value.transformer_state().context_length() as usize;
         let mut plan = self
             .coordinator
             .rewind_or_match(target_tokens, value.transformer_state_mut(), true, self.context.as_ref())
             .map_err(|error| error.to_string())?;
         if plan.restored_checkpoint_len == 0 {
-            if plan.matched_tokens < current_context {
+            let remaining_context = value.transformer_state().context_length() as usize;
+            if plan.matched_tokens < remaining_context {
                 return Err("no checkpoint exists before the changed prefix".to_string());
             }
-            plan.replay_start = current_context;
+            plan.replay_start = remaining_context;
         } else if plan.matched_tokens > plan.restored_checkpoint_len {
             self.coordinator.mark_branch_pending();
         }

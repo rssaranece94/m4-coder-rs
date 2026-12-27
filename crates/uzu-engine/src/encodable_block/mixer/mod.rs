@@ -97,6 +97,17 @@ pub trait MixerState<B: Backend>: Any + Send {
         unimplemented!("restore_cpu not implemented for this MixerState")
     }
 
+    /// Fallible variant of [`restore_cpu`](Self::restore_cpu) returning `Ok(false)` (without
+    /// mutating state) when the snapshot cannot be restored onto the current backing store —
+    /// for example, a non-zero rewind into an overwritten circular `SparseBuffer` SWA ring —
+    /// so callers can reset to empty and replay cleanly instead of panicking.
+    fn try_restore_cpu(
+        &mut self,
+        snapshot: &LayerStateSnapshot,
+    ) -> Result<bool, B::Error> {
+        self.restore_cpu(snapshot).map(|()| true)
+    }
+
     /// Encodes a GPU-to-GPU copy of recurrent state into caller-owned buffers.
     /// Returns `Ok(true)` if the mixer has recurrent state and encoded the checkpoint, or `Ok(false)` otherwise.
     fn snapshot_to_gpu(
@@ -128,6 +139,18 @@ pub trait MixerState<B: Backend>: Any + Send {
         _unmap_freed_sparse: bool,
     ) -> Result<usize, B::Error> {
         Ok(0)
+    }
+
+    /// Fallible variant of [`rewind_kv`](Self::rewind_kv) returning `Ok(None)` (without mutating
+    /// state) when the requested rewind cannot be satisfied safely (for example, a non-zero
+    /// rewind into an overwritten circular SWA ring or a forward target).
+    fn try_rewind_kv(
+        &mut self,
+        target_context_length: u32,
+        target_rope_position: u32,
+        unmap_freed_sparse: bool,
+    ) -> Result<Option<usize>, B::Error> {
+        self.rewind_kv(target_context_length, target_rope_position, unmap_freed_sparse).map(Some)
     }
 }
 

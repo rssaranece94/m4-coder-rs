@@ -1,8 +1,8 @@
 # `m4-coder-rs` — Complete Status, Plan & Resume Handoff
 
-**Last updated:** 2026-12-15
-**Repo:** repository root of this checkout (`m4-coder-rs`, fork of `trymirai/uzu` `v0.7.14`, commit `085b9a33`)  
-**Target Hardware:** Apple M4 Pro (14-core CPU, 20-core Apple9 GPU, 48 GiB unified LPDDR5X, 273 GB/s), macOS 27.2.1 (`arm64`), Xcode 27.2.
+**Last updated:** 2026-12-27
+**Repo:** repository root of this checkout (`m4-coder-rs`, fork of `trymirai/uzu` `v0.7.14`, commit `af029280` + uncommitted Step 2–4 fixes on `fix/p1-hardening-and-hw-gate`)  
+**Target Hardware:** Apple M4 Pro (14-core CPU, 20-core Apple9 GPU, 48 GiB unified LPDDR5X, 273 GB/s), macOS (`arm64`), Xcode 27.3.
 
 ---
 
@@ -12,12 +12,10 @@
    ```bash
    sudo sysctl iogpu.wired_limit_mb=43008   # 42.0 GiB wired cap (6 GiB for OS/IDE)
    ```
-2. **Metal 4.1 Toolchain Path** (Xcode 27.2 `MetalToolchain` cryptex mount on this machine):
+2. **Metal 4.1 Toolchain Path** (Xcode 27.3 note: **leave `EXTERNAL_TOOLCHAINS_DIR` unset** on Xcode 27.3, as setting it breaks `xcrun --toolchain MetalToolchain`; only export it on older Xcode 27.2 hosts where required):
    ```bash
-   export EXTERNAL_TOOLCHAINS_DIR=/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.2.47.0.XeqYo9
-   export RUSTC_BOOTSTRAP=1   # Required because Homebrew rustc 1.100.1 is stable and uzu-engine tests use #![feature(custom_test_frameworks)]
+   export RUSTC_BOOTSTRAP=1   # Required because Homebrew rustc is stable and uzu-engine tests use #![feature(custom_test_frameworks)]
    ```
-   *(If the cryptex path changes after a reboot, run `xcodebuild -showComponent MetalToolchain` to read `Toolchain Search Path`.)*
 3. **Verify Commands:**
    ```bash
    # Fast CPU check (works offline, inside sandbox):
@@ -50,12 +48,18 @@
 - [`hermes_e2e_test.rs`](../../crates/legacy/cli/unit/server/hermes_e2e_test.rs) exercises `/v1/models`, sidecar thinking/content, sampling penalties, strict required tools, and Anchor C0 compaction through Rocket with a lightweight backend.
 - The benchmark harness remains at [`scripts/benchmarks/`](../../scripts/benchmarks/); run it on AC power and preserve model/manifest paths with reports.
 
-### Hardening Phases 1-7 (ADR-004 to ADR-011; code complete, hardware gates pending)
+### Hardening Phases 1-7 (ADR-004 to ADR-011; code complete, hardware gate partially passing — 2 open findings)
 Design choices, rationale and rollback for each phase are in [DECISIONS.md](./DECISIONS.md):
 - Phase 1 correctness fixes (ADR-004); Phase 2 loader validation, server limits, sidecar prompt fencing (ADR-005); Phase 3 memory lifecycle (ADR-006); Phase 4 ANE hardening, grammar cache key, DFlash/ThinkingGuard edge cases (ADR-007).
 - Process-wide governor accounting (ADR-008): reservations from all `Engine`s in a process share one total; `UZU_GOVERNOR_PER_ENGINE=1` restores per-engine accounting. Defaults: 42 GiB wired limit / 38.5 GiB high / 40 GiB critical on the fixed 48 GiB preset; host-derived limits are clamped to 0.875 x RAM, and a sysctl of 0 means 0.75 x RAM (`crates/uzu-engine/src/engine/governor.rs`).
-- Phase 5 sidecar routing, `--sidecar-routing static|auto` (ADR-009); Phase 6 prompt lookup, `--prompt-lookup` (ADR-010; gate `gate7_prompt_lookup_greedy_parity_and_speed` still to be run on the M4 Pro).
-- Phase 7 (ADR-011): server-side `stop`, SSE keep-alive, rate-limited auth log, MoE load reservation (`UZU_MOE_LOAD_RESERVE=0` disables), gate6b speed assertion skipped on battery (`UZU_GATE6B_MIN_TOKS` always asserts), parallel local tests with a `real-weights` nextest group, GitHub-hosted CI (`.github/workflows/m4-coder.yml`), launcher defaults. Still open: multi-turn ANE continuation, the objc2 `exception` feature, mmap-to-pread, a fully zero-copy body parse (reasons in ADR-011).
+- Phase 5 sidecar routing, `--sidecar-routing static|auto` (ADR-009); Phase 6 prompt lookup, `--prompt-lookup` (ADR-010).
+- Phase 7 (ADR-011): server-side `stop`, SSE keep-alive, rate-limited auth log, MoE load reservation (`UZU_MOE_LOAD_RESERVE=0` disables; audited wired identically in `ollama_model.rs` and `language_model/mod.rs`), gate6b speed assertion skipped on battery (`UZU_GATE6B_MIN_TOKS` always asserts), parallel local tests with a `real-weights` nextest group, GitHub-hosted CI (`.github/workflows/m4-coder.yml`), launcher defaults. Commit `af029280` wraps cold `xgrammar-rs` compilation in `tokio::task::spawn_blocking`.
+- **2026-12-27 M4 Pro Hardware Gate (`fix/p1-hardening-and-hw-gate`, AC power, `iogpu.wired_limit_mb=43008`):**
+  - Logs: baseline `/Users/saran/Code/m4-coder-rs-logs/20261227-130740`, targeted re-run `/Users/saran/Code/m4-coder-rs-logs/20261227-143224`.
+  - **PASS (baseline + re-run):** `metal-build`, `server-crates` (`cli` 230/230, 1 ignored), `governor-double-load` (3/3), `ane-long` (`gate9` 16/16 parity 4096..16384; Metal `1913→1715 tok/s` vs ANE `324→100 tok/s`), `real_weights` (6/6: MXFP8 `255.5 GB/s`, NVFP4 `205.8 GB/s`, Governor @1M `34.61 GiB < 38.50 GiB`, LFM3 `102.8 tok/s`, Qwen4 `43.4 tok/s`, `tg128 49.55 tok/s @ 22.69 GiB`), `gate5_soak`, `gate6c` (parity/leak/concurrent/live_stream/gate6e), `gate3`, `gate12_screened_head` (`84.13`/`80.76`, 288 identical), `moe_test::test_nvfp4_weight_encoding` (1/1, `0.35s`), `swa_ring_rewind_past_capacity_never_panics` (1/1, `0.16s`), `state_snapshot` (5/5, `0.58s`), `radix_cache` (30/30 incl. `gate3`), `gate5_prompt_restore_point_two_turn_retry` (1/1, `1.41s`; on=`604/608`, off=`0/608`), `gate8_lookup_deep_verify_parity_and_runs` (`--release`, 1/1, `119.12s`; 100% parity all 9×2 modes, `copy Some(63) adaptive=191.90 tok/s (1.59x)`, `low-copy Some(127) adaptive=84.41 tok/s (0.99x)`), and `server-smoke` (RSS `12.39 GiB`, `spec_tokens_per_pass=2.52`, prefix cache `2004/1959`, SIGINT `1s`, `shared_engines=1`).
+  - **Open FAIL #1 — `gate7_prompt_lookup_greedy_parity_and_speed` (`--release`):** `copy greedy` (`off=91.65`, `on=121.12 tok/s`, `1.32x`) and `copy stochastic` (`off=85.55`, `on=121.32 tok/s`) PASS 100% parity; `u32::MAX` (`4294967295`) NaN/Inf leak is **FIXED** by `float4` accumulation in `moe_common.h::project_dot_rows`; `coding greedy` (`off=53.27`, `on=66.10 tok/s`, `1.24x`) matches **144/144 tokens through EOS `248046` + `198,248044,248044`**, then flips at post-EOS token 145 (`ctx=199`, `14162` vs `2` in a flat logit tie where `half4` vs `float4` with lookup off also flips `33` vs `2`).
+  - **Open FAIL #2 — `ane-cap` & `compactor-contention` (`20261227-143224`):** Fixing the SWA ring panic eliminated the accidental reset to `context_length=0` on `lfm3-sidecar`, so radix cache now restores the 4-token chat-header prefix (`4 cached`). Because `try_ane_lfm3_prefill` (`stream.rs:825`) rejects any `context_length != 0`, `ane-cap` logged `non-zero prefix context (4 tokens)` on `4094` (after request 1 `4112` correctly rejected `> 4096`) and `compactor-contention` fell back to Metal on 29/30 concurrent sidecar requests (`53.38 -> 11.25 tok/s`, drop `78.9%` vs `10%`, RSS `19.35 GiB`). Also `scripts/run-m4-coder-server.sh` still sets `UZU_ANE_PREFILL_MAX_TOKENS=8192` unless overridden.
+- Still open (ADR-011): multi-turn ANE continuation, the objc2 `exception` feature, mmap-to-pread, a fully zero-copy body parse.
 
 ### Baseline & Local Docs
 - Cloned `rssaranece94/m4-coder-rs` (`uzu v0.7.14`), ran `cargo fetch` (all crates cached offline including `mtl-rs v0.5.4`, `objc2-metal v0.3.2`, `xgrammar-rs v0.2.8`).

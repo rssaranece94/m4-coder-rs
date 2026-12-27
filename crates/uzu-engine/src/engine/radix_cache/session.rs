@@ -452,6 +452,20 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                     self.radix_cache.remove_checkpoint(ckpt_id);
                     self.release_checkpoint_resources(ckpt_id);
                 },
+                Err(CheckpointError::NeedsReset) => {
+                    // `restore_checkpoint_internal` already reset `state` to empty; force a clean
+                    // re-prefill from token 0 instead of panicking on an overwritten SWA ring.
+                    eprintln!(
+                        "uzu: checkpoint {ckpt_id:?} requires full state reset (overwritten SWA ring); replaying from 0"
+                    );
+                    return Ok(PrefixResumePlan {
+                        matched_tokens: 0,
+                        restored_checkpoint_len: 0,
+                        replay_start: 0,
+                        reclaimed_sparse_bytes: 0,
+                        restore_elapsed_us: start.elapsed().as_micros() as u64,
+                    });
+                },
                 Err(err) => return Err(err),
             }
         }
@@ -652,10 +666,16 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                         rope_position,
                         ..
                     } => {
-                        layer_state.restore_cpu(layer_snap).map_err(CheckpointError::Backend)?;
-                        reclaimed_sparse_bytes += layer_state
-                            .rewind_kv(*context_length, *rope_position, unmap_freed_sparse)
-                            .map_err(CheckpointError::Backend)?;
+                        if !layer_state.try_restore_cpu(layer_snap).map_err(CheckpointError::Backend)? {
+                            return Err(CheckpointError::NeedsReset);
+                        }
+                        let Some(reclaimed) = layer_state
+                            .try_rewind_kv(*context_length, *rope_position, unmap_freed_sparse)
+                            .map_err(CheckpointError::Backend)?
+                        else {
+                            return Err(CheckpointError::NeedsReset);
+                        };
+                        reclaimed_sparse_bytes += reclaimed;
                     },
                     LayerStateSnapshot::DeltaNet {
                         is_empty,

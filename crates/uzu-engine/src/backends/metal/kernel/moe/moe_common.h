@@ -276,15 +276,15 @@ METAL_FUNC void project_dot_rows(
     EmitFn emit
 ) {
   if (mat.expert_format == MoeExpertFormat::Nvfp4) {
-    if ((mat.in_dim % 32u) == 0u && (row_count % 4u) == 0u) {
-      const uint k_vecs = mat.in_dim / 32u;
-      const uint lanes = (k_vecs <= 16u && (k_vecs & (k_vecs - 1u)) == 0u) ? k_vecs : 32u;
-      const uint groups = 32u / lanes;
+    const uint k_vecs = mat.in_dim / 32u;
+    const uint lanes = (k_vecs <= 16u && (k_vecs & (k_vecs - 1u)) == 0u) ? k_vecs : 32u;
+    const uint groups = 32u / lanes;
+    const uint step_rows = max(4u, groups);
+    if ((mat.in_dim % 32u) == 0u && k_vecs > 0u && (row_count % step_rows) == 0u) {
       const uint group = lane / lanes;
       const uint k_lane = lane % lanes;
       const device uint4* w_u128 = reinterpret_cast<const device uint4*>(mat.w);
       const device ushort* scales_u16 = reinterpret_cast<const device ushort*>(mat.scales);
-      const uint step_rows = max(4u, groups);
 
       for (uint r = row_start; r < row_start + row_count; r += step_rows) {
         if (groups == 1u) {
@@ -300,16 +300,16 @@ METAL_FUNC void project_dot_rows(
             UZU_UNROLL(full)
             for (uint t = 0; t < M; ++t) {
               const uint x_off = x_base(t) + vec_idx * 4u;
-              half4 a0[4];
-              half4 a1[4];
+              float4 a0[4];
+              float4 a1[4];
               UZU_UNROLL(full)
               for (uint p = 0; p < 2u; ++p) {
                 const uint4 pkt0 = x[x_off + p];
                 const uint4 pkt1 = x[x_off + 2u + p];
-                a0[p * 2u + 0u] = half4(float4(as_type<bfloat4>(pkt0.xy)));
-                a0[p * 2u + 1u] = half4(float4(as_type<bfloat4>(pkt0.zw)));
-                a1[p * 2u + 0u] = half4(float4(as_type<bfloat4>(pkt1.xy)));
-                a1[p * 2u + 1u] = half4(float4(as_type<bfloat4>(pkt1.zw)));
+                a0[p * 2u + 0u] = float4(as_type<bfloat4>(pkt0.xy));
+                a0[p * 2u + 1u] = float4(as_type<bfloat4>(pkt0.zw));
+                a1[p * 2u + 0u] = float4(as_type<bfloat4>(pkt1.xy));
+                a1[p * 2u + 1u] = float4(as_type<bfloat4>(pkt1.zw));
               }
               UZU_UNROLL(full)
               for (uint j = 0; j < 4u; ++j) {
@@ -320,15 +320,15 @@ METAL_FUNC void project_dot_rows(
                 half4 hw1[4];
                 uzu::unpack_fp4_x8(w[j].z, hw1[0], hw1[1]);
                 uzu::unpack_fp4_x8(w[j].w, hw1[2], hw1[3]);
-                half4 d0 = 0.0h;
-                half4 d1 = 0.0h;
+                float4 d0 = 0.0f;
+                float4 d1 = 0.0f;
                 UZU_UNROLL(full)
                 for (uint u = 0; u < 4u; ++u) {
-                  d0 = fma(a0[u], hw0[u], d0);
-                  d1 = fma(a1[u], hw1[u], d1);
+                  d0 = fma(a0[u], float4(hw0[u]), d0);
+                  d1 = fma(a1[u], float4(hw1[u]), d1);
                 }
-                acc[t][j] += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w)) +
-                             float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
+                acc[t][j] += float(s_h.x) * ((d0.x + d0.y) + (d0.z + d0.w)) +
+                             float(s_h.y) * ((d1.x + d1.y) + (d1.z + d1.w));
               }
             }
           }
@@ -343,9 +343,9 @@ METAL_FUNC void project_dot_rows(
             }
           }
         } else {
-          // k_vecs == lanes <= 16: each sub-group of `lanes` threads computes 2 or 4 rows independently.
+          // k_vecs == lanes <= 16: each sub-group of `lanes` threads computes 1, 2, or 4 rows independently.
           const uint row_idx = r + group;
-          const uint rows_per_sub = 4u / groups;
+          const uint rows_per_sub = max(1u, 4u / groups);
           float acc[M][4] = {};
           for (uint vec_idx = k_lane; vec_idx < k_vecs; vec_idx += lanes) {
             uint4 w[4];
@@ -358,16 +358,16 @@ METAL_FUNC void project_dot_rows(
             UZU_UNROLL(full)
             for (uint t = 0; t < M; ++t) {
               const uint x_off = x_base(t) + vec_idx * 4u;
-              half4 a0[4];
-              half4 a1[4];
+              float4 a0[4];
+              float4 a1[4];
               UZU_UNROLL(full)
               for (uint p = 0; p < 2u; ++p) {
                 const uint4 pkt0 = x[x_off + p];
                 const uint4 pkt1 = x[x_off + 2u + p];
-                a0[p * 2u + 0u] = half4(float4(as_type<bfloat4>(pkt0.xy)));
-                a0[p * 2u + 1u] = half4(float4(as_type<bfloat4>(pkt0.zw)));
-                a1[p * 2u + 0u] = half4(float4(as_type<bfloat4>(pkt1.xy)));
-                a1[p * 2u + 1u] = half4(float4(as_type<bfloat4>(pkt1.zw)));
+                a0[p * 2u + 0u] = float4(as_type<bfloat4>(pkt0.xy));
+                a0[p * 2u + 1u] = float4(as_type<bfloat4>(pkt0.zw));
+                a1[p * 2u + 0u] = float4(as_type<bfloat4>(pkt1.xy));
+                a1[p * 2u + 1u] = float4(as_type<bfloat4>(pkt1.zw));
               }
               for (uint j = 0; j < rows_per_sub; ++j) {
                 const half4 s_h = uzu::e4m3x4_to_half4(uint(s_pair[j]));
@@ -377,15 +377,15 @@ METAL_FUNC void project_dot_rows(
                 half4 hw1[4];
                 uzu::unpack_fp4_x8(w[j].z, hw1[0], hw1[1]);
                 uzu::unpack_fp4_x8(w[j].w, hw1[2], hw1[3]);
-                half4 d0 = 0.0h;
-                half4 d1 = 0.0h;
+                float4 d0 = 0.0f;
+                float4 d1 = 0.0f;
                 UZU_UNROLL(full)
                 for (uint u = 0; u < 4u; ++u) {
-                  d0 = fma(a0[u], hw0[u], d0);
-                  d1 = fma(a1[u], hw1[u], d1);
+                  d0 = fma(a0[u], float4(hw0[u]), d0);
+                  d1 = fma(a1[u], float4(hw1[u]), d1);
                 }
-                acc[t][j] += float(s_h.x) * (float(d0.x) + float(d0.y) + float(d0.z) + float(d0.w)) +
-                             float(s_h.y) * (float(d1.x) + float(d1.y) + float(d1.z) + float(d1.w));
+                acc[t][j] += float(s_h.x) * ((d0.x + d0.y) + (d0.z + d0.w)) +
+                             float(s_h.y) * ((d1.x + d1.y) + (d1.z + d1.w));
               }
             }
           }
@@ -396,7 +396,7 @@ METAL_FUNC void project_dot_rows(
               for (uint step = 1u; step < lanes; step *= 2u) {
                 v += simd_shuffle_xor(v, step);
               }
-              if (k_lane == 0u && group < 4u) {
+              if (k_lane == 0u) {
                 emit(t, row_idx + j * groups, v * mat.global_scale);
               }
             }
