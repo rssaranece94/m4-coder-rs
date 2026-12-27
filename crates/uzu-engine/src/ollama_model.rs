@@ -87,12 +87,36 @@ struct HfLfm3Config {
     eos_token_id: serde_json::Value,
 }
 
+const QWEN4_ENDOFTEXT_TOKEN_ID: u64 = 248_044;
+const QWEN4_IM_END_TOKEN_ID: u64 = 248_046;
+
 fn parse_stop_tokens(val: &serde_json::Value) -> Box<[u64]> {
     match val {
         serde_json::Value::Number(n) => n.as_u64().map(|id| vec![id].into_boxed_slice()).unwrap_or_default(),
         serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_u64()).collect::<Vec<_>>().into_boxed_slice(),
         _ => [].into(),
     }
+}
+
+/// Resolves Qwen4 chat stop tokens, preferring `<|im_end|>` from the tokenizer (falling back to
+/// `248046` when `hf.eos_token_id` is `248044`, Qwen4's `<|endoftext|>` pad/document separator).
+/// Leaves `NGramHashConfig.eos_token_id` untouched at `hf.eos_token_id` (`248044`).
+fn qwen4_chat_stop_tokens(
+    eos_token_id: &serde_json::Value,
+    tokenizer: Option<&Tokenizer>,
+) -> Box<[u64]> {
+    if let Some(im_end) = tokenizer.and_then(|tok| tok.token_to_id("<|im_end|>")).map(u64::from) {
+        return vec![im_end].into_boxed_slice();
+    }
+    let parsed = parse_stop_tokens(eos_token_id);
+    let filtered: Vec<u64> = parsed.iter().copied().filter(|&id| id != QWEN4_ENDOFTEXT_TOKEN_ID).collect();
+    if !filtered.is_empty() {
+        return filtered.into_boxed_slice();
+    }
+    if parsed.contains(&QWEN4_ENDOFTEXT_TOKEN_ID) {
+        return vec![QWEN4_IM_END_TOKEN_ID].into_boxed_slice();
+    }
+    parsed
 }
 
 fn rms_norm(
@@ -580,6 +604,7 @@ fn translate_qwen4<B: Backend>(
     cfg_val: &serde_json::Value,
     provider: &mut VirtualParameterProvider<'_, B>,
     governor: Arc<MemoryGovernor>,
+    tokenizer: Option<&Tokenizer>,
 ) -> std::io::Result<LanguageModelConfig> {
     let text_val = cfg_val.get("text_config").unwrap_or(cfg_val);
     let hf: HfQwen4TextConfig = serde_json::from_value(text_val.clone())
@@ -1151,7 +1176,7 @@ fn translate_qwen4<B: Backend>(
             embedding_norm_config: None,
         },
         generation_config: GenerationConfig {
-            stop_token_ids: parse_stop_tokens(&hf.eos_token_id),
+            stop_token_ids: qwen4_chat_stop_tokens(&hf.eos_token_id, tokenizer),
             temperature: Some(0.0),
             top_k: None,
             top_p: None,
@@ -1929,7 +1954,7 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
     let config = match model_type {
         "lfm3" => translate_lfm3(&manifest, &cfg_bytes, manifest.runner.as_deref() == Some("mlx"), &mut provider)?,
         "qwen4_moe" | "qwen4_moe_text" => {
-            translate_qwen4(&manifest, &cfg_val, &mut provider, engine.governor().clone())?
+            translate_qwen4(&manifest, &cfg_val, &mut provider, engine.governor().clone(), Some(tokenizer.as_ref()))?
         },
         other => {
             return Err(EngineLoadLanguageModelError::IO(std::io::Error::new(
