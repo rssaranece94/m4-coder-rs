@@ -25,6 +25,7 @@ pub struct AttentionCpuKernel {
 impl AttentionKernel for AttentionCpuKernel {
     type Backend = Cpu;
     type Error = CpuError;
+    type PagedKVCacheUpdate = ();
 
     fn new(
         _context: &CpuContext,

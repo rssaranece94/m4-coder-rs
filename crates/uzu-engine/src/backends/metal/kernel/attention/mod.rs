@@ -321,6 +321,7 @@ impl AttentionMetalKernel {
 impl AttentionKernel for AttentionMetalKernel {
     type Backend = Metal;
     type Error = MetalError;
+    type PagedKVCacheUpdate = paged::PagedKVCacheUpdateV2Metal;
 
     fn kv_layout(&self) -> KVLayout {
         let layout = if self.use_mxu {
@@ -333,6 +334,79 @@ impl AttentionKernel for AttentionMetalKernel {
 
     fn paged_kv_layout(&self) -> Option<PageBlockedHeadMajorLayout> {
         self.paged.as_ref().map(|(layout, _)| *layout)
+    }
+
+    fn create_paged_kv_update(
+        context: &MetalContext,
+        layout: PageBlockedHeadMajorLayout,
+    ) -> Result<Option<Self::PagedKVCacheUpdate>, MetalError> {
+        paged::PagedKVCacheUpdateV2Metal::new(context, layout).map(Some)
+    }
+
+    fn encode_paged_kv_update(
+        updater: &Self::PagedKVCacheUpdate,
+        kv_pages: impl BufferMut<Backend = Metal>,
+        bf16_sinks: Option<impl BufferMut<Backend = Metal>>,
+        copies: &[crate::backends::common::gpu_types::kv_cache_update::Copy],
+        _layout: PageBlockedHeadMajorLayout,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) {
+        updater.encode(kv_pages, bf16_sinks, copies, command_buffer);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_paged_v2(
+        &self,
+        qkvg: impl BufferRef<Backend = Metal>,
+        q_out: Option<impl BufferMut<Backend = Metal>>,
+        kv_pages: Option<impl BufferMut<Backend = Metal>>,
+        bf16_sinks: Option<impl BufferMut<Backend = Metal>>,
+        k_mean: Option<impl BufferRef<Backend = Metal>>,
+        rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
+        rope_grid: Option<crate::backends::common::gpu_types::rope::RoPEGridParams>,
+        trie: Option<impl BufferRef<Backend = Metal>>,
+        query_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        value_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        norm_params: crate::backends::common::gpu_types::qkv_norm::QKVNormParams,
+        rope_dim: Option<u32>,
+        rope_scale: Option<f32>,
+        rope_position_offset: Option<u32>,
+        kv_token_offset: u32,
+        input_row_stride: u32,
+        suffix_length: u32,
+        append_kv: bool,
+        has_queries: bool,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
+        let (_, paged) = self
+            .paged
+            .as_ref()
+            .ok_or_else(|| MetalError::InvalidArgument("prepare_paged_v2 called without paged layout".into()))?;
+        paged.encode_prepare_v2(
+            qkvg,
+            q_out,
+            kv_pages,
+            bf16_sinks,
+            k_mean,
+            rope_inverse_frequencies,
+            rope_grid,
+            trie,
+            query_norm_scales,
+            key_norm_scales,
+            value_norm_scales,
+            norm_params,
+            rope_dim,
+            rope_scale,
+            rope_position_offset,
+            kv_token_offset,
+            input_row_stride,
+            suffix_length,
+            append_kv,
+            has_queries,
+            command_buffer,
+        );
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

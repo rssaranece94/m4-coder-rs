@@ -215,6 +215,7 @@ fn swa_ring_rewind_past_capacity_never_panics() {
             suffix_capacity: suffix_cap,
             kv,
             kv_cache_update,
+            paged_kv_update: None,
             #[cfg(all(test, feature = "ane", target_os = "macos"))]
             capture_qkvg_for_test: false,
             #[cfg(all(test, feature = "ane", target_os = "macos"))]

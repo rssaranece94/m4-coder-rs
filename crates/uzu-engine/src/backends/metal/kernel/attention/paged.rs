@@ -4,8 +4,14 @@ use crate::{
     backends::{
         common::{
             Backend, BufferMut, BufferRef, CommandBufferEncoding,
-            gpu_types::{qkv_norm::QKVNormParams, rope::RoPEKind},
-            kernel::kv_page_layout::{KVQuantFormat, PagedAttentionConfig, QSA_BLOCK_TOKENS},
+            gpu_types::{
+                kv_cache_update::Copy as KVCacheCopy,
+                qkv_norm::QKVNormParams,
+                rope::{RoPEGridParams, RoPEKind},
+            },
+            kernel::kv_page_layout::{
+                KVQuantFormat, PageBlockedHeadMajorLayout, PagedAttentionConfig, QSA_BLOCK_TOKENS,
+            },
         },
         metal::{
             Metal,
@@ -13,8 +19,8 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             kernel::{
-                PagedApplyGateMetalKernel, PagedKVPrepareMetalKernel, PagedSplitKAttentionMetalKernel,
-                PagedSplitKCombineMetalKernel,
+                PagedApplyGateMetalKernel, PagedKVCacheUpdateV2MetalKernel, PagedKVPrepareMetalKernel,
+                PagedKVPrepareV2MetalKernel, PagedSplitKAttentionMetalKernel, PagedSplitKCombineMetalKernel,
             },
         },
     },
@@ -140,9 +146,179 @@ impl PagedKVPrepareMetal {
     }
 }
 
+/// Specialization flags used to pre-compile cached `PagedKVPrepareV2` pipelines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PagedPrepareSpec {
+    pub rope_kind: RoPEKind,
+    pub has_query_norm_scales: bool,
+    pub has_key_norm_scales: bool,
+    pub has_value_norm_scales: bool,
+    pub has_bf16_sinks: bool,
+    pub has_k_mean: bool,
+}
+
+impl Default for RoPEKind {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+/// Metal 4 wrapper for WAR-safe `PagedKVCacheUpdateV2`.
+pub struct PagedKVCacheUpdateV2Metal {
+    layout: PageBlockedHeadMajorLayout,
+    kernel: PagedKVCacheUpdateV2MetalKernel,
+}
+
+impl PagedKVCacheUpdateV2Metal {
+    pub fn new(
+        context: &MetalContext,
+        layout: PageBlockedHeadMajorLayout,
+    ) -> Result<Self, MetalError> {
+        let kernel = PagedKVCacheUpdateV2MetalKernel::new(
+            context,
+            layout.num_kv_heads,
+            layout.head_dim,
+            layout.format.uses_bf16_sinks(),
+        )?;
+        Ok(Self {
+            layout,
+            kernel,
+        })
+    }
+
+    pub fn encode(
+        &self,
+        kv_pages: impl BufferMut<Backend = Metal>,
+        bf16_sinks: Option<impl BufferMut<Backend = Metal>>,
+        copies: &[KVCacheCopy],
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        let meta = self.layout.unified_page_meta();
+        self.kernel.encode(
+            kv_pages,
+            bf16_sinks,
+            copies,
+            meta,
+            copies.len() as u32,
+            command_buffer,
+        );
+    }
+}
+
+/// Metal 4 wrapper for `PagedKVPrepareV2` (unified page, trie RoPE + padding guard, mRoPE, K-smoothing, BF16 sinks, Four-Over-Six NVFP4).
+pub struct PagedKVPrepareV2Metal {
+    config: PagedAttentionConfig,
+    num_q_heads: u32,
+    kernel: PagedKVPrepareV2MetalKernel,
+}
+
+impl PagedKVPrepareV2Metal {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        context: &MetalContext,
+        config: PagedAttentionConfig,
+        rope_kind: RoPEKind,
+        append_kv: bool,
+        has_queries: bool,
+        kv_only_input: bool,
+        has_query_norm_scales: bool,
+        has_key_norm_scales: bool,
+        has_value_norm_scales: bool,
+        is_trie: bool,
+        has_rope_grid: bool,
+        has_bf16_sinks: bool,
+        has_k_mean: bool,
+    ) -> Result<Self, MetalError> {
+        let kv_mode = metal_kv_mode(config.layout.format)?;
+        let kernel = PagedKVPrepareV2MetalKernel::new(
+            context,
+            config.data_type,
+            config.layout.head_dim,
+            kv_mode,
+            rope_kind,
+            config.layout.num_kv_heads,
+            append_kv,
+            has_queries,
+            has_query_norm_scales,
+            has_key_norm_scales,
+            has_value_norm_scales,
+            is_trie,
+            has_rope_grid,
+            has_bf16_sinks,
+            has_k_mean,
+        )?;
+        Ok(Self {
+            config,
+            num_q_heads: if kv_only_input {
+                0
+            } else {
+                config.num_q_heads
+            },
+            kernel,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &self,
+        qkvg: impl BufferRef<Backend = Metal>,
+        q_out: Option<impl BufferMut<Backend = Metal>>,
+        kv_pages: Option<impl BufferMut<Backend = Metal>>,
+        bf16_sinks: Option<impl BufferMut<Backend = Metal>>,
+        k_mean: Option<impl BufferRef<Backend = Metal>>,
+        rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
+        rope_grid: Option<RoPEGridParams>,
+        trie: Option<impl BufferRef<Backend = Metal>>,
+        query_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        value_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        norm_params: QKVNormParams,
+        rope_dim: Option<u32>,
+        rope_scale: Option<f32>,
+        rope_position_offset: Option<u32>,
+        kv_token_offset: u32,
+        input_row_stride: u32,
+        suffix_length: u32,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) {
+        let meta = self.config.layout.unified_page_meta();
+        self.kernel.encode(
+            qkvg,
+            q_out,
+            kv_pages,
+            bf16_sinks,
+            k_mean,
+            rope_inverse_frequencies,
+            rope_grid,
+            trie,
+            query_norm_scales,
+            key_norm_scales,
+            value_norm_scales,
+            norm_params,
+            meta,
+            self.num_q_heads,
+            rope_dim,
+            rope_scale,
+            rope_position_offset,
+            kv_token_offset,
+            input_row_stride,
+            suffix_length,
+            command_buffer,
+        );
+    }
+}
+
 /// Metal 4 Split-K FlashDecoding wrapper for 256 KiB page-blocked KV caches (`PagedSplitKAttention` + `PagedSplitKCombine`).
 pub struct PagedAttentionMetal {
     config: PagedAttentionConfig,
+    prepare_linear: PagedKVPrepareV2Metal,
+    prepare_trie: PagedKVPrepareV2Metal,
+    prepare_kv_only: PagedKVPrepareV2Metal,
+    prepare_mrope_grid: Option<PagedKVPrepareV2Metal>,
+    kv_update: PagedKVCacheUpdateV2Metal,
     dense: PagedSplitKAttentionMetalKernel,
     sparse: PagedSplitKAttentionMetalKernel,
     combine: PagedSplitKCombineMetalKernel,
@@ -154,9 +330,93 @@ impl PagedAttentionMetal {
         context: &MetalContext,
         config: PagedAttentionConfig,
     ) -> Result<Self, MetalError> {
+        let spec = PagedPrepareSpec {
+            has_bf16_sinks: config.layout.format.uses_bf16_sinks(),
+            has_k_mean: config.layout.format.uses_k_mean(),
+            ..Default::default()
+        };
+        Self::new_with_prepare_spec(context, config, spec)
+    }
+
+    pub fn new_with_prepare_spec(
+        context: &MetalContext,
+        config: PagedAttentionConfig,
+        spec: PagedPrepareSpec,
+    ) -> Result<Self, MetalError> {
         let kv_mode = metal_kv_mode(config.layout.format)?;
         let head_dim = config.layout.head_dim;
         let is_sliding_window = config.sliding_window_size.is_some();
+        let is_mrope = matches!(spec.rope_kind, RoPEKind::ContiguousGrid | RoPEKind::InterleavedGrid);
+        let linear_rope_kind = if is_mrope {
+            RoPEKind::Sequential
+        } else {
+            spec.rope_kind
+        };
+        let prepare_linear = PagedKVPrepareV2Metal::new(
+            context,
+            config,
+            linear_rope_kind,
+            true,
+            true,
+            false,
+            spec.has_query_norm_scales,
+            spec.has_key_norm_scales,
+            spec.has_value_norm_scales,
+            false,
+            false,
+            spec.has_bf16_sinks,
+            spec.has_k_mean,
+        )?;
+        let prepare_trie = PagedKVPrepareV2Metal::new(
+            context,
+            config,
+            linear_rope_kind,
+            true,
+            true,
+            false,
+            spec.has_query_norm_scales,
+            spec.has_key_norm_scales,
+            spec.has_value_norm_scales,
+            true,
+            false,
+            spec.has_bf16_sinks,
+            spec.has_k_mean,
+        )?;
+        let prepare_kv_only = PagedKVPrepareV2Metal::new(
+            context,
+            config,
+            linear_rope_kind,
+            true,
+            false,
+            true,
+            false,
+            spec.has_key_norm_scales,
+            spec.has_value_norm_scales,
+            false,
+            false,
+            spec.has_bf16_sinks,
+            spec.has_k_mean,
+        )?;
+        let prepare_mrope_grid = is_mrope
+            .then(|| {
+                PagedKVPrepareV2Metal::new(
+                    context,
+                    config,
+                    spec.rope_kind,
+                    true,
+                    true,
+                    false,
+                    spec.has_query_norm_scales,
+                    spec.has_key_norm_scales,
+                    spec.has_value_norm_scales,
+                    false,
+                    true,
+                    spec.has_bf16_sinks,
+                    spec.has_k_mean,
+                )
+            })
+            .transpose()?;
+        let kv_update = PagedKVCacheUpdateV2Metal::new(context, config.layout)?;
         let dense = PagedSplitKAttentionMetalKernel::new(
             context,
             head_dim,
@@ -171,11 +431,88 @@ impl PagedAttentionMetal {
         let apply_gate = PagedApplyGateMetalKernel::new(context, config.data_type)?;
         Ok(Self {
             config,
+            prepare_linear,
+            prepare_trie,
+            prepare_kv_only,
+            prepare_mrope_grid,
+            kv_update,
             dense,
             sparse,
             combine,
             apply_gate,
         })
+    }
+
+    /// Dispatches the cached WAR-safe `PagedKVCacheUpdateV2` kernel.
+    pub fn encode_kv_update_v2(
+        &self,
+        kv_pages: impl BufferMut<Backend = Metal>,
+        bf16_sinks: Option<impl BufferMut<Backend = Metal>>,
+        copies: &[KVCacheCopy],
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) {
+        self.kv_update.encode(kv_pages, bf16_sinks, copies, command_buffer);
+    }
+
+    /// Dispatches a pre-compiled `PagedKVPrepareV2` pipeline with zero per-call compilation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_prepare_v2(
+        &self,
+        qkvg: impl BufferRef<Backend = Metal>,
+        q_out: Option<impl BufferMut<Backend = Metal>>,
+        kv_pages: Option<impl BufferMut<Backend = Metal>>,
+        bf16_sinks: Option<impl BufferMut<Backend = Metal>>,
+        k_mean: Option<impl BufferRef<Backend = Metal>>,
+        rope_inverse_frequencies: Option<impl BufferRef<Backend = Metal>>,
+        rope_grid: Option<RoPEGridParams>,
+        trie: Option<impl BufferRef<Backend = Metal>>,
+        query_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        key_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        value_norm_scales: Option<impl BufferRef<Backend = Metal>>,
+        norm_params: QKVNormParams,
+        rope_dim: Option<u32>,
+        rope_scale: Option<f32>,
+        rope_position_offset: Option<u32>,
+        kv_token_offset: u32,
+        input_row_stride: u32,
+        suffix_length: u32,
+        append_kv: bool,
+        has_queries: bool,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) {
+        let _ = append_kv;
+        let kernel = if !has_queries {
+            &self.prepare_kv_only
+        } else if rope_grid.is_some() {
+            self.prepare_mrope_grid
+                .as_ref()
+                .expect("prepare_mrope_grid requested without mRoPE RoPEKind")
+        } else if trie.is_some() {
+            &self.prepare_trie
+        } else {
+            &self.prepare_linear
+        };
+        kernel.encode(
+            qkvg,
+            q_out,
+            kv_pages,
+            bf16_sinks,
+            k_mean,
+            rope_inverse_frequencies,
+            rope_grid,
+            trie,
+            query_norm_scales,
+            key_norm_scales,
+            value_norm_scales,
+            norm_params,
+            rope_dim,
+            rope_scale,
+            rope_position_offset,
+            kv_token_offset,
+            input_row_stride,
+            suffix_length,
+            command_buffer,
+        );
     }
 
     /// Selects a Split-K partition count in `[1, 32]` scaled to both active rows and KV length.

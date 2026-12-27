@@ -4,7 +4,10 @@ use std::ops::Range;
 
 use half::bf16;
 
-use crate::data_type::DataType;
+use crate::{
+    backends::common::gpu_types::kv_page_layout::UnifiedPageMeta,
+    data_type::DataType,
+};
 
 /// Hardware sparse page size on Apple Silicon (256 KiB).
 pub const SPARSE_PAGE_BYTES: usize = 262_144;
@@ -216,6 +219,24 @@ impl PageBlockedHeadMajorLayout {
             tpp -= QSA_BLOCK_TOKENS;
         }
         panic!("head_dim {} too large for 256 KiB unified page", self.head_dim);
+    }
+
+    /// Builds the GPU-facing [`UnifiedPageMeta`] descriptor matching `paged_kv.metal`.
+    pub fn unified_page_meta(&self) -> UnifiedPageMeta {
+        let offsets = self.unified_page_offsets();
+        UnifiedPageMeta {
+            tokens_per_page: offsets.tokens_per_page,
+            blocks_per_page: offsets.tokens_per_page / QSA_BLOCK_TOKENS,
+            max_pages_per_head: self.max_pages_per_head,
+            k_code_off: offsets.k_code_off as u32,
+            v_code_off: offsets.v_code_off as u32,
+            k_scale_off: offsets.k_scale_off as u32,
+            v_scale_off: offsets.v_scale_off as u32,
+            k_code_bytes_tok: self.k_code_bytes_per_token() as u32,
+            v_code_bytes_tok: self.v_code_bytes_per_token() as u32,
+            k_scale_bytes_tok: self.k_scale_bytes_per_token() as u32,
+            v_scale_bytes_tok: self.v_scale_bytes_per_token() as u32,
+        }
     }
 
     /// Size in bytes of the BF16 sink sidecar: `[num_kv_heads, 4 tokens, 2 (K,V), head_dim]` in BF16.

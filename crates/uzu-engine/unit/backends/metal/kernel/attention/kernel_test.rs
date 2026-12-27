@@ -770,3 +770,812 @@ fn radix_top_k_small_half() {
         }
     }
 }
+
+fn cpu_quant_dequant_int8(row: &[f32]) -> Vec<f32> {
+    let abs_max = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let scale = bf16::from_f32(if abs_max > 0.0 {
+        abs_max / 127.0
+    } else {
+        1.0
+    })
+    .to_f32();
+    row.iter().map(|&v| (v / scale).round_ties_even().clamp(-127.0, 127.0) * scale).collect()
+}
+
+fn cpu_quant_dequant_asym_u(
+    row: &[f32],
+    bits: u8,
+) -> Vec<f32> {
+    let q_max = ((1u32 << bits) - 1) as f32;
+    let v_min = row.iter().copied().fold(f32::INFINITY, f32::min);
+    let v_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let range = v_max - v_min;
+    let scale = bf16::from_f32(if range > 0.0 {
+        range / q_max
+    } else {
+        1.0
+    })
+    .to_f32();
+    let zero = bf16::from_f32(v_min).to_f32();
+    row.iter().map(|&v| zero + scale * ((v - zero) / scale).round_ties_even().clamp(0.0, q_max)).collect()
+}
+
+fn cpu_quant_dequant_nvfp4_fixed6(row: &[f32]) -> Vec<f32> {
+    use crate::backends::cpu::kernel::attention::paged::{e2m1_to_f32, e4m3_to_f32, float_to_e2m1, float_to_e4m3_scale};
+    let mut out = vec![0.0f32; row.len()];
+    for (g, chunk) in row.chunks_exact(16).enumerate() {
+        let g_max = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        if g_max < 1e-12 {
+            continue;
+        }
+        let s = e4m3_to_f32(float_to_e4m3_scale(g_max / 6.0));
+        let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+        for (i, &v) in chunk.iter().enumerate() {
+            out[g * 16 + i] = e2m1_to_f32(float_to_e2m1(v * inv)) * s;
+        }
+    }
+    out
+}
+
+fn cpu_quant_dequant_nvfp4_four_over_six(row: &[f32]) -> Vec<f32> {
+    use crate::backends::cpu::kernel::attention::paged::{e2m1_to_f32, e4m3_to_f32, float_to_e2m1, float_to_e4m3_scale};
+    let mut out = vec![0.0f32; row.len()];
+    for (g, chunk) in row.chunks_exact(16).enumerate() {
+        let g_max = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        if g_max < 1e-12 {
+            continue;
+        }
+        let s6 = e4m3_to_f32(float_to_e4m3_scale(g_max / 6.0));
+        let s4 = e4m3_to_f32(float_to_e4m3_scale(g_max / 4.0));
+        let inv6 = if s6 > 0.0 { 1.0 / s6 } else { 0.0 };
+        let inv4 = if s4 > 0.0 { 1.0 / s4 } else { 0.0 };
+        let mut mse6 = 0.0f32;
+        let mut mse4 = 0.0f32;
+        let mut r6 = [0.0f32; 16];
+        let mut r4 = [0.0f32; 16];
+        for i in 0..16 {
+            r6[i] = e2m1_to_f32(float_to_e2m1(chunk[i] * inv6)) * s6;
+            r4[i] = e2m1_to_f32(float_to_e2m1(chunk[i] * inv4)) * s4;
+            mse6 += (chunk[i] - r6[i]) * (chunk[i] - r6[i]);
+            mse4 += (chunk[i] - r4[i]) * (chunk[i] - r4[i]);
+        }
+        let chosen = if mse4 < mse6 { r4 } else { r6 };
+        out[g * 16..(g + 1) * 16].copy_from_slice(&chosen);
+    }
+    out
+}
+
+fn cosine_sim(
+    a: &[f32],
+    b: &[f32],
+) -> f32 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xd = x as f64;
+        let yd = y as f64;
+        dot += xd * yd;
+        na += xd * xd;
+        nb += yd * yd;
+    }
+    if na == 0.0 && nb == 0.0 {
+        return 1.0;
+    }
+    (dot / (na.sqrt() * nb.sqrt())) as f32
+}
+
+fn cpu_wht(row: &mut [f32]) {
+    let mut width = 1;
+    while width < row.len() {
+        for block in row.chunks_exact_mut(2 * width) {
+            let (left, right) = block.split_at_mut(width);
+            for (a, b) in left.iter_mut().zip(right) {
+                (*a, *b) = (*a + *b, *a - *b);
+            }
+        }
+        width <<= 1;
+    }
+    let scale = (row.len() as f32).sqrt().recip();
+    for v in row.iter_mut() {
+        *v *= scale;
+    }
+}
+
+fn cpu_apply_rotation_sign_and_wht(row: &mut [f32]) {
+    for (c, v) in row.iter_mut().enumerate() {
+        let sign = if (kv_layout::ROTATION_SIGN_BITS[c / 32 % 8] >> (c % 32)) & 1 != 0 {
+            -1.0
+        } else {
+            1.0
+        };
+        *v *= sign;
+    }
+    cpu_wht(row);
+}
+
+fn cpu_dequant_unified_token(
+    pages: &[u8],
+    layout: &crate::backends::common::kernel::kv_page_layout::PageBlockedHeadMajorLayout,
+    kv_head: u32,
+    tok: u32,
+    is_key: bool,
+) -> Vec<f32> {
+    use crate::backends::{
+        common::kernel::kv_page_layout::{KVQuantFormat, SPARSE_PAGE_BYTES},
+        cpu::kernel::attention::paged::{e2m1_to_f32, e4m3_to_f32},
+    };
+    let meta = layout.unified_page_meta();
+    let page = tok / meta.tokens_per_page;
+    let tip = tok % meta.tokens_per_page;
+    let pbase = (kv_head as usize * meta.max_pages_per_head as usize + page as usize) * SPARSE_PAGE_BYTES;
+    let dim = layout.head_dim as usize;
+    let mut out = vec![0.0f32; dim];
+
+    let (code_off, scale_off) = if is_key {
+        (
+            pbase + meta.k_code_off as usize + tip as usize * meta.k_code_bytes_tok as usize,
+            pbase + meta.k_scale_off as usize + tip as usize * meta.k_scale_bytes_tok as usize,
+        )
+    } else {
+        (
+            pbase + meta.v_code_off as usize + tip as usize * meta.v_code_bytes_tok as usize,
+            pbase + meta.v_scale_off as usize + tip as usize * meta.v_scale_bytes_tok as usize,
+        )
+    };
+
+    match layout.format {
+        KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => {
+            for g in 0..(dim / 16) {
+                let s = e4m3_to_f32(pages[scale_off + g]);
+                for b in 0..8 {
+                    let byte = pages[code_off + g * 8 + b];
+                    out[g * 16 + 2 * b] = e2m1_to_f32(byte & 0xF) * s;
+                    out[g * 16 + 2 * b + 1] = e2m1_to_f32(byte >> 4) * s;
+                }
+            }
+        },
+        KVQuantFormat::Int8Wht => {
+            let s = bf16::from_le_bytes([pages[scale_off], pages[scale_off + 1]]).to_f32();
+            for c in 0..dim {
+                out[c] = (pages[code_off + c] as i8) as f32 * s;
+            }
+        },
+        KVQuantFormat::AsymmetricWht {
+            v_bits,
+            ..
+        } => {
+            if is_key {
+                let s = bf16::from_le_bytes([pages[scale_off], pages[scale_off + 1]]).to_f32();
+                for c in 0..dim {
+                    out[c] = (pages[code_off + c] as i8) as f32 * s;
+                }
+            } else {
+                let s = bf16::from_le_bytes([pages[scale_off], pages[scale_off + 1]]).to_f32();
+                let z = bf16::from_le_bytes([pages[scale_off + 2], pages[scale_off + 3]]).to_f32();
+                match v_bits {
+                    4 => {
+                        for b in 0..(dim / 2) {
+                            let byte = pages[code_off + b];
+                            out[2 * b] = z + s * (byte & 0xF) as f32;
+                            out[2 * b + 1] = z + s * (byte >> 4) as f32;
+                        }
+                    },
+                    3 => {
+                        for g in 0..(dim / 8) {
+                            let p = (pages[code_off + g * 3] as u32)
+                                | ((pages[code_off + g * 3 + 1] as u32) << 8)
+                                | ((pages[code_off + g * 3 + 2] as u32) << 16);
+                            for k in 0..8 {
+                                out[g * 8 + k] = z + s * ((p >> (3 * k)) & 7) as f32;
+                            }
+                        }
+                    },
+                    _ => unreachable!(),
+                }
+            }
+        },
+    }
+    out
+}
+
+#[uzu_test]
+fn paged_kv_update_v2_non_contiguous_and_chained_compaction() {
+    use crate::backends::{
+        common::{
+            gpu_types::kv_cache_update::Copy as KVCacheCopy,
+            kernel::kv_page_layout::{
+                KVQuantFormat, PAGED_BF16_SINK_TOKENS, PageBlockedHeadMajorLayout, SPARSE_PAGE_BYTES,
+            },
+        },
+        metal::kernel::attention::paged::PagedKVCacheUpdateV2Metal,
+    };
+
+    let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
+    let formats = [
+        (
+            256u32,
+            KVQuantFormat::AsymmetricWht {
+                k_bits: 8,
+                v_bits: 4,
+            },
+        ),
+        (
+            256,
+            KVQuantFormat::AsymmetricWht {
+                k_bits: 8,
+                v_bits: 3,
+            },
+        ),
+        (256, KVQuantFormat::Nvfp4Wht),
+        (128, KVQuantFormat::Int8Wht),
+    ];
+
+    for (head_dim, format) in formats {
+        let num_kv_heads = 2u32;
+        let max_pages = 2u32; // Exercises cross-page copy!
+        let layout = PageBlockedHeadMajorLayout::new(head_dim, num_kv_heads, max_pages, format, None);
+        let meta = layout.unified_page_meta();
+        let tpp = meta.tokens_per_page;
+        let updater = PagedKVCacheUpdateV2Metal::new(&metal, layout).unwrap();
+
+        let total_bytes = layout.total_buffer_bytes();
+        let mut init = vec![0u8; total_bytes];
+        let fill_tok = |buf: &mut [u8], kv_head: u32, tok: u32, tag: u8| {
+            let page = tok / tpp;
+            let tip = tok % tpp;
+            let pbase = (kv_head as usize * max_pages as usize + page as usize) * SPARSE_PAGE_BYTES;
+            for (off, len, region_tag) in [
+                (meta.k_code_off as usize, meta.k_code_bytes_tok as usize, 1u8),
+                (meta.v_code_off as usize, meta.v_code_bytes_tok as usize, 2u8),
+                (meta.k_scale_off as usize, meta.k_scale_bytes_tok as usize, 3u8),
+                (meta.v_scale_off as usize, meta.v_scale_bytes_tok as usize, 4u8),
+            ] {
+                let start = pbase + off + tip as usize * len;
+                for i in 0..len {
+                    buf[start + i] = tag.wrapping_mul(31).wrapping_add(kv_head as u8 * 7).wrapping_add(region_tag).wrapping_add(i as u8);
+                }
+            }
+        };
+
+        // 1. Non-contiguous tree accept [0, 2, 5] across page boundary (prefix = tpp - 1)
+        let prefix = tpp - 1;
+        let mut expected = init.clone();
+        for h in 0..num_kv_heads {
+            for idx in 0..6u32 {
+                fill_tok(&mut init, h, prefix + idx, 10 + idx as u8);
+                fill_tok(&mut expected, h, prefix + idx, 10 + idx as u8);
+            }
+        }
+        // Accepting [0, 2, 5] emits Copy(prefix+2 -> prefix+1), Copy(prefix+5 -> prefix+2).
+        let copies_tree = [
+            KVCacheCopy {
+                source: prefix + 2,
+                destination: prefix + 1,
+            },
+            KVCacheCopy {
+                source: prefix + 5,
+                destination: prefix + 2,
+            },
+        ];
+        // Compute reference sequentially
+        for copy in copies_tree {
+            for h in 0..num_kv_heads {
+                let sp = (h as usize * max_pages as usize + (copy.source / tpp) as usize) * SPARSE_PAGE_BYTES;
+                let dp = (h as usize * max_pages as usize + (copy.destination / tpp) as usize) * SPARSE_PAGE_BYTES;
+                let st = (copy.source % tpp) as usize;
+                let dt = (copy.destination % tpp) as usize;
+                for (off, len) in [
+                    (meta.k_code_off as usize, meta.k_code_bytes_tok as usize),
+                    (meta.v_code_off as usize, meta.v_code_bytes_tok as usize),
+                    (meta.k_scale_off as usize, meta.k_scale_bytes_tok as usize),
+                    (meta.v_scale_off as usize, meta.v_scale_bytes_tok as usize),
+                ] {
+                    let src_slice = expected[sp + off + st * len..sp + off + (st + 1) * len].to_vec();
+                    expected[dp + off + dt * len..dp + off + (dt + 1) * len].copy_from_slice(&src_slice);
+                }
+            }
+        }
+
+        let mut kv_buf = create_buffer_with_data::<Metal, u8>(&metal, &init);
+        let mut sinks_buf = format.uses_bf16_sinks().then(|| {
+            let s: Vec<bf16> = (0..(layout.bf16_sink_buffer_bytes() / 2)).map(|i| bf16::from_f32(i as f32 * 0.25)).collect();
+            create_buffer_with_data::<Metal, bf16>(&metal, &s)
+        });
+        let mut cmd = metal.create_command_buffer(None, None).unwrap();
+        updater.encode(&mut kv_buf, sinks_buf.as_mut(), &copies_tree, &mut cmd);
+        submit_command_buffer(cmd);
+        let actual = buffer_to_vec::<Metal, u8>(&metal, &kv_buf);
+        assert_eq!(actual, expected, "non-contiguous [0,2,5] mismatch for D={head_dim} {format:?}");
+
+        // 2. Chained WAR-sensitive accept [1, 2, 3] starting from 0:
+        // Copy(1 -> 0), Copy(2 -> 1), Copy(3 -> 2) — also verifies bf16_sinks compaction!
+        let mut init2 = vec![0u8; total_bytes];
+        let mut exp2 = vec![0u8; total_bytes];
+        for h in 0..num_kv_heads {
+            for idx in 0..4u32 {
+                fill_tok(&mut init2, h, idx, 50 + idx as u8);
+                fill_tok(&mut exp2, h, idx, 50 + idx as u8);
+            }
+        }
+        let copies_chain = [
+            KVCacheCopy {
+                source: 1,
+                destination: 0,
+            },
+            KVCacheCopy {
+                source: 2,
+                destination: 1,
+            },
+            KVCacheCopy {
+                source: 3,
+                destination: 2,
+            },
+        ];
+        let init_sinks: Vec<bf16> =
+            (0..(layout.bf16_sink_buffer_bytes() / 2)).map(|i| bf16::from_f32(1.0 + i as f32 * 0.125)).collect();
+        let mut exp_sinks = init_sinks.clone();
+        for copy in copies_chain {
+            for h in 0..num_kv_heads {
+                let sp = h as usize * max_pages as usize * SPARSE_PAGE_BYTES;
+                let dp = sp;
+                for (off, len) in [
+                    (meta.k_code_off as usize, meta.k_code_bytes_tok as usize),
+                    (meta.v_code_off as usize, meta.v_code_bytes_tok as usize),
+                    (meta.k_scale_off as usize, meta.k_scale_bytes_tok as usize),
+                    (meta.v_scale_off as usize, meta.v_scale_bytes_tok as usize),
+                ] {
+                    let s = exp2[sp + off + copy.source as usize * len..sp + off + (copy.source as usize + 1) * len]
+                        .to_vec();
+                    exp2[dp + off + copy.destination as usize * len..dp + off + (copy.destination as usize + 1) * len]
+                        .copy_from_slice(&s);
+                }
+                if format.uses_bf16_sinks()
+                    && copy.source < PAGED_BF16_SINK_TOKENS
+                    && copy.destination < PAGED_BF16_SINK_TOKENS
+                {
+                    let stride = 2 * head_dim as usize;
+                    let sb = (h as usize * PAGED_BF16_SINK_TOKENS as usize + copy.source as usize) * stride;
+                    let db = (h as usize * PAGED_BF16_SINK_TOKENS as usize + copy.destination as usize) * stride;
+                    let s = exp_sinks[sb..sb + stride].to_vec();
+                    exp_sinks[db..db + stride].copy_from_slice(&s);
+                }
+            }
+        }
+        let mut kv_buf2 = create_buffer_with_data::<Metal, u8>(&metal, &init2);
+        let mut sinks_buf2 =
+            format.uses_bf16_sinks().then(|| create_buffer_with_data::<Metal, bf16>(&metal, &init_sinks));
+        let mut cmd2 = metal.create_command_buffer(None, None).unwrap();
+        updater.encode(&mut kv_buf2, sinks_buf2.as_mut(), &copies_chain, &mut cmd2);
+        submit_command_buffer(cmd2);
+        let actual2 = buffer_to_vec::<Metal, u8>(&metal, &kv_buf2);
+        assert_eq!(actual2, exp2, "chained [1,2,3] WAR mismatch for D={head_dim} {format:?}");
+        if let Some(sb) = sinks_buf2 {
+            let actual_sinks = buffer_to_vec::<Metal, bf16>(&metal, &sb);
+            assert_eq!(actual_sinks, exp_sinks, "bf16_sinks chained [1,2,3] mismatch for D={head_dim} {format:?}");
+        }
+
+        // 3. Edge case: src >= 4 copied into dst < 4 must dequantize NVFP4 src into bf16_sinks[dst].
+        if format.uses_bf16_sinks() {
+            let mut init3 = vec![0u8; total_bytes];
+            for h in 0..num_kv_heads {
+                fill_tok(&mut init3, h, 5, 77);
+            }
+            let init_sinks3 = vec![bf16::from_bits(0x1234); layout.bf16_sink_buffer_bytes() / 2];
+            let mut kv_buf3 = create_buffer_with_data::<Metal, u8>(&metal, &init3);
+            let mut sinks_buf3 = create_buffer_with_data::<Metal, bf16>(&metal, &init_sinks3);
+            let copy_edge = [KVCacheCopy {
+                source: 5,
+                destination: 1,
+            }];
+            let mut cmd3 = metal.create_command_buffer(None, None).unwrap();
+            updater.encode(&mut kv_buf3, Some(&mut sinks_buf3), &copy_edge, &mut cmd3);
+            submit_command_buffer(cmd3);
+            let actual_sinks3 = buffer_to_vec::<Metal, bf16>(&metal, &sinks_buf3);
+            for h in 0..num_kv_heads {
+                let expected_k = cpu_dequant_unified_token(&init3, &layout, h, 5, true);
+                let expected_v = cpu_dequant_unified_token(&init3, &layout, h, 5, false);
+                let k_base = (h as usize * PAGED_BF16_SINK_TOKENS as usize + 1) * 2 * head_dim as usize;
+                let v_base = k_base + head_dim as usize;
+                for c in 0..head_dim as usize {
+                    assert_eq!(
+                        actual_sinks3[k_base + c].to_bits(),
+                        bf16::from_f32(expected_k[c]).to_bits(),
+                        "bf16_sinks dequant K mismatch h={h} c={c}"
+                    );
+                    assert_eq!(
+                        actual_sinks3[v_base + c].to_bits(),
+                        bf16::from_f32(expected_v[c]).to_bits(),
+                        "bf16_sinks dequant V mismatch h={h} c={c}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[uzu_test]
+fn paged_kv_prepare_v2_trie_padding_isolation_and_mrope() {
+    use crate::backends::{
+        common::{
+            gpu_types::rope::RoPEGridParams,
+            kernel::kv_page_layout::{
+                KVQuantFormat, PageBlockedHeadMajorLayout, PagedAttentionConfig, SPARSE_PAGE_BYTES,
+            },
+        },
+        metal::kernel::attention::paged::PagedKVPrepareV2Metal,
+    };
+
+    let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
+    let head_dim = 128u32;
+    let num_q_heads = 4u32;
+    let num_kv_heads = 2u32;
+    let suffix = 4u32;
+    let rope_dim = 64u32;
+    let format = KVQuantFormat::Nvfp4Wht;
+    let layout = PageBlockedHeadMajorLayout::new(head_dim, num_kv_heads, 1, format, None);
+    let config = PagedAttentionConfig {
+        layout,
+        num_q_heads,
+        data_type: DataType::BF16,
+        is_causal: true,
+        sliding_window_size: None,
+        scale: None,
+        has_sinks: false,
+    };
+
+    let mut rng = SmallRng::seed_from_u64(101);
+    let stride = (num_q_heads + 2 * num_kv_heads) * head_dim;
+    let qkvg: Vec<bf16> = (0..(suffix * stride)).map(|_| bf16::from_f32(rng.random_range(-1.0..1.0))).collect();
+    let inv_freq: Vec<f32> = (0..(rope_dim / 2)).map(|i| 10_000.0f32.powf(-(2.0 * i as f32) / rope_dim as f32)).collect();
+    let k_mean: Vec<f32> = (0..(num_kv_heads * head_dim)).map(|i| ((i as f32) * 0.1).sin() * 0.2).collect();
+
+    // Row 2 is a padding row (trie_start == u32::MAX); row 3 has height 1 (same depth as row 1).
+    let trie_nodes = vec![
+        GpuTrieNode {
+            trie_start: 0,
+            trie_end: 3,
+            height: 0,
+            parent: -1,
+        },
+        GpuTrieNode {
+            trie_start: 1,
+            trie_end: 1,
+            height: 1,
+            parent: 0,
+        },
+        GpuTrieNode {
+            trie_start: u32::MAX,
+            trie_end: u32::MAX,
+            height: 0,
+            parent: -1,
+        },
+        GpuTrieNode {
+            trie_start: 3,
+            trie_end: 3,
+            height: 1,
+            parent: 0,
+        },
+    ];
+
+    let sentinel_byte = 0xA5u8;
+    let sentinel_sink = bf16::from_bits(0x4321);
+    let qkvg_buf = create_buffer_with_data::<Metal, bf16>(&metal, &qkvg);
+    let mut q_out = create_buffer_with_data::<Metal, bf16>(
+        &metal,
+        &vec![bf16::from_f32(99.0); (num_q_heads * suffix * head_dim) as usize],
+    );
+    let mut kv_pages = create_buffer_with_data::<Metal, u8>(&metal, &vec![sentinel_byte; layout.total_buffer_bytes()]);
+    let mut bf16_sinks = create_buffer_with_data::<Metal, bf16>(
+        &metal,
+        &vec![sentinel_sink; layout.bf16_sink_buffer_bytes() / 2],
+    );
+    let k_mean_buf = create_buffer_with_data::<Metal, f32>(&metal, &k_mean);
+    let inv_freq_buf = create_buffer_with_data::<Metal, f32>(&metal, &inv_freq);
+    let trie_buf = create_buffer_with_data::<Metal, u32>(&metal, bytemuck::cast_slice(&trie_nodes));
+
+    let prep_trie = PagedKVPrepareV2Metal::new(
+        &metal,
+        config,
+        RoPEKind::Sequential,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        true,
+        true,
+    )
+    .unwrap();
+    let mut cmd = metal.create_command_buffer(None, None).unwrap();
+    prep_trie.encode(
+        &qkvg_buf,
+        Some(&mut q_out),
+        Some(&mut kv_pages),
+        Some(&mut bf16_sinks),
+        Some(&k_mean_buf),
+        Some(&inv_freq_buf),
+        None,
+        Some(&trie_buf),
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        Default::default(),
+        Some(rope_dim),
+        Some(1.0),
+        Some(0),
+        0,
+        stride,
+        suffix,
+        &mut cmd,
+    );
+    submit_command_buffer(cmd);
+
+    let q_host = buffer_to_vec::<Metal, bf16>(&metal, &q_out);
+    let pages_host = buffer_to_vec::<Metal, u8>(&metal, &kv_pages);
+    let sinks_host = buffer_to_vec::<Metal, bf16>(&metal, &bf16_sinks);
+    let meta = layout.unified_page_meta();
+
+    // Padding row 2: q_out must be exact zero; kv_pages and bf16_sinks must keep sentinels!
+    for h in 0..num_q_heads {
+        let base = ((h * suffix + 2) * head_dim) as usize;
+        assert!(q_host[base..base + head_dim as usize].iter().all(|v| v.to_f32() == 0.0), "padding q_out must be 0");
+    }
+    for h in 0..num_kv_heads {
+        let pbase = h as usize * SPARSE_PAGE_BYTES;
+        for (off, len) in [
+            (meta.k_code_off as usize, meta.k_code_bytes_tok as usize),
+            (meta.v_code_off as usize, meta.v_code_bytes_tok as usize),
+            (meta.k_scale_off as usize, meta.k_scale_bytes_tok as usize),
+            (meta.v_scale_off as usize, meta.v_scale_bytes_tok as usize),
+        ] {
+            let start = pbase + off + 2 * len;
+            assert!(
+                pages_host[start..start + len].iter().all(|&b| b == sentinel_byte),
+                "padding row must never write kv_pages"
+            );
+        }
+        let sbase = (h as usize * 4 + 2) * 2 * head_dim as usize;
+        assert!(
+            sinks_host[sbase..sbase + 2 * head_dim as usize].iter().all(|v| v.to_bits() == sentinel_sink.to_bits()),
+            "padding row must never write bf16_sinks"
+        );
+    }
+
+    // Smoke-check mRoPE grid path compiles and executes cleanly with finite output.
+    let prep_mrope = PagedKVPrepareV2Metal::new(
+        &metal,
+        config,
+        RoPEKind::InterleavedGrid,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        true,
+    )
+    .unwrap();
+    let grid = RoPEGridParams {
+        first_cell: 0,
+        grid_width: 2,
+        grid_height: 2,
+        height_pairs: 8,
+        width_pairs: 8,
+        merge_size: 1,
+    };
+    let mut cmd2 = metal.create_command_buffer(None, None).unwrap();
+    prep_mrope.encode(
+        &qkvg_buf,
+        Some(&mut q_out),
+        Some(&mut kv_pages),
+        Some(&mut bf16_sinks),
+        Some(&k_mean_buf),
+        Some(&inv_freq_buf),
+        Some(grid),
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        Default::default(),
+        Some(rope_dim),
+        Some(1.0),
+        Some(7),
+        0,
+        stride,
+        suffix,
+        &mut cmd2,
+    );
+    submit_command_buffer(cmd2);
+    let q_mrope = buffer_to_vec::<Metal, bf16>(&metal, &q_out);
+    assert!(q_mrope.iter().all(|v| v.to_f32().is_finite()), "mRoPE q_out must be finite");
+}
+
+#[uzu_test]
+fn paged_kv_prepare_v2_cpu_vs_gpu_parity_and_four_over_six() {
+    use crate::backends::{
+        common::kernel::kv_page_layout::{KVQuantFormat, PageBlockedHeadMajorLayout, PagedAttentionConfig},
+        metal::kernel::attention::paged::PagedKVPrepareV2Metal,
+    };
+
+    let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
+    let cases = [
+        (256u32, KVQuantFormat::Nvfp4Wht),
+        (128, KVQuantFormat::Nvfp4Wht),
+        (256, KVQuantFormat::Nvfp4),
+        (
+            256,
+            KVQuantFormat::AsymmetricWht {
+                k_bits: 8,
+                v_bits: 4,
+            },
+        ),
+        (
+            256,
+            KVQuantFormat::AsymmetricWht {
+                k_bits: 8,
+                v_bits: 3,
+            },
+        ),
+        (128, KVQuantFormat::Int8Wht),
+    ];
+
+    for (head_dim, format) in cases {
+        let num_q_heads = 4u32;
+        let num_kv_heads = 2u32;
+        let suffix = 8u32;
+        let layout = PageBlockedHeadMajorLayout::new(head_dim, num_kv_heads, 1, format, None);
+        let config = PagedAttentionConfig {
+            layout,
+            num_q_heads,
+            data_type: DataType::BF16,
+            is_causal: true,
+            sliding_window_size: None,
+            scale: None,
+            has_sinks: false,
+        };
+        let mut rng = SmallRng::seed_from_u64(42 + head_dim as u64);
+        let stride = (num_q_heads + 2 * num_kv_heads) * head_dim;
+        let qkvg: Vec<bf16> = (0..(suffix * stride))
+            .map(|i| {
+                // Inject periodic outliers to trigger Four-Over-Six selection (M=4 vs M=6).
+                let base = rng.random_range(-0.6..0.6);
+                let out = if i % 16 == 0 {
+                    base * 4.0
+                } else {
+                    base
+                };
+                bf16::from_f32(out)
+            })
+            .collect();
+        let k_mean: Vec<f32> = if format.uses_k_mean() {
+            (0..(num_kv_heads * head_dim)).map(|_| rng.random_range(-0.25..0.25)).collect()
+        } else {
+            Vec::new()
+        };
+
+        let qkvg_buf = create_buffer_with_data::<Metal, bf16>(&metal, &qkvg);
+        let mut q_out = create_buffer::<Metal, bf16>(&metal, (num_q_heads * suffix * head_dim) as usize);
+        let mut kv_pages = create_buffer::<Metal, u8>(&metal, layout.total_buffer_bytes());
+        let mut bf16_sinks =
+            format.uses_bf16_sinks().then(|| create_buffer::<Metal, bf16>(&metal, layout.bf16_sink_buffer_bytes() / 2));
+        let k_mean_buf = format.uses_k_mean().then(|| create_buffer_with_data::<Metal, f32>(&metal, &k_mean));
+
+        let prep = PagedKVPrepareV2Metal::new(
+            &metal,
+            config,
+            RoPEKind::None,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            format.uses_bf16_sinks(),
+            format.uses_k_mean(),
+        )
+        .unwrap();
+        let mut cmd = metal.create_command_buffer(None, None).unwrap();
+        prep.encode(
+            &qkvg_buf,
+            Some(&mut q_out),
+            Some(&mut kv_pages),
+            bf16_sinks.as_mut(),
+            k_mean_buf.as_ref(),
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            Default::default(),
+            None,
+            None,
+            None,
+            0,
+            stride,
+            suffix,
+            &mut cmd,
+        );
+        submit_command_buffer(cmd);
+
+        let pages_host = buffer_to_vec::<Metal, u8>(&metal, &kv_pages);
+        let sinks_host = bf16_sinks.as_ref().map(|b| buffer_to_vec::<Metal, bf16>(&metal, b));
+        for h in 0..num_kv_heads {
+            for t in 0..suffix {
+                for is_key in [true, false] {
+                    let head_idx = if is_key {
+                        num_q_heads + h
+                    } else {
+                        num_q_heads + num_kv_heads + h
+                    };
+                    let start = (t * stride + head_idx * head_dim) as usize;
+                    let mut ref_row: Vec<f32> =
+                        qkvg[start..start + head_dim as usize].iter().map(|v| v.to_f32()).collect();
+
+                    if format.uses_k_mean() && is_key {
+                        let mb = (h * head_dim) as usize;
+                        for (v, &m) in ref_row.iter_mut().zip(&k_mean[mb..mb + head_dim as usize]) {
+                            *v -= m;
+                        }
+                    }
+                    if format.uses_wht() {
+                        cpu_apply_rotation_sign_and_wht(&mut ref_row);
+                    }
+                    // Check post-k_mean, post-WHT BF16 sink mirror for leading 4 tokens.
+                    if let Some(sh) = &sinks_host
+                        && t < 4
+                    {
+                        let sb = ((h as usize * 4 + t as usize) * 2 + usize::from(!is_key)) * head_dim as usize;
+                        let actual_sink: Vec<f32> = sh[sb..sb + head_dim as usize].iter().map(|v| v.to_f32()).collect();
+                        let sink_cos = cosine_sim(&ref_row, &actual_sink);
+                        assert!(
+                            sink_cos > 0.9999,
+                            "bf16_sinks post-WHT cosine {sink_cos} <= 0.9999 D={head_dim} h={h} t={t} k={is_key}"
+                        );
+                    }
+                    let got = cpu_dequant_unified_token(&pages_host, &layout, h, t, is_key);
+                    let cos_raw = cosine_sim(&ref_row, &got);
+                    // For quantized V/NVFP4, compare against CPU quantized+dequantized (should match > 0.9999)
+                    // AND assert reasonable fidelity against unquantized FP32.
+                    let (expected_quant, raw_floor) = match format {
+                        KVQuantFormat::Int8Wht => (cpu_quant_dequant_int8(&ref_row), 0.9995),
+                        KVQuantFormat::AsymmetricWht {
+                            v_bits: _,
+                            ..
+                        } if is_key => (cpu_quant_dequant_int8(&ref_row), 0.9995),
+                        KVQuantFormat::AsymmetricWht {
+                            v_bits,
+                            ..
+                        } => (cpu_quant_dequant_asym_u(&ref_row, v_bits), if v_bits == 4 { 0.99 } else { 0.95 }),
+                        KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => {
+                            let q46 = cpu_quant_dequant_nvfp4_four_over_six(&ref_row);
+                            let q6 = cpu_quant_dequant_nvfp4_fixed6(&ref_row);
+                            let mse46: f32 = ref_row.iter().zip(&q46).map(|(a, b)| (a - b) * (a - b)).sum();
+                            let mse6: f32 = ref_row.iter().zip(&q6).map(|(a, b)| (a - b) * (a - b)).sum();
+                            assert!(mse46 <= mse6 + 1e-6, "Four-Over-Six MSE {mse46} must not exceed fixed-6 {mse6}");
+                            (q46, 0.99)
+                        },
+                    };
+                    assert!(
+                        cos_raw > raw_floor,
+                        "KV unquantized cosine {cos_raw} <= {raw_floor} for D={head_dim} {format:?} h={h} t={t} is_key={is_key}"
+                    );
+                    let cos_q = cosine_sim(&expected_quant, &got);
+                    assert!(
+                        cos_q > 0.9995,
+                        "KV CPU-vs-GPU dequantized parity cosine {cos_q} <= 0.9995 for D={head_dim} {format:?} h={h} t={t} is_key={is_key}"
+                    );
+                }
+            }
+        }
+    }
+}
