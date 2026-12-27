@@ -145,6 +145,10 @@ pub struct KVCache<B: Backend> {
     pub v_codes: Box<dyn GpuBuffer<Backend = B>>,
     pub k_scales: Box<dyn GpuBuffer<Backend = B>>,
     pub v_scales: Box<dyn GpuBuffer<Backend = B>>,
+    #[allow(dead_code)]
+    pub bf16_sinks: Option<B::GlobalGpuBuffer>,
+    #[allow(dead_code)]
+    pub k_mean: Option<B::GlobalGpuBuffer>,
 }
 
 #[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]
@@ -171,6 +175,8 @@ impl<B: Backend> KVCache<B> {
             v_codes: Box::new(command_buffer.allocate_scratch(layout.code_bytes(max_elements))?),
             k_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
             v_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
+            bf16_sinks: None,
+            k_mean: None,
             layout,
         })
     }
@@ -345,8 +351,14 @@ impl<B: Backend> AttentionState<B> {
         let allocate_dense = |bytes| -> Result<Box<dyn GpuBuffer<Backend = B>>, B::Error> {
             Ok(Box::new(context.create_buffer_gpu(bytes)?))
         };
+        // Keep v_codes sized and mapped alongside k_codes until the unified v2 shader cuts over in Prompt 3.
         let (k_codes, v_codes, k_scales, v_scales) = if let Some(paged) = paged_layout {
-            (allocate(paged.total_buffer_bytes())?, allocate(paged.total_buffer_bytes())?, allocate(1)?, allocate(1)?)
+            (
+                allocate(paged.total_buffer_bytes())?,
+                allocate(paged.total_buffer_bytes())?,
+                allocate_dense(1)?,
+                allocate_dense(1)?,
+            )
         } else if attention.ring_capacity.is_some() {
             // Non-paged sliding-window rings are small fixed-size buffers (e.g. 256 + 256 tokens
             // for LFM3) and need CPU-accessible storage so `snapshot_cpu`/`restore_cpu` can
@@ -360,11 +372,21 @@ impl<B: Backend> AttentionState<B> {
         } else {
             (allocate(code_bytes)?, allocate(code_bytes)?, allocate(scale_bytes)?, allocate(scale_bytes)?)
         };
+        let bf16_sinks = paged_layout
+            .filter(|paged| paged.format.uses_bf16_sinks())
+            .map(|paged| context.create_buffer_gpu(paged.bf16_sink_buffer_bytes()))
+            .transpose()?;
+        let k_mean = paged_layout
+            .filter(|paged| paged.format.uses_k_mean())
+            .map(|paged| context.create_buffer_gpu(paged.k_mean_buffer_bytes()))
+            .transpose()?;
         let kv = KVCache {
             k_codes,
             v_codes,
             k_scales,
             v_scales,
+            bf16_sinks,
+            k_mean,
             layout,
             paged_layout,
             sliding_window_size: attention.ring_capacity,

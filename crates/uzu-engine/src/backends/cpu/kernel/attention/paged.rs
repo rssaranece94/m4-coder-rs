@@ -401,6 +401,9 @@ impl PagedKVPrepareCpu {
                                     unsafe { *base_ptr.add(code_off + c).cast::<i8>() = q };
                                 }
                             },
+                            KVQuantFormat::Nvfp4Wht => {
+                                unimplemented!("Nvfp4Wht CPU reference is implemented alongside the unified v2 kernels");
+                            },
                             KVQuantFormat::AsymmetricWht {
                                 v_bits,
                                 ..
@@ -550,6 +553,9 @@ impl PagedAttentionCpu {
                             }
                         }
                     },
+                    KVQuantFormat::Nvfp4Wht => {
+                        unimplemented!("Nvfp4Wht CPU reference is implemented alongside the unified v2 kernels");
+                    },
                     KVQuantFormat::Int8Wht
                     | KVQuantFormat::AsymmetricWht {
                         ..
@@ -576,6 +582,9 @@ impl PagedAttentionCpu {
                                 acc[g * 16 + 2 * b + 1] += prob * e2m1_to_f32(byte >> 4) * s;
                             }
                         }
+                    },
+                    KVQuantFormat::Nvfp4Wht => {
+                        unimplemented!("Nvfp4Wht CPU reference is implemented alongside the unified v2 kernels");
                     },
                     KVQuantFormat::Int8Wht => {
                         let s = (*base.add(scale_off).cast::<bf16>()).to_f32();

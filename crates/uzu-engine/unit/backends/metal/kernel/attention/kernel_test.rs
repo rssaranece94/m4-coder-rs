@@ -49,28 +49,65 @@ fn attention_selects_paged_kv_by_head_dimension() {
         data_type: DataType::BF16,
         sparse_compression_ratio: None,
     };
-    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), Some(KVQuantFormat::Nvfp4));
-    config.head_dim = 128;
-    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), Some(KVQuantFormat::Int8Wht));
+    let k8v4 = KVQuantFormat::AsymmetricWht {
+        k_bits: 8,
+        v_bits: 4,
+    };
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), Some(k8v4));
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "paged").unwrap(), Some(k8v4));
     assert_eq!(
-        AttentionMetalKernel::select_paged_format_for(&config, "paged").unwrap(),
-        Some(KVQuantFormat::AsymmetricWht {
-            k_bits: 8,
-            v_bits: 4
-        })
+        AttentionMetalKernel::select_paged_format_for(&config, "paged_nvfp4").unwrap(),
+        Some(KVQuantFormat::Nvfp4Wht)
+    );
+    assert_eq!(
+        AttentionMetalKernel::select_paged_format_for(&config, "paged_nvfp4_all").unwrap(),
+        Some(KVQuantFormat::Nvfp4Wht)
     );
     assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "int8_wht").unwrap(), None);
+
+    config.head_dim = 128;
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), Some(k8v4));
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "paged").unwrap(), Some(k8v4));
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "paged_nvfp4").unwrap(), Some(k8v4));
+    assert_eq!(
+        AttentionMetalKernel::select_paged_format_for(&config, "paged_nvfp4_all").unwrap(),
+        Some(KVQuantFormat::Nvfp4Wht)
+    );
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "int8_wht").unwrap(), None);
+
+    // SWA / ring layers must always stay on dense rings regardless of selection.
+    let mut ring_config = config;
+    ring_config.is_kv_cache_ring = true;
+    for sel in ["auto", "paged", "paged_nvfp4", "paged_nvfp4_all", "int8_wht"] {
+        assert_eq!(AttentionMetalKernel::select_paged_format_for(&ring_config, sel).unwrap(), None);
+    }
+    let mut swa_config = config;
+    swa_config.sliding_window_size = Some(256);
+    for sel in ["auto", "paged", "paged_nvfp4", "paged_nvfp4_all", "int8_wht"] {
+        assert_eq!(AttentionMetalKernel::select_paged_format_for(&swa_config, sel).unwrap(), None);
+    }
+
+    // `auto` gracefully skips unsupported head dimensions.
+    let mut other_dim = config;
+    other_dim.head_dim = 64;
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&other_dim, "auto").unwrap(), None);
+    assert!(AttentionMetalKernel::select_paged_format_for(&other_dim, "paged").is_err());
 
     let metal = block_on(<Metal as Backend>::Context::new()).unwrap();
     let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, false).unwrap();
     assert!(kernel.paged_kv_layout().is_none(), "unset UZU_KV_LAYOUT must default to non-paged int8_wht");
     let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &config, false, "auto").unwrap();
-    assert_eq!(kernel.paged_kv_layout().unwrap().format, KVQuantFormat::Int8Wht);
+    assert_eq!(kernel.paged_kv_layout().unwrap().format, k8v4);
     config.head_dim = 256;
     let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, false).unwrap();
     assert!(kernel.paged_kv_layout().is_none(), "unset UZU_KV_LAYOUT must default to non-paged int8_wht");
     let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &config, false, "auto").unwrap();
-    assert_eq!(kernel.paged_kv_layout().unwrap().format, KVQuantFormat::Nvfp4);
+    assert_eq!(kernel.paged_kv_layout().unwrap().format, k8v4);
+    // max_pages must include ATTENTION_SUFFIX_CAPACITY so writes at context == max_context never overflow.
+    let layout = kernel.paged_kv_layout().unwrap();
+    let expected_pages = (4096u32 + crate::encodable_block::mixer::attention::ATTENTION_SUFFIX_CAPACITY)
+        .div_ceil(layout.unified_page_offsets().tokens_per_page);
+    assert_eq!(layout.max_pages_per_head, expected_pages);
 }
 
 #[uzu_test]

@@ -195,6 +195,8 @@ fn swa_ring_rewind_past_capacity_never_panics() {
             v_codes: alloc(code_bytes),
             k_scales: alloc(scale_bytes),
             v_scales: alloc(scale_bytes),
+            bf16_sinks: None,
+            k_mean: None,
             layout,
             paged_layout: None,
             sliding_window_size: Some(ring_capacity),

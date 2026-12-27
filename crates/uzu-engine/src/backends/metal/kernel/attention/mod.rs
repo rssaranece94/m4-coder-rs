@@ -21,6 +21,7 @@ use crate::{
         },
     },
     data_type::DataType,
+    encodable_block::mixer::attention::ATTENTION_SUFFIX_CAPACITY,
 };
 
 pub struct AttentionMetalKernel {
@@ -70,14 +71,28 @@ impl AttentionMetalKernel {
         config: &AttentionKernelConfig,
         selection: &str,
     ) -> Result<Option<KVQuantFormat>, MetalError> {
+        if config.is_kv_cache_ring || config.sliding_window_size.is_some() {
+            return Ok(None);
+        }
         match selection {
             "auto" => Ok(match config.head_dim {
-                256 => Some(KVQuantFormat::Nvfp4),
-                128 if config.max_context_length.is_some() => Some(KVQuantFormat::Int8Wht),
+                128 | 256 => Some(KVQuantFormat::AsymmetricWht {
+                    k_bits: 8,
+                    v_bits: 4,
+                }),
                 _ => None,
             }),
             "paged" => match config.head_dim {
-                256 => Ok(Some(KVQuantFormat::Nvfp4)),
+                128 | 256 => Ok(Some(KVQuantFormat::AsymmetricWht {
+                    k_bits: 8,
+                    v_bits: 4,
+                })),
+                dim => Err(MetalError::CannotCreateFunction(format!(
+                    "paged KV is supported for head dimensions 128 and 256, got {dim}"
+                ))),
+            },
+            "paged_nvfp4" => match config.head_dim {
+                256 => Ok(Some(KVQuantFormat::Nvfp4Wht)),
                 128 => Ok(Some(KVQuantFormat::AsymmetricWht {
                     k_bits: 8,
                     v_bits: 4,
@@ -86,9 +101,15 @@ impl AttentionMetalKernel {
                     "paged KV is supported for head dimensions 128 and 256, got {dim}"
                 ))),
             },
+            "paged_nvfp4_all" => match config.head_dim {
+                128 | 256 => Ok(Some(KVQuantFormat::Nvfp4Wht)),
+                dim => Err(MetalError::CannotCreateFunction(format!(
+                    "paged KV is supported for head dimensions 128 and 256, got {dim}"
+                ))),
+            },
             "int8_wht" => Ok(None),
             value => Err(MetalError::CannotCreateFunction(format!(
-                "UZU_KV_LAYOUT must be auto, paged, or int8_wht, got {value:?}"
+                "UZU_KV_LAYOUT must be auto, paged, paged_nvfp4, paged_nvfp4_all, or int8_wht, got {value:?}"
             ))),
         }
     }
@@ -202,7 +223,10 @@ impl AttentionMetalKernel {
                 let max_context = config.max_context_length.or(config.sliding_window_size).unwrap_or(4096);
                 let provisional =
                     PageBlockedHeadMajorLayout::new(config.head_dim, config.num_kv_heads, 1, format, None);
-                let max_pages = max_context.div_ceil(provisional.tokens_per_page()).max(1);
+                let max_pages = max_context
+                    .saturating_add(ATTENTION_SUFFIX_CAPACITY)
+                    .div_ceil(provisional.unified_page_offsets().tokens_per_page)
+                    .max(1);
                 let layout =
                     PageBlockedHeadMajorLayout::new(config.head_dim, config.num_kv_heads, max_pages, format, None);
                 let paged_config = PagedAttentionConfig {
