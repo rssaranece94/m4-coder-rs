@@ -10,7 +10,7 @@ use crate::{
     backends::cpu::Cpu,
     encodable_block::embedding_table_disk::{DEFAULT_HOT_ROW_CACHE_BYTES, HotRowLruCache},
     safetensors_ollama::{
-        MappedPleShard, OllamaManifest, OllamaShardedPleTable, PleLookupStats, PlePrewarmSummary,
+        MappedPleShard, OllamaManifest, OllamaShardedPleTable, PleLookupStats, PlePrewarmSummary, PleShardBacking,
         ple_lookup_stats_record, ple_lookup_stats_take,
     },
     tests::helpers::create_context,
@@ -69,8 +69,10 @@ fn mapped_shard(
         num_rows: row_count,
         code_row_bytes,
         scale_row_bytes,
-        codes_mmap,
-        scales_mmap,
+        backing: PleShardBacking::Mmap {
+            codes: codes_mmap,
+            scales: scales_mmap,
+        },
         global_scale: 1.0,
     }
 }
@@ -84,7 +86,6 @@ fn wp6_ple_global_lookup_handles_uneven_shard_row_counts() {
     let table = OllamaShardedPleTable {
         shards: vec![shard0, shard1],
         hot_cache: Arc::new(HotRowLruCache::new(DEFAULT_HOT_ROW_CACHE_BYTES, None)),
-        decoded_cache: Default::default(),
         total_mapped_bytes: 0,
     };
 
@@ -135,8 +136,10 @@ fn varied_shard(
         num_rows: row_count,
         code_row_bytes,
         scale_row_bytes,
-        codes_mmap: MmapRegion::map_random_access(&file, 0, row_count * code_row_bytes).unwrap(),
-        scales_mmap: MmapRegion::map_random_access(&file, (row_count * code_row_bytes) as u64, row_count).unwrap(),
+        backing: PleShardBacking::Mmap {
+            codes: MmapRegion::map_random_access(&file, 0, row_count * code_row_bytes).unwrap(),
+            scales: MmapRegion::map_random_access(&file, (row_count * code_row_bytes) as u64, row_count).unwrap(),
+        },
         global_scale: 0.75 + shard_idx as f32 * 0.5,
     }
 }
@@ -154,7 +157,6 @@ fn varied_tables(name: &str) -> (PathBuf, OllamaShardedPleTable, OllamaShardedPl
             .map(|(i, &rows)| varied_shard(&root.join(format!("{tag}-shard{i}")), i, rows))
             .collect(),
         hot_cache: Arc::new(HotRowLruCache::new(DEFAULT_HOT_ROW_CACHE_BYTES, None)),
-        decoded_cache: Default::default(),
         total_mapped_bytes: 0,
     };
     let (slow, fast) = (make("slow"), make("fast"));
@@ -248,8 +250,7 @@ fn ple_clear_row_caches_empties_both_caches_and_bytes_are_unchanged() {
     assert!(fast.cache_stats().entries > 0);
     fast.clear_row_caches();
     assert_eq!((fast.cache_stats().entries, fast.cache_stats().resident_bytes), (0, 0));
-    assert_eq!(fast.decoded_cache.get().unwrap().stats().entries, 0);
-    // Decoded cache is empty too: every row is a miss again and goes to mmap, bytes unchanged.
+    // Decoded cache is empty too: every row is a miss again and goes to storage, bytes unchanged.
     let cold = assert_fast_matches(&fast, &ids, &expected);
     assert_eq!((cold.decoded_hits, cold.packed_hits, cold.mmap_reads), (0, 0, ids.len() as u64));
     // The scalar path's packed cache is cleared as well, and still returns identical bytes.
@@ -258,7 +259,6 @@ fn ple_clear_row_caches_empties_both_caches_and_bytes_are_unchanged() {
     let scalar = fast.lookup_global_bf16_row_stats(ids[0], ROW_ELEMS, &mut row).unwrap();
     assert_eq!(row, expected[0]);
     assert_eq!((scalar.mmap_reads, scalar.packed_hits), (1, 0));
-    assert_eq!(fast.decoded_cache.get().unwrap().stats().entries, 0);
     // Clearing a table whose decoded cache was never created is fine.
     slow.clear_row_caches();
     fs::remove_dir_all(root).unwrap();
@@ -790,7 +790,17 @@ fn l5_microfloat_nvfp4_bf16_global_scale_is_widened_to_f32() {
 }
 
 fn mapped_bytes(table: &OllamaShardedPleTable) -> u64 {
-    table.shards.iter().map(|shard| (shard.codes_mmap.mapped_len() + shard.scales_mmap.mapped_len()) as u64).sum()
+    table
+        .shards
+        .iter()
+        .map(|shard| match &shard.backing {
+            PleShardBacking::Mmap {
+                codes,
+                scales,
+            } => (codes.mapped_len() + scales.mapped_len()) as u64,
+            PleShardBacking::Pread { .. } => 0,
+        })
+        .sum()
 }
 
 fn all_rows(table: &OllamaShardedPleTable) -> Vec<u8> {
@@ -869,5 +879,90 @@ fn mmap_prewarm_covers_the_mapping_and_handles_empty() {
     assert_eq!(region.as_slice(), &bytes[1_000..91_000]);
     let empty = MmapRegion::map_random_access(&file, 0, 0).unwrap();
     assert_eq!(empty.prewarm(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_pread_backing_matches_mmap_and_skips_prewarm() {
+    let (root, mmap_table, mut pread_table) = varied_tables("ple-pread-parity");
+    // Reopen the same shard files with PleShardBacking::Pread.
+    let mut pread_shards = Vec::new();
+    for (i, &rows) in SHARD_ROWS.iter().enumerate() {
+        let path = root.join(format!("slow-shard{i}"));
+        let file = File::open(&path).unwrap();
+        let (code_row_bytes, scale_row_bytes) = (8usize, 1usize);
+        let code_len = rows * code_row_bytes;
+        let scale_len = rows * scale_row_bytes;
+        pread_shards.push(MappedPleShard {
+            shard_idx: i,
+            num_rows: rows,
+            code_row_bytes,
+            scale_row_bytes,
+            backing: PleShardBacking::Pread {
+                file,
+                code_off: 0,
+                code_len,
+                scale_off: code_len as u64,
+                scale_len,
+            },
+            global_scale: 0.75 + i as f32 * 0.5,
+        });
+    }
+    pread_table.shards = pread_shards;
+    assert!(mmap_table.is_mmap_backed());
+    assert!(!pread_table.is_mmap_backed());
+
+    let expected = all_rows(&mmap_table);
+    assert_eq!(all_rows(&pread_table), expected);
+
+    let ids: Vec<u32> = (0..240u32).map(|i| (i * 19) % 240).collect();
+    let expected_fast = slow_rows(&mmap_table, &ids);
+    assert_fast_matches(&pread_table, &ids, &expected_fast);
+
+    let pread_arc = Arc::new(pread_table);
+    let summary = pread_arc.start_prewarm().unwrap().join().unwrap();
+    assert_eq!(
+        summary,
+        PlePrewarmSummary {
+            shards: 0,
+            bytes: 0,
+            stopped: false,
+        }
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[uzu_test]
+fn ple_unified_cache_caps_packed_and_decoded_and_tracks_governor() {
+    use crate::engine::governor::{MemoryGovernor, MemoryGovernorConfig};
+
+    let (root, _slow, mut table) = varied_tables("ple-unified-cap");
+    let cap = 64usize; // Fits at most 2 decoded rows (32 B each) or 7 packed rows (9 B each).
+    let governor = MemoryGovernor::new(MemoryGovernorConfig::with_wired_limit_bytes(16 * 1024 * 1024));
+    table.hot_cache = Arc::new(HotRowLruCache::new(cap, Some(governor.clone())));
+
+    let ids: Vec<u32> = (0..40u32).collect();
+    let (rows, _) = table.lookup_global_bf16_rows_fast(&ids, ROW_ELEMS);
+    assert!(rows.iter().all(Result::is_ok));
+
+    let stats = table.cache_stats();
+    assert!(stats.resident_bytes <= cap, "unified PLE cache exceeded cap: {} > {cap}", stats.resident_bytes);
+    assert_eq!(stats.max_bytes, cap);
+    assert_eq!(governor.snapshot().logical_reserved_bytes, stats.resident_bytes);
+    assert!(stats.evictions > 0);
+
+    // Also mix in scalar packed lookups and verify invariant holds.
+    let mut dst = vec![0u8; ROW_ELEMS * 2];
+    for id in [0u32, 5, 10, 20, 39] {
+        table.lookup_global_bf16_row(id, ROW_ELEMS, &mut dst).unwrap();
+        let st = table.cache_stats();
+        assert!(st.resident_bytes <= cap);
+        assert_eq!(governor.snapshot().logical_reserved_bytes, st.resident_bytes);
+    }
+
+    table.clear_row_caches();
+    assert_eq!(governor.snapshot().logical_reserved_bytes, 0);
+    drop(table);
+    assert_eq!(governor.snapshot().logical_reserved_bytes, 0);
     fs::remove_dir_all(root).unwrap();
 }

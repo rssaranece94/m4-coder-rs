@@ -182,7 +182,7 @@ fn hot_row_lru_cache_hits_evicts_and_tracks_governor() {
         loader.assert_all_tensors_read().expect("claim marks tensor read");
         table
     });
-    assert!(table.is_mmap_backed(), "Unix default Mmap mode should attach MmapRegion");
+    assert!(table.is_mmap_backed(), "explicit Mmap mode should attach MmapRegion");
     std::fs::remove_file(&path).expect("remove safetensors after mmap");
 
     // 1. Cold lookup of [1, 2] -> 2 misses, both inserted (fills 2-row cap).
@@ -248,4 +248,22 @@ fn pread_mode_matches_mmap_with_ahead_and_cache() {
     let rows = start_lookup(&[(&table, [7, 10, 4])], Some(ahead)).finish().expect("ahead + pread lookup");
     assert_eq!(rows[0], [row(7), row(10), row(4)].concat());
     assert_eq!(table.hot_cache().stats().entries, 3);
+}
+
+#[uzu_test]
+fn ple_backing_defaults_to_pread_and_parses_env() {
+    use crate::encodable_block::embedding_table_disk::parse_ple_backing;
+
+    assert_eq!(DiskBackingMode::default(), DiskBackingMode::Pread);
+    assert_eq!(parse_ple_backing(None), (DiskBackingMode::Pread, vec![]));
+    assert_eq!(parse_ple_backing(Some("")), (DiskBackingMode::Pread, vec![]));
+    assert_eq!(parse_ple_backing(Some("  pread ")), (DiskBackingMode::Pread, vec![]));
+    assert_eq!(parse_ple_backing(Some("PREAD")), (DiskBackingMode::Pread, vec![]));
+    assert_eq!(parse_ple_backing(Some("mmap")), (DiskBackingMode::Mmap, vec![]));
+    assert_eq!(parse_ple_backing(Some(" MMAP ")), (DiskBackingMode::Mmap, vec![]));
+
+    let (mode, warnings) = parse_ple_backing(Some("bogus"));
+    assert_eq!(mode, DiskBackingMode::Pread);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("UZU_PLE_BACKING"));
 }

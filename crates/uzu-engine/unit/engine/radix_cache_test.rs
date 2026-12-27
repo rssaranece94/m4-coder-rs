@@ -246,8 +246,8 @@ fn run_tiered_checkpoint_test<B: Backend>() {
     ];
     let slot_bytes: usize = layer_specs.iter().map(CheckpointLayerSpec::total_bytes).sum();
     let config = TieredCheckpointConfig::default();
-    assert_eq!(config.hot_gpu_slots, 16);
-    assert_eq!(config.staging_ring_slots, 2);
+    assert_eq!(config.hot_gpu_slots, 4);
+    assert_eq!(config.staging_ring_slots, 1);
 
     {
         let manager = TieredCheckpointManager::<B>::new(
@@ -258,9 +258,9 @@ fn run_tiered_checkpoint_test<B: Backend>() {
         )
         .expect("create tiered checkpoint manager");
 
-        // Verify MemoryGovernor accounting covers (16 hot + 2 staging) * slot_bytes under this
+        // Verify MemoryGovernor accounting covers (4 hot + 1 staging) * slot_bytes under this
         // manager's unique model id (prefixed with "deltanet_checkpoints").
-        let expected_reserved = (16 + 2) * slot_bytes;
+        let expected_reserved = (4 + 1) * slot_bytes;
         assert_eq!(manager.reserved_bytes(), expected_reserved);
         assert!(manager.governor_model_id().starts_with("deltanet_checkpoints"));
         let gov_snap = governor.snapshot();
@@ -268,7 +268,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
         assert_eq!(gov_snap.logical_reserved_bytes, expected_reserved);
 
         // Save 20 checkpoints: C0 (PinnedAnchorC0) + C1..C19 (unpinned).
-        // Oldest unpinned C1..=C4 must offload through the 2-slot staging ring to Tier 2.
+        // With 4 hot slots (1 pinned + 3 unpinned), C1..=C16 offload through the 1-slot staging ring to Tier 2.
         let mut expected_payloads: Vec<(Vec<u8>, Option<Vec<u8>>, Vec<u8>)> = Vec::with_capacity(20);
         for idx in 0..20u64 {
             let l0_pri = make_layer_bytes(idx, 0, 2048, 0x11);
@@ -294,25 +294,25 @@ fn run_tiered_checkpoint_test<B: Backend>() {
         manager.flush_async_offloads();
 
         let stats = manager.stats();
-        assert_eq!(stats.hot_gpu_slots_total, 16);
-        assert_eq!(stats.hot_gpu_slots_used, 16);
+        assert_eq!(stats.hot_gpu_slots_total, 4);
+        assert_eq!(stats.hot_gpu_slots_used, 4);
         assert_eq!(stats.hot_gpu_slots_pinned, 1);
-        assert_eq!(stats.staging_ring_slots_total, 2);
+        assert_eq!(stats.staging_ring_slots_total, 1);
         assert_eq!(stats.staging_ring_slots_busy, 0);
         assert_eq!(stats.pending_offloads, 0);
-        assert_eq!(stats.cold_host_snapshots, 4);
-        assert_eq!(stats.cold_host_bytes, 4 * slot_bytes);
-        assert_eq!(stats.offloads_completed, 4);
+        assert_eq!(stats.cold_host_snapshots, 16);
+        assert_eq!(stats.cold_host_bytes, 16 * slot_bytes);
+        assert_eq!(stats.offloads_completed, 16);
 
-        // Governor reservation never exceeded the wired pool size ((16 + 2) * slot_bytes).
+        // Governor reservation never exceeded the wired pool size ((4 + 1) * slot_bytes).
         assert_eq!(governor.snapshot().logical_reserved_bytes, expected_reserved);
 
-        // Anchor C0 stayed pinned in Tier 1; C1..=C4 are in Tier 2; C5..=C19 are in Tier 1.
+        // Anchor C0 stayed pinned in Tier 1; C1..=C16 are in Tier 2; C17..=C19 are in Tier 1.
         assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::HotGpu));
-        for idx in 1..=4u64 {
+        for idx in 1..=16u64 {
             assert_eq!(manager.tier_of(CheckpointId(idx)), Some(CheckpointTier::ColdHost));
         }
-        for idx in 5..=19u64 {
+        for idx in 17..=19u64 {
             assert_eq!(manager.tier_of(CheckpointId(idx)), Some(CheckpointTier::HotGpu));
         }
 
@@ -328,7 +328,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
             assert_eq!(actual_l1_pri, expected_payloads[0].2);
         }
 
-        // Promote cold C1 from Tier 2 back to Tier 1; verify bit-exact promotion and eviction of C5.
+        // Promote cold C1 from Tier 2 back to Tier 1; verify bit-exact promotion and eviction of C17.
         {
             let lease_c1 = manager.get_or_promote(CheckpointId(1)).expect("promote C1");
             assert_eq!(lease_c1.tier_before_access(), CheckpointTier::ColdHost);
@@ -341,7 +341,7 @@ fn run_tiered_checkpoint_test<B: Backend>() {
         }
         manager.flush_async_offloads();
         assert_eq!(manager.tier_of(CheckpointId(1)), Some(CheckpointTier::HotGpu));
-        assert_eq!(manager.tier_of(CheckpointId(5)), Some(CheckpointTier::ColdHost));
+        assert_eq!(manager.tier_of(CheckpointId(17)), Some(CheckpointTier::ColdHost));
         assert_eq!(manager.tier_of(CheckpointId(0)), Some(CheckpointTier::HotGpu));
         assert_eq!(manager.stats().promotions_completed, 1);
 
@@ -385,6 +385,20 @@ fn run_tiered_checkpoint_test<B: Backend>() {
     let after_drop = governor.snapshot();
     assert_eq!(after_drop.logical_reserved_bytes, 0);
     assert!(after_drop.per_model_bytes.is_empty());
+}
+
+#[uzu_test]
+fn parse_hot_gpu_slots_defaults_and_rejects_invalid() {
+    use crate::engine::radix_cache::checkpoints::{DEFAULT_HOT_GPU_SLOTS, parse_hot_gpu_slots};
+
+    assert_eq!(DEFAULT_HOT_GPU_SLOTS, 4);
+    assert_eq!(parse_hot_gpu_slots(None), 4);
+    assert_eq!(parse_hot_gpu_slots(Some("")), 4);
+    assert_eq!(parse_hot_gpu_slots(Some("  ")), 4);
+    assert_eq!(parse_hot_gpu_slots(Some("16")), 16);
+    assert_eq!(parse_hot_gpu_slots(Some(" 8 ")), 8);
+    assert_eq!(parse_hot_gpu_slots(Some("0")), 4);
+    assert_eq!(parse_hot_gpu_slots(Some("invalid")), 4);
 }
 
 static GATE3_FILE_ID: AtomicU64 = AtomicU64::new(0);

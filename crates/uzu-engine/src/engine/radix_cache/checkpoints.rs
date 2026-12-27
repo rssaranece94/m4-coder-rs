@@ -1,13 +1,13 @@
 //! Two-tier asynchronous FP32 DeltaNet / recurrent state checkpoint manager.
 //!
 //! - **Tier 1 (Hot GPU Wired Slots):** Pre-allocated [`GlobalGpuBuffer`](crate::backends::common::GlobalGpuBuffer)
-//!   pairs per recurrent layer (`hot_gpu_slots`, default `16`), accounted against
+//!   pairs per recurrent layer (`hot_gpu_slots`, default `4`), accounted against
 //!   [`MemoryGovernor`](crate::engine::governor::MemoryGovernor) under [`ModelRole::DeltaNetCheckpoints`].
 //!   [`CheckpointAnchorKind::PinnedAnchorC0`] checkpoints are permanently pinned in Tier 1.
 //! - **Tier 2 (Cold Pageable Host RAM):** Pageable `Vec<u8>` snapshots outside the wired GPU cap.
-//! - **Async 2-Slot Staging Ring:** Evicted unpinned Tier 1 slots are GPU-copied into a
+//! - **Async Staging Ring:** Evicted unpinned Tier 1 slots are GPU-copied into a
 //!   [`GlobalBufferCpuGpu`](crate::backends::common::GlobalBufferCpuGpu)-backed staging ring
-//!   (`staging_ring_slots`, default `2`) and drained to Tier 2 host RAM by a dedicated background
+//!   (`staging_ring_slots`, default `1`) and drained to Tier 2 host RAM by a dedicated background
 //!   `std::thread` so prefill never stalls on host copies.
 
 use std::{
@@ -37,11 +37,14 @@ use crate::{
     },
 };
 
-/// Default number of wired GPU checkpoint slots in Tier 1 (`16 × 61.88 MiB ≈ 0.97 GiB`).
-pub const DEFAULT_HOT_GPU_SLOTS: usize = 16;
+/// Default number of wired GPU checkpoint slots in Tier 1 (`4 × 61.88 MiB ≈ 0.24 GiB`).
+pub const DEFAULT_HOT_GPU_SLOTS: usize = 4;
 
-/// Default number of staging buffers in the GPU -> Host async offload ring.
-pub const DEFAULT_STAGING_RING_SLOTS: usize = 2;
+/// Default number of staging buffers in the GPU -> Host async offload ring (`1 × 61.88 MiB ≈ 0.06 GiB`).
+pub const DEFAULT_STAGING_RING_SLOTS: usize = 1;
+
+/// Environment variable overriding [`DEFAULT_HOT_GPU_SLOTS`].
+pub const HOT_GPU_SLOTS_ENV: &str = "UZU_HOT_GPU_SLOTS";
 
 /// Default byte budget for Tier 2 (pageable host RAM) checkpoint snapshots (`1 GiB`).
 pub const DEFAULT_TIER2_CHECKPOINT_MAX_BYTES: usize = 1024 * 1024 * 1024;
@@ -88,9 +91,9 @@ impl CheckpointLayerSpec {
 /// Configuration for [`TieredCheckpointManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TieredCheckpointConfig {
-    /// Number of hot wired GPU checkpoint slots in Tier 1 (default `16`).
+    /// Number of hot wired GPU checkpoint slots in Tier 1 (default `4`, env `UZU_HOT_GPU_SLOTS`).
     pub hot_gpu_slots: usize,
-    /// Number of staging ring slots for async GPU -> Host offload (default `2`).
+    /// Number of staging ring slots for async GPU -> Host offload (default `1`).
     pub staging_ring_slots: usize,
     /// Identifier passed to [`MemoryGovernor::try_reserve`] (default `"deltanet_checkpoints"`).
     pub governor_model_id: String,
@@ -104,13 +107,34 @@ pub struct TieredCheckpointConfig {
 impl Default for TieredCheckpointConfig {
     fn default() -> Self {
         Self {
-            hot_gpu_slots: DEFAULT_HOT_GPU_SLOTS,
+            hot_gpu_slots: hot_gpu_slots_from_env(),
             staging_ring_slots: DEFAULT_STAGING_RING_SLOTS,
             governor_model_id: DEFAULT_GOVERNOR_MODEL_ID.to_string(),
             tier2_max_bytes: tier2_max_bytes_from_env(),
             max_radix_nodes: DEFAULT_MAX_RADIX_NODES,
         }
     }
+}
+
+/// Parses a `UZU_HOT_GPU_SLOTS` value into a positive slot count; `None`, blank, `0`, or an
+/// unparsable value yields [`DEFAULT_HOT_GPU_SLOTS`].
+pub fn parse_hot_gpu_slots(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") => DEFAULT_HOT_GPU_SLOTS,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(slots) if slots >= 1 => slots,
+            _ => {
+                eprintln!(
+                    "uzu: ignoring invalid {HOT_GPU_SLOTS_ENV}={raw:?}; using default {DEFAULT_HOT_GPU_SLOTS}"
+                );
+                DEFAULT_HOT_GPU_SLOTS
+            },
+        },
+    }
+}
+
+fn hot_gpu_slots_from_env() -> usize {
+    parse_hot_gpu_slots(std::env::var(HOT_GPU_SLOTS_ENV).ok().as_deref())
 }
 
 /// Parses a `UZU_TIER2_CHECKPOINT_MAX_MB` value (megabytes) into bytes; `None` or an
