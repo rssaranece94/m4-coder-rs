@@ -159,3 +159,140 @@ fn sequential_rope_position_after_image() {
         }
     }
 }
+
+#[uzu_test]
+fn swa_ring_rewind_past_capacity_never_panics() {
+    use super::{AttentionState, KVCache, KVCacheState, suffix_capacity};
+    use crate::{
+        backends::common::{
+            Backend, Context, DeviceCapabilities, GpuBuffer,
+            kernel::{KVCacheUpdateKernel, Kernels, kv_layout::KVLayout},
+        },
+        encodable_block::mixer::{LayerStateSnapshot, MixerState},
+    };
+
+    fn make_state<B: Backend>(
+        context: &B::Context,
+        ring_capacity: u32,
+        use_sparse: bool,
+    ) -> AttentionState<B> {
+        let head_dim = 64u32;
+        let num_kv_heads = 2u32;
+        let layout = KVLayout::new(head_dim, num_kv_heads, 32, 0);
+        let suffix_cap = suffix_capacity(Some(ring_capacity));
+        let max_elements = ring_capacity + suffix_cap;
+        let code_bytes = layout.code_bytes(max_elements);
+        let scale_bytes = layout.scale_bytes(max_elements);
+        let alloc = |bytes: usize| -> Box<dyn GpuBuffer<Backend = B>> {
+            if use_sparse {
+                Box::new(context.create_sparse_buffer(bytes).expect("sparse buffer"))
+            } else {
+                Box::new(context.create_buffer_gpu(bytes).expect("dense buffer"))
+            }
+        };
+        let kv = KVCache {
+            k_codes: alloc(code_bytes),
+            v_codes: alloc(code_bytes),
+            k_scales: alloc(scale_bytes),
+            v_scales: alloc(scale_bytes),
+            layout,
+            paged_layout: None,
+            sliding_window_size: Some(ring_capacity),
+        };
+        let kv_cache_update = <B::Kernels as Kernels>::KVCacheUpdateKernel::new(
+            context,
+            head_dim,
+            num_kv_heads,
+            layout.backend_opaque_layout,
+            false,
+        )
+        .expect("kv_cache_update");
+        AttentionState {
+            indexer: None,
+            cache: KVCacheState::new(0, Some(ring_capacity)),
+            suffix_capacity: suffix_cap,
+            kv,
+            kv_cache_update,
+            #[cfg(all(test, feature = "ane", target_os = "macos"))]
+            capture_qkvg_for_test: false,
+            #[cfg(all(test, feature = "ane", target_os = "macos"))]
+            qkvg_readback_for_test: None,
+        }
+    }
+
+    fn check<B: Backend>(use_sparse: bool) {
+        let context = create_context::<B>();
+        if use_sparse && !context.device_capabilities().contains(DeviceCapabilities::SPARSE_BUFFERS) {
+            return;
+        }
+        let mut state = make_state::<B>(&context, 256, use_sparse);
+
+        // Advance past the 256-token ring capacity (mirrors LFM3 4124 -> 4 and 612 -> 604 rewinds).
+        state.cache.context_length = 400;
+        state.cache.rope_position = 400;
+
+        // Mid-sequence rewind past the overwritten ring must fail cleanly via try_rewind_kv /
+        // try_restore_cpu without panicking or mutating state.
+        assert_eq!(state.try_rewind_kv(100, 100, false).expect("try_rewind_kv"), None);
+        assert_eq!(state.cache.context_length(), 400);
+        let snap_mid = LayerStateSnapshot::Attention {
+            context_length: 100,
+            rope_position: 100,
+            swa_ring: None,
+            indexer_unpooled_keys: None,
+            indexer_unpooled_rope: None,
+        };
+        assert!(!state.try_restore_cpu(&snap_mid).expect("try_restore_cpu"));
+        assert_eq!(state.cache.context_length(), 400);
+
+        // Rewind to 0 must always succeed as a full reset even on an overwritten ring.
+        assert!(state.try_rewind_kv(0, 0, use_sparse).expect("try_rewind_kv(0)").is_some());
+        assert_eq!(state.cache.context_length(), 0);
+        assert_eq!(state.cache.rope_position(), 0);
+
+        // Also verify rewind_kv(0, 0, ..) directly does not panic.
+        state.cache.context_length = 612;
+        state.cache.rope_position = 612;
+        let _ = state.rewind_kv(0, 0, use_sparse).expect("rewind_kv(0)");
+        assert_eq!(state.cache.context_length(), 0);
+
+        // Non-wrapped rewind within ring_capacity still succeeds.
+        state.cache.context_length = 250;
+        state.cache.rope_position = 250;
+        assert_eq!(state.try_rewind_kv(128, 128, false).expect("try_rewind_kv within ring"), Some(0));
+        assert_eq!(state.cache.context_length(), 128);
+        assert_eq!(state.cache.rope_position(), 128);
+
+        // Forward restore without a ring snapshot returns Ok(false) cleanly.
+        let snap_fwd = LayerStateSnapshot::Attention {
+            context_length: 300,
+            rope_position: 300,
+            swa_ring: None,
+            indexer_unpooled_keys: None,
+            indexer_unpooled_rope: None,
+        };
+        assert!(!state.try_restore_cpu(&snap_fwd).expect("try_restore_cpu forward"));
+        assert_eq!(state.cache.context_length(), 128);
+
+        // Snapshot/restore with context_length = 0 and swa_ring = None always resets cleanly.
+        state.cache.context_length = 612;
+        state.cache.rope_position = 612;
+        let snap_zero = LayerStateSnapshot::Attention {
+            context_length: 0,
+            rope_position: 0,
+            swa_ring: None,
+            indexer_unpooled_keys: None,
+            indexer_unpooled_rope: None,
+        };
+        assert!(state.try_restore_cpu(&snap_zero).expect("try_restore_cpu zero"));
+        assert_eq!(state.cache.context_length(), 0);
+        assert_eq!(state.cache.rope_position(), 0);
+    }
+
+    check::<Cpu>(false);
+    #[cfg(backend = "metal")]
+    {
+        check::<crate::backends::metal::Metal>(false);
+        check::<crate::backends::metal::Metal>(true);
+    }
+}

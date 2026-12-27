@@ -207,6 +207,8 @@ pub enum CheckpointError<B: Backend> {
         tokens: usize,
         context_length: u32,
     },
+    #[error("checkpoint requires a full state reset and re-prefill (e.g. overwritten SWA ring without snapshot)")]
+    NeedsReset,
 }
 
 #[derive(Clone)]

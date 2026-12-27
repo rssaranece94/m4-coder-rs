@@ -342,8 +342,21 @@ impl<B: Backend> AttentionState<B> {
                 Box::new(context.create_buffer_gpu(bytes)?)
             })
         };
+        let allocate_dense = |bytes| -> Result<Box<dyn GpuBuffer<Backend = B>>, B::Error> {
+            Ok(Box::new(context.create_buffer_gpu(bytes)?))
+        };
         let (k_codes, v_codes, k_scales, v_scales) = if let Some(paged) = paged_layout {
             (allocate(paged.total_buffer_bytes())?, allocate(paged.total_buffer_bytes())?, allocate(1)?, allocate(1)?)
+        } else if attention.ring_capacity.is_some() {
+            // Non-paged sliding-window rings are small fixed-size buffers (e.g. 256 + 256 tokens
+            // for LFM3) and need CPU-accessible storage so `snapshot_cpu`/`restore_cpu` can
+            // capture and restore overwritten rings instead of failing rewind after wraparound.
+            (
+                allocate_dense(code_bytes)?,
+                allocate_dense(code_bytes)?,
+                allocate_dense(scale_bytes)?,
+                allocate_dense(scale_bytes)?,
+            )
         } else {
             (allocate(code_bytes)?, allocate(code_bytes)?, allocate(scale_bytes)?, allocate(scale_bytes)?)
         };
@@ -517,10 +530,10 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         })
     }
 
-    fn restore_cpu(
+    fn try_restore_cpu(
         &mut self,
         snapshot: &LayerStateSnapshot,
-    ) -> Result<(), B::Error> {
+    ) -> Result<bool, B::Error> {
         let LayerStateSnapshot::Attention {
             context_length,
             rope_position,
@@ -552,59 +565,73 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
                 if let Some(indexer) = &mut self.indexer {
                     indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
                 }
-                return Ok(());
+                return Ok(true);
             }
+        }
+
+        // A reset to context_length == 0 needs no surviving ring tokens.
+        if *context_length == 0 {
+            self.cache.context_length = 0;
+            self.cache.rope_position = *rope_position;
+            if let Some(indexer) = &mut self.indexer {
+                indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
+            }
+            return Ok(true);
         }
 
         // Full attention or SparseBuffer (STORAGE_MODE_PRIVATE): only rewind when target <= current
         // and (for SWA) no live prefix rows were overwritten.
-        assert!(
-            *context_length <= self.cache.context_length,
-            "cannot restore AttentionState forward from {} to {} without full KV snapshot",
-            self.cache.context_length,
-            context_length,
-        );
+        if *context_length > self.cache.context_length {
+            return Ok(false);
+        }
         if let Some(capacity) = self.cache.ring_capacity
-            && *context_length > 0
+            && self.cache.context_length > (*context_length).max(capacity)
         {
-            assert!(
-                self.cache.context_length <= (*context_length).max(capacity),
-                "cannot rewind SparseBuffer SWA ring from {} to {} (capacity {} overwritten)",
-                self.cache.context_length,
-                context_length,
-                capacity,
-            );
+            return Ok(false);
         }
         self.cache.context_length = *context_length;
         self.cache.rope_position = *rope_position;
         if let Some(indexer) = &mut self.indexer {
             indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
         }
+        Ok(true)
+    }
+
+    fn restore_cpu(
+        &mut self,
+        snapshot: &LayerStateSnapshot,
+    ) -> Result<(), B::Error> {
+        if !self.try_restore_cpu(snapshot)? {
+            let LayerStateSnapshot::Attention {
+                context_length,
+                ..
+            } = snapshot
+            else {
+                unreachable!();
+            };
+            panic!(
+                "cannot restore AttentionState from {} to {} without full KV/SWA ring snapshot (ring capacity {:?})",
+                self.cache.context_length, context_length, self.cache.ring_capacity,
+            );
+        }
         Ok(())
     }
 
-    fn rewind_kv(
+    fn try_rewind_kv(
         &mut self,
         mut target_context_length: u32,
         mut target_rope_position: u32,
         unmap_freed_sparse: bool,
-    ) -> Result<usize, B::Error> {
-        assert!(
-            target_context_length <= self.cache.context_length,
-            "cannot rewind AttentionState forward from {} to {}",
-            self.cache.context_length,
-            target_context_length,
-        );
-        if let Some(capacity) = self.cache.ring_capacity
-            && target_context_length > 0
-        {
-            assert!(
-                self.cache.context_length <= target_context_length.max(capacity),
-                "cannot rewind SWA ring from {} to {} without ring snapshot (capacity {} overwritten)",
-                self.cache.context_length,
-                target_context_length,
-                capacity,
-            );
+    ) -> Result<Option<usize>, B::Error> {
+        if target_context_length > 0 {
+            if target_context_length > self.cache.context_length {
+                return Ok(None);
+            }
+            if let Some(capacity) = self.cache.ring_capacity
+                && self.cache.context_length > target_context_length.max(capacity)
+            {
+                return Ok(None);
+            }
         }
         let target_prefix = self.cache.required_prefix_len(target_context_length);
         if let Some(indexer) = &mut self.indexer {
@@ -614,10 +641,26 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         }
         self.cache.context_length = target_context_length;
         self.cache.rope_position = target_rope_position;
-        if unmap_freed_sparse {
-            self.unmap_sparse_beyond(target_context_length)
+        let reclaimed = if unmap_freed_sparse {
+            self.unmap_sparse_beyond(target_context_length)?
         } else {
-            Ok(0)
+            0
+        };
+        Ok(Some(reclaimed))
+    }
+
+    fn rewind_kv(
+        &mut self,
+        target_context_length: u32,
+        target_rope_position: u32,
+        unmap_freed_sparse: bool,
+    ) -> Result<usize, B::Error> {
+        match self.try_rewind_kv(target_context_length, target_rope_position, unmap_freed_sparse)? {
+            Some(reclaimed) => Ok(reclaimed),
+            None => panic!(
+                "cannot rewind AttentionState from {} to {} without ring snapshot (ring capacity {:?})",
+                self.cache.context_length, target_context_length, self.cache.ring_capacity,
+            ),
         }
     }
 }

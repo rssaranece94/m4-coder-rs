@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures::{Stream, stream};
+use futures::{Stream, StreamExt, stream};
 use shoji::{
     traits::{
         State,
@@ -15,13 +15,13 @@ use shoji::{
             chat_token::{
                 Instance as ChatTokenBackendInstance, StreamConfig as ChatTokenStreamConfig,
                 StreamInput as ChatTokenStreamInput, StreamMetrics as ChatTokenStreamMetrics,
-                StreamOutput as ChatTokenStreamOutput, TokenStreamMetrics, TokenStreamOutput,
+                StreamOutput as ChatTokenStreamOutput, TokenStreamOutput,
             },
         },
     },
     types::{
         basic::{BackendError, SamplingParameters, SamplingSeed},
-        session::chat::ChatConfig,
+        session::chat::{ChatConfig, ChatReplyConfig},
     },
 };
 use tokenizers::Tokenizer;
@@ -30,7 +30,12 @@ use uzu_engine::{
     backends::Backend,
     engine::{
         Engine,
-        language_model::{LanguageModel, grammar::TokenizerKey, stream::LanguageModelInput},
+        language_model::{
+            LanguageModel,
+            grammar::{Grammar as UzuGrammar, TokenizerKey},
+            state::LanguageModelState,
+            stream::{LanguageModelInput, LanguageModelStream},
+        },
         radix_cache::{CheckpointPolicy, HybridPrefixCoordinator, TieredCheckpointConfig},
     },
 };
@@ -146,12 +151,15 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                 self.engine.context().as_ref(),
             )
             .map_err(|error| ShojiBackendError::from(error.to_string()))?;
-            Ok(Box::new(UzuChatTokenBackendInstanceState::new(
-                value,
-                coordinator,
-                Arc::clone(self.engine.context()),
-                sampling_seed,
-            )) as Box<dyn State>)
+            Ok(Box::new(
+                UzuChatTokenBackendInstanceState::new(
+                    value,
+                    coordinator,
+                    Arc::clone(self.engine.context()),
+                    sampling_seed,
+                )
+                .with_ane_lfm3(self.model.has_ane_lfm3()),
+            ) as Box<dyn State>)
         })
     }
 
@@ -171,12 +179,21 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
         let state = (state as &mut dyn Any).downcast_mut::<UzuChatTokenBackendInstanceState<B>>().unwrap();
 
         let ChatTokenStreamConfig {
-            reply: config,
+            reply: mut config,
             grammar_trigger,
         } = config;
         let token_limit = config.token_limit.map(|count| count as usize);
+        let UzuChatTokenBackendInstanceState {
+            value,
+            coordinator,
+            sampling_seed,
+            ..
+        } = state;
+        let model_state = value.get_mut();
+        let default_seed = *sampling_seed;
 
-        let grammar = if let Some(grammar_config) = config.grammar {
+        if let Some(grammar_config) = config.grammar.take() {
+            // Compute the short trigger sequence up front so the blocking task never clones a long prompt vector.
             let trigger_token_sequence =
                 grammar_trigger_token_sequence(grammar_trigger.as_deref(), self.model.tokenizer());
             let trigger_token_sequence = grammar_trigger_token_sequence_for_prompt(
@@ -184,117 +201,57 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                 &input.tokens,
                 self.model.tokenizer(),
             );
-            match get_grammar_with_key(
-                grammar_config,
-                self.model.tokenizer(),
-                &self.stop_token_ids,
-                trigger_token_sequence,
-                &self.grammar_tokenizer_key,
-            ) {
-                Ok(grammar) => Some(grammar),
-                Err(err) => {
-                    return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::Grammar {
-                        message: err.to_string(),
-                    })));
-                },
-            }
-        } else {
-            None
-        };
+            let tokenizer = self.model.tokenizer().clone();
+            let stop_token_ids = self.stop_token_ids.clone();
+            let tokenizer_key = self.grammar_tokenizer_key.clone();
+            let inner = stream::once(async move {
+                let outcome = compile_grammar_on_blocking_pool(&cancel_token, move || {
+                    get_grammar_with_key(
+                        grammar_config,
+                        &tokenizer,
+                        &stop_token_ids,
+                        trigger_token_sequence,
+                        &tokenizer_key,
+                    )
+                })
+                .await;
+                let result = match outcome {
+                    None => return None,
+                    Some(Err(message)) => Err(BackendError::Grammar {
+                        message,
+                    }),
+                    Some(Ok(_grammar)) if cancel_token.is_cancelled() => return None,
+                    Some(Ok(grammar)) => {
+                        start_model_stream(self, input, model_state, coordinator, default_seed, config, Some(grammar))
+                    },
+                };
+                Some((result, cancel_token))
+            })
+            .flat_map(move |outcome| {
+                let inner: Pin<
+                    Box<dyn Stream<Item = (Result<TokenStreamOutput, ShojiBackendError>, ChatTokenStreamMetrics)> + Send + 'a>,
+                > = match outcome {
+                    None => Box::pin(stream::empty()),
+                    Some((Err(err), _)) => Box::pin(stream::once(async move { (Err(err.into()), None) })),
+                    Some((Ok(stream), cancel_token)) => {
+                        Box::pin(drive_model_stream(&self.stop_token_ids, stream, token_limit, cancel_token))
+                    },
+                };
+                inner
+            });
 
-        let model_state = state.value.get_mut();
-        model_state.set_sampling_seed(match config.sampling_seed {
-            SamplingSeed::Default {} => state.sampling_seed,
-            SamplingSeed::Custom {
-                seed,
-            } => seed as u64,
-        });
-
-        let sampling_method = match get_sampling_method::<B>(&self.model, &config.sampling_policy) {
-            Ok(sampling_method) => sampling_method,
-            Err(err) => {
-                return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::other(err))));
-            },
-        };
-
-        let mut options = self.model.default_stream_options();
-        options.sampling_method = sampling_method;
-        options.grammar = grammar;
-        options.max_thinking_tokens = config.max_thinking_tokens;
-        options.anchor_c0_tokens = input.anchor_c0_tokens;
-
-        let mut model_input = Vec::<LanguageModelInput>::new();
-        let images = match scale_images(&self.model, &input.images) {
-            Ok(images) => images,
-            Err(err) => return Box::pin(NoMetricsStream::new(error_to_stream_output(err))),
-        };
-        if images.is_empty() {
-            model_input.push(LanguageModelInput::Tokens(&input.tokens));
-        } else {
-            let Some(pad_token_id) = self.image_pad_token_id else {
-                return Box::pin(NoMetricsStream::new(error_to_stream_output(BackendError::other(
-                    "input has images but the chat config has no image pad token",
-                ))));
-            };
-            let mut chunks = input.tokens.split(|&token| token == pad_token_id);
-            for image in &images {
-                if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
-                    model_input.push(LanguageModelInput::Tokens(tokens));
-                }
-                model_input.push(LanguageModelInput::Image {
-                    image,
-                    pad_token_id,
-                });
-            }
-            if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
-                model_input.push(LanguageModelInput::Tokens(tokens));
-            }
+            return Box::pin(UzuChatTokenStream {
+                inner: Box::pin(inner),
+                metrics: None,
+            });
         }
 
-        let coordinator = &mut state.coordinator;
-        let stream = match self.model.stream_with_prefix_coordinator(&model_input, model_state, coordinator, options) {
+        let stream = match start_model_stream(self, input, model_state, coordinator, default_seed, config, None) {
             Ok(stream) => stream,
-            Err(err) => {
-                return Box::pin(NoMetricsStream::new(error_to_stream_output(stream_error_to_backend_error(err))));
-            },
+            Err(err) => return Box::pin(NoMetricsStream::new(error_to_stream_output(err))),
         };
-
-        let metrics = stream.metrics().clone();
-        let inner = stream::unfold(
-            (Some(stream), 0, cancel_token.child_token()),
-            move |(stream, mut tokens_generated, cancel_token)| async move {
-                let mut stream = stream?;
-                let (mut output, finished) = if cancel_token.is_cancelled() {
-                    (None, true)
-                } else if token_limit.is_some_and(|token_limit| tokens_generated >= token_limit) {
-                    (Some(Ok(TokenStreamOutput::LimitReached)), true)
-                } else {
-                    match stream
-                        .generate()
-                        .await
-                        .map_err(|error| ShojiBackendError::from(stream_error_to_backend_error(error)))
-                    {
-                        Ok(Some(token)) => {
-                            tokens_generated += 1;
-                            (Some(Ok(TokenStreamOutput::Token(token))), self.stop_token_ids.contains(&(token as i32)))
-                        },
-                        Ok(None) => (None, true),
-                        Err(error) => (Some(Err(error)), true),
-                    }
-                };
-                if finished {
-                    cancel_token.cancel();
-                    if let Err(error) = stream.close().await
-                        && !matches!(&output, Some(Err(_)))
-                    {
-                        output = Some(Err(stream_error_to_backend_error(error).into()));
-                    }
-                }
-                let metrics = stream.metrics().clone();
-                output
-                    .map(|output| ((output, metrics), ((!finished).then_some(stream), tokens_generated, cancel_token)))
-            },
-        );
+        let metrics = Some(stream.metrics().clone());
+        let inner = drive_model_stream(&self.stop_token_ids, stream, token_limit, cancel_token);
 
         Box::pin(UzuChatTokenStream {
             inner: Box::pin(inner),
@@ -346,14 +303,134 @@ impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
     }
 }
 
+async fn compile_grammar_on_blocking_pool<T, E>(
+    cancel_token: &CancellationToken,
+    compile: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Option<Result<T, String>>
+where
+    T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    if cancel_token.is_cancelled() {
+        return None;
+    }
+    let mut handle = tokio::task::spawn_blocking(move || compile().map_err(|err| err.to_string()));
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => None,
+        joined = &mut handle => Some(
+            joined
+                .map_err(|err| format!("grammar compilation task failed: {err}"))
+                .and_then(|res| res),
+        ),
+    }
+}
+
+fn start_model_stream<'a, B: Backend>(
+    instance: &'a UzuChatTokenBackendInstance<B>,
+    input: &'a ChatTokenStreamInput,
+    model_state: &'a mut LanguageModelState<B>,
+    coordinator: &'a mut HybridPrefixCoordinator<B>,
+    default_seed: u64,
+    config: ChatReplyConfig,
+    grammar: Option<UzuGrammar>,
+) -> Result<LanguageModelStream<'a, B>, BackendError> {
+    model_state.set_sampling_seed(match config.sampling_seed {
+        SamplingSeed::Default {} => default_seed,
+        SamplingSeed::Custom {
+            seed,
+        } => seed as u64,
+    });
+
+    let sampling_method = get_sampling_method::<B>(&instance.model, &config.sampling_policy)
+        .map_err(BackendError::other)?;
+
+    let mut options = instance.model.default_stream_options();
+    options.sampling_method = sampling_method;
+    options.grammar = grammar;
+    options.max_thinking_tokens = config.max_thinking_tokens;
+    options.anchor_c0_tokens = input.anchor_c0_tokens;
+
+    let mut model_input = Vec::<LanguageModelInput>::new();
+    let images = scale_images(&instance.model, &input.images)?;
+    if images.is_empty() {
+        model_input.push(LanguageModelInput::Tokens(&input.tokens));
+    } else {
+        let Some(pad_token_id) = instance.image_pad_token_id else {
+            return Err(BackendError::other("input has images but the chat config has no image pad token"));
+        };
+        let mut chunks = input.tokens.split(|&token| token == pad_token_id);
+        for image in &images {
+            if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
+                model_input.push(LanguageModelInput::Tokens(tokens));
+            }
+            model_input.push(LanguageModelInput::Image {
+                image,
+                pad_token_id,
+            });
+        }
+        if let Some(tokens) = chunks.next().filter(|tokens| !tokens.is_empty()) {
+            model_input.push(LanguageModelInput::Tokens(tokens));
+        }
+    }
+
+    instance
+        .model
+        .stream_with_prefix_coordinator(&model_input, model_state, coordinator, options)
+        .map_err(stream_error_to_backend_error)
+}
+
+fn drive_model_stream<'a, B: Backend>(
+    stop_token_ids: &'a [i32],
+    stream: LanguageModelStream<'a, B>,
+    token_limit: Option<usize>,
+    cancel_token: CancellationToken,
+) -> impl Stream<Item = (Result<TokenStreamOutput, ShojiBackendError>, ChatTokenStreamMetrics)> + Send + 'a {
+    stream::unfold(
+        (Some(stream), 0usize, cancel_token.child_token()),
+        move |(stream, mut tokens_generated, cancel_token)| async move {
+            let mut stream = stream?;
+            let (mut output, finished) = if cancel_token.is_cancelled() {
+                (None, true)
+            } else if token_limit.is_some_and(|token_limit| tokens_generated >= token_limit) {
+                (Some(Ok(TokenStreamOutput::LimitReached)), true)
+            } else {
+                match stream
+                    .generate()
+                    .await
+                    .map_err(|error| ShojiBackendError::from(stream_error_to_backend_error(error)))
+                {
+                    Ok(Some(token)) => {
+                        tokens_generated += 1;
+                        (Some(Ok(TokenStreamOutput::Token(token))), stop_token_ids.contains(&(token as i32)))
+                    },
+                    Ok(None) => (None, true),
+                    Err(error) => (Some(Err(error)), true),
+                }
+            };
+            if finished {
+                cancel_token.cancel();
+                if let Err(error) = stream.close().await
+                    && !matches!(&output, Some(Err(_)))
+                {
+                    output = Some(Err(stream_error_to_backend_error(error).into()));
+                }
+            }
+            let metrics = stream.metrics().clone();
+            output
+                .map(|output| ((output, Some(metrics)), ((!finished).then_some(stream), tokens_generated, cancel_token)))
+        },
+    )
+}
+
 struct UzuChatTokenStream<S> {
     inner: Pin<Box<S>>,
-    metrics: TokenStreamMetrics,
+    metrics: ChatTokenStreamMetrics,
 }
 
 impl<S> Stream for UzuChatTokenStream<S>
 where
-    S: Stream<Item = (Result<TokenStreamOutput, ShojiBackendError>, TokenStreamMetrics)>,
+    S: Stream<Item = (Result<TokenStreamOutput, ShojiBackendError>, ChatTokenStreamMetrics)>,
 {
     type Item = Result<TokenStreamOutput, ShojiBackendError>;
 
@@ -373,11 +450,146 @@ where
 
 impl<S> InstanceStream for UzuChatTokenStream<S>
 where
-    S: Stream<Item = (Result<TokenStreamOutput, ShojiBackendError>, TokenStreamMetrics)>,
+    S: Stream<Item = (Result<TokenStreamOutput, ShojiBackendError>, ChatTokenStreamMetrics)>,
 {
     type Metrics = ChatTokenStreamMetrics;
 
     fn metrics(&self) -> Self::Metrics {
-        Some(self.metrics.clone())
+        self.metrics.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use shoji::types::basic::Grammar as ShojiGrammar;
+    use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
+    use tokio_util::sync::CancellationToken;
+    use uzu_engine::engine::language_model::grammar::TokenizerKey;
+
+    use super::{compile_grammar_on_blocking_pool, get_grammar_with_key};
+
+    fn test_tokenizer() -> Tokenizer {
+        let vocab = ["{", "}", "<eos>", "<unk>"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, token)| (token.to_string(), id as u32))
+            .collect();
+        Tokenizer::new(WordLevel::builder().vocab(vocab).unk_token("<unk>".into()).build().unwrap())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_grammar_compile_does_not_stall_tokio_worker() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let ticks_task = ticks.clone();
+        let done_task = done.clone();
+        let ticker = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            interval.tick().await;
+            while !done_task.load(Ordering::Relaxed) {
+                interval.tick().await;
+                ticks_task.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let cancel_token = CancellationToken::new();
+        let result = compile_grammar_on_blocking_pool(&cancel_token, || {
+            std::thread::sleep(Duration::from_millis(160));
+            Ok::<_, &'static str>(42usize)
+        })
+        .await;
+        done.store(true, Ordering::Relaxed);
+        ticker.await.unwrap();
+
+        assert_eq!(result, Some(Ok(42)));
+        assert!(
+            ticks.load(Ordering::Relaxed) >= 3,
+            "Tokio timer ticks stalled during grammar compilation (got {} ticks)",
+            ticks.load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_grammar_compile_handles_real_grammar_cache_error_and_cancel() {
+        let tokenizer = Arc::new(test_tokenizer());
+        let stop_ids = vec![2i32];
+        let key = TokenizerKey::compute(&tokenizer, Some(&stop_ids));
+        let cancel_token = CancellationToken::new();
+
+        // Real xgrammar compilation and TokenizerKey cache reuse on blocking pool.
+        let tok = tokenizer.clone();
+        let stops = stop_ids.clone();
+        let k = key.clone();
+        let compiled = compile_grammar_on_blocking_pool(&cancel_token, move || {
+            let mut g = get_grammar_with_key(ShojiGrammar::JsonAny {}, &tok, &stops, None, &k)?;
+            let mut mask = [0u32; 1];
+            Ok::<_, uzu_engine::engine::language_model::grammar::GrammarError>(g.next_bitmask(&mut mask))
+        })
+        .await;
+        assert_eq!(compiled, Some(Ok(true)));
+
+        // Compilation error propagates cleanly.
+        let tok = tokenizer.clone();
+        let stops = stop_ids.clone();
+        let k = key.clone();
+        let err = compile_grammar_on_blocking_pool(&cancel_token, move || {
+            get_grammar_with_key(
+                ShojiGrammar::JsonSchema {
+                    schema: "{".to_string(),
+                },
+                &tok,
+                &stops,
+                None,
+                &k,
+            )
+            .map(|_| ())
+        })
+        .await;
+        assert!(matches!(err, Some(Err(_))));
+
+        // Panic in blocking task surfaces as Err rather than unwinding the worker.
+        let panicked = compile_grammar_on_blocking_pool(&cancel_token, || -> Result<(), &'static str> {
+            panic!("synthetic compile panic");
+        })
+        .await;
+        assert!(matches!(panicked, Some(Err(ref msg)) if msg.contains("grammar compilation task failed")));
+
+        // Already-cancelled token skips starting compilation.
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = ran.clone();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let skipped = compile_grammar_on_blocking_pool(&cancelled, move || {
+            ran_clone.store(true, Ordering::Relaxed);
+            Ok::<_, &'static str>(())
+        })
+        .await;
+        assert_eq!(skipped, None);
+        assert!(!ran.load(Ordering::Relaxed));
+
+        // Cancellation while blocked returns promptly without waiting for completion.
+        let cancel_mid = CancellationToken::new();
+        let cancel_trigger = cancel_mid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cancel_trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let aborted = compile_grammar_on_blocking_pool(&cancel_mid, || {
+            std::thread::sleep(Duration::from_millis(250));
+            Ok::<_, &'static str>(())
+        })
+        .await;
+        assert_eq!(aborted, None);
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

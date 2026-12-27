@@ -6,8 +6,8 @@ use std::{
 use uzu_engine_macros::uzu_test;
 
 use super::{
-    DrafterFile, clamp_dflash_budget, classify_drafter_file, detect_linear_spec, is_mtp_tensor_name, translate_lfm3,
-    translate_qwen4,
+    DrafterFile, clamp_dflash_budget, classify_drafter_file, detect_linear_spec, is_mtp_tensor_name,
+    qwen4_chat_stop_tokens, translate_lfm3, translate_qwen4,
 };
 use crate::{
     backends::cpu::Cpu,
@@ -208,7 +208,7 @@ fn run_translate_qwen4(
     let mut provider = VirtualParameterProvider::<Cpu>::new(std::sync::Arc::new(manifest), &context);
     let governor = MemoryGovernor::new(MemoryGovernorConfig::with_wired_limit_bytes(64 * 1024 * 1024));
     let manifest_ref = OllamaManifest::open(root.join("manifests/library/test/latest/manifest"), None).unwrap();
-    let result = translate_qwen4::<Cpu>(&manifest_ref, cfg, &mut provider, governor).map(|_| ());
+    let result = translate_qwen4::<Cpu>(&manifest_ref, cfg, &mut provider, governor, None).map(|_| ());
     fs::remove_dir_all(root).unwrap();
     result
 }
@@ -241,6 +241,171 @@ fn l6_qwen4_ple_row_dim_zero_is_invalid_data() {
 fn l7_qwen4_layer_count_mismatch_is_invalid_data() {
     let cfg = qwen4_config(serde_json::json!({"num_hidden_layers": 5}));
     assert_invalid_data(run_translate_qwen4("l7-qwen4-layers", &cfg));
+}
+
+fn minimal_tokenizer_with_vocab(entries: &[(&str, u32)]) -> tokenizers::Tokenizer {
+    let vocab: serde_json::Map<String, serde_json::Value> =
+        entries.iter().map(|&(tok, id)| (tok.to_owned(), serde_json::json!(id))).collect();
+    let json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": entries[0].0,
+        }
+    });
+    tokenizers::Tokenizer::from_bytes(json.to_string().as_bytes()).expect("build minimal tokenizer")
+}
+
+#[uzu_test]
+fn qwen4_chat_stop_tokens_excludes_endoftext_and_keeps_ngram_eos() {
+    use crate::config::stream_op::AnyStreamOpConfig;
+
+    // Fallback helper checks without and with a tokenizer.
+    assert_eq!(qwen4_chat_stop_tokens(&serde_json::json!(248_044), None).as_ref(), [248_046]);
+    assert_eq!(qwen4_chat_stop_tokens(&serde_json::json!([248_044]), None).as_ref(), [248_046]);
+    assert_eq!(qwen4_chat_stop_tokens(&serde_json::json!([248_044, 248_046]), None).as_ref(), [248_046]);
+    let custom_tok = minimal_tokenizer_with_vocab(&[("<|endoftext|>", 248_044), ("<|im_end|>", 248_099)]);
+    assert_eq!(qwen4_chat_stop_tokens(&serde_json::json!(248_044), Some(&custom_tok)).as_ref(), [248_099]);
+
+    // End-to-end translate_qwen4 check with a synthetic 1-layer linear_attention + 1-shard PLE manifest.
+    let root = std::env::temp_dir().join(format!("uzu-qwen4-stop-tokens-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let blobs = root.join("blobs");
+    let manifest_dir = root.join("manifests/library/test/latest");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::create_dir_all(&manifest_dir).unwrap();
+
+    let mut data: Vec<u8> = Vec::new();
+    let mut header = serde_json::Map::new();
+    header.insert("__metadata__".to_owned(), serde_json::json!({}));
+    let l0 = "model.language_model.layers.0";
+    let ple = format!("{l0}.ple.ple_embedding");
+    let mut add_bf16 = |name: &str, shape: &[u64]| {
+        let count: u64 = shape.iter().product();
+        let byte_len = (count * 2) as usize;
+        let start = data.len();
+        data.resize(start + byte_len, 0);
+        header.insert(
+            name.to_owned(),
+            serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, start + byte_len]}),
+        );
+    };
+    add_bf16("lm_head.weight", &[16, 8]);
+    for hc in [
+        "model.language_model.hyper_connection_mixer".to_owned(),
+        format!("{l0}.attn_hyper_connection"),
+        format!("{l0}.mlp_hyper_connection"),
+    ] {
+        add_bf16(&format!("{hc}.input_mix_weight_down.weight"), &[2, 16]);
+        add_bf16(&format!("{hc}.input_mix_weight_up.weight"), &[16, 2]);
+        add_bf16(&format!("{hc}.block_inject_weight.weight"), &[2, 8]);
+    }
+    add_bf16(&format!("{l0}.linear_attn.in_proj_qkv.weight"), &[12, 8]);
+    add_bf16(&format!("{l0}.linear_attn.in_proj_z.weight"), &[4, 8]);
+    add_bf16(&format!("{l0}.linear_attn.in_proj_b.weight"), &[1, 8]);
+    add_bf16(&format!("{l0}.linear_attn.in_proj_a.weight"), &[1, 8]);
+    add_bf16(&format!("{l0}.linear_attn.out_proj.weight"), &[8, 4]);
+    add_bf16(&format!("{l0}.mlp.gate.weight"), &[2, 8]);
+    add_bf16(&format!("{l0}.ple.key_proj.weight"), &[16, 16]);
+    add_bf16(&format!("{l0}.ple.value_proj.weight"), &[16, 16]);
+    drop(add_bf16);
+
+    let mut add_bytes = |name: &str, dtype: &str, shape: &[u64], bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            name.to_owned(),
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, start + bytes.len()]}),
+        );
+    };
+    add_bytes(&format!("{ple}.layer_multipliers"), "I64", &[1], &1i64.to_le_bytes());
+    add_bytes(&format!("{ple}.ngram_heads_vocab_sizes"), "I64", &[1], &4i64.to_le_bytes());
+    let shard_key = format!("{ple}.ngram_embedding.shard_0.weight");
+    add_bytes(&shard_key, "U8", &[4, 8], &[0u8; 32]);
+    add_bytes(&format!("{shard_key}.scale"), "U8", &[4, 1], &[0u8; 4]);
+    add_bytes(&format!("{shard_key}.global_scale"), "F32", &[1], &1.0f32.to_le_bytes());
+    drop(add_bytes);
+
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut blob_bytes = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    blob_bytes.extend(header_bytes);
+    blob_bytes.extend(data);
+    let blob_len = blob_bytes.len();
+    fs::write(blobs.join(TEST_DIGEST.replace(':', "-")), blob_bytes).unwrap();
+
+    let layer_names: Vec<&str> = vec![
+        "lm_head.weight",
+        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+        "model.language_model.hyper_connection_mixer.block_inject_weight.weight",
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+        "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+        "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+        "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+        "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+        "model.language_model.layers.0.linear_attn.out_proj.weight",
+        "model.language_model.layers.0.mlp.gate.weight",
+        "model.language_model.layers.0.ple.key_proj.weight",
+        "model.language_model.layers.0.ple.value_proj.weight",
+        "model.language_model.layers.0.ple.ple_embedding.layer_multipliers",
+        "model.language_model.layers.0.ple.ple_embedding.ngram_heads_vocab_sizes",
+        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight.scale",
+        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight.global_scale",
+    ];
+    let layers: Vec<serde_json::Value> = layer_names
+        .into_iter()
+        .map(|name| {
+            serde_json::json!({
+                "mediaType": "application/vnd.ollama.image.model",
+                "digest": TEST_DIGEST,
+                "size": blob_len,
+                "name": name,
+            })
+        })
+        .collect();
+    let manifest_path = manifest_dir.join("manifest");
+    fs::write(&manifest_path, serde_json::json!({"runner": "mlx", "format": "safetensors", "layers": layers}).to_string()).unwrap();
+
+    let manifest = OllamaManifest::open(&manifest_path, None).unwrap();
+    let context = create_context::<Cpu>();
+    let mut provider = VirtualParameterProvider::<Cpu>::new(std::sync::Arc::new(manifest), &context);
+    let governor = MemoryGovernor::new(MemoryGovernorConfig::with_wired_limit_bytes(64 * 1024 * 1024));
+    let manifest_ref = OllamaManifest::open(&manifest_path, None).unwrap();
+    let cfg = qwen4_config(serde_json::json!({
+        "num_hidden_layers": 1,
+        "layer_types": ["linear_attention"],
+        "eos_token_id": 248_044,
+        "split_ngram_parts": 1,
+        "ple_layer_ids": [1],
+        "ngram_size": 2,
+        "heads_per_ngram": 1,
+        "ple_embed_dim": 16,
+    }));
+    let tok = minimal_tokenizer_with_vocab(&[("<|endoftext|>", 248_044), ("<|im_end|>", 248_046)]);
+    let translated =
+        translate_qwen4::<Cpu>(&manifest_ref, &cfg, &mut provider, governor, Some(&tok)).expect("translate_qwen4");
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(translated.generation_config.stop_token_ids.as_ref(), [248_046]);
+    assert!(!translated.generation_config.stop_token_ids.contains(&248_044));
+    assert!(translated.generation_config.banned_tokens.is_none());
+
+    let ngram_eos = translated.decoder_config.transformer_config.layer_configs[0]
+        .prologue_configs
+        .iter()
+        .find_map(|op| match op {
+            AnyStreamOpConfig::NGramInjectionConfig(cfg) => Some(cfg.hash_config.eos_token_id),
+            _ => None,
+        })
+        .expect("PLE NGramInjectionConfig present on layer 0");
+    assert_eq!(ngram_eos, 248_044);
 }
 
 fn run_translate_lfm3(

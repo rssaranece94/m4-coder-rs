@@ -1748,16 +1748,18 @@ fn gate7_set_lookup(enabled: bool) {
     );
 }
 
-/// Decodes up to `max_tokens` from `prompt_ids` on a fresh state (fixed seed 42). Returns the tokens, the stream
-/// metrics and the decode wall time (excluding the prefill + first token). The prompt-lookup setting is read when
-/// the stream is created.
+/// Decodes up to `max_tokens` (stopping once an EOS token in `stop_tokens` is emitted) from `prompt_ids` on a fresh
+/// state (fixed seed 42). Returns the tokens, the stream metrics and the decode wall time (excluding the prefill +
+/// first token). The prompt-lookup setting is read when the stream is created.
 async fn gate7_decode(
     model: &crate::engine::language_model::LanguageModel<Metal>,
     prompt_ids: &[u64],
     max_tokens: usize,
     sampling_method: crate::encodable_block::sampling::SamplingMethod,
+    stop_tokens: &[u64],
 ) -> (Vec<u64>, shoji::traits::backend::chat_token::TokenStreamMetrics, f64) {
-    let (tokens, metrics, elapsed, _) = gate7_decode_with_depth(model, prompt_ids, max_tokens, sampling_method).await;
+    let (tokens, metrics, elapsed, _) =
+        gate7_decode_with_depth(model, prompt_ids, max_tokens, sampling_method, stop_tokens).await;
     (tokens, metrics, elapsed)
 }
 
@@ -1767,6 +1769,7 @@ async fn gate7_decode_with_depth(
     prompt_ids: &[u64],
     max_tokens: usize,
     sampling_method: crate::encodable_block::sampling::SamplingMethod,
+    stop_tokens: &[u64],
 ) -> (
     Vec<u64>,
     shoji::traits::backend::chat_token::TokenStreamMetrics,
@@ -1788,7 +1791,7 @@ async fn gate7_decode_with_depth(
     let first = stream.generate().await.expect("gate7 first token");
     tokens.extend(first);
     let started = Instant::now();
-    while tokens.len() < max_tokens {
+    while tokens.len() < max_tokens && !tokens.last().is_some_and(|t| stop_tokens.contains(t)) {
         match stream.generate().await.expect("gate7 token") {
             Some(token) => tokens.push(token),
             None => break,
@@ -1798,6 +1801,11 @@ async fn gate7_decode_with_depth(
     let metrics = stream.metrics().clone();
     let depth_stats = stream.depth_stats();
     stream.close().await.expect("gate7 close");
+    assert!(
+        !tokens.contains(&(u32::MAX as u64)),
+        "u32::MAX sentinel leaked into gate7 output ({} tokens)",
+        tokens.len()
+    );
     (tokens, metrics, elapsed, depth_stats)
 }
 
@@ -1868,19 +1876,29 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
         };
         let copy_ids = encode(&copy_prompt);
         let coding_ids = encode(GATE7_CODING_PROMPT);
-        eprintln!("[gate7] copy prompt tokens: {}, coding prompt tokens: {}", copy_ids.len(), coding_ids.len());
+        let stop_tokens = model.generation_config().stop_token_ids.clone();
+        eprintln!(
+            "[gate7] copy prompt tokens: {}, coding prompt tokens: {}, stop_token_ids: {stop_tokens:?}",
+            copy_ids.len(),
+            coding_ids.len()
+        );
+        assert_eq!(
+            stop_tokens.as_ref(),
+            [248_046],
+            "expected Qwen4 chat stop_token_ids to be [<|im_end|> = 248046], got {stop_tokens:?}"
+        );
         let greedy = || crate::encodable_block::sampling::SamplingMethod::GREEDY;
 
         // Warm-up (shader compilation, caches), once per prompt, so no timed run pays for it.
         gate7_set_lookup(false);
-        let _ = gate7_decode(&model, &copy_ids, 16, greedy()).await;
-        let _ = gate7_decode(&model, &coding_ids, 16, greedy()).await;
+        let _ = gate7_decode(&model, &copy_ids, 16, greedy(), &stop_tokens).await;
+        let _ = gate7_decode(&model, &coding_ids, 16, greedy(), &stop_tokens).await;
 
         // Alternating order (off, on, on, off) cancels warm-cache / thermal drift between the two modes.
         let mut copy_runs: Vec<(bool, _)> = Vec::new();
         for enabled in [false, true, true, false] {
             gate7_set_lookup(enabled);
-            copy_runs.push((enabled, gate7_decode(&model, &copy_ids, MAX_TOKENS, greedy()).await));
+            copy_runs.push((enabled, gate7_decode(&model, &copy_ids, MAX_TOKENS, greedy(), &stop_tokens).await));
         }
         let mut speeds = [Vec::new(), Vec::new()];
         for (enabled, run) in &copy_runs {
@@ -1919,9 +1937,9 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
 
         // Stochastic, same seed: the verifier's per-position seeds make the result independent of the drafter.
         gate7_set_lookup(false);
-        let stochastic_off = gate7_decode(&model, &copy_ids, MAX_TOKENS, stochastic.clone()).await;
+        let stochastic_off = gate7_decode(&model, &copy_ids, MAX_TOKENS, stochastic.clone(), &stop_tokens).await;
         gate7_set_lookup(true);
-        let stochastic_on = gate7_decode(&model, &copy_ids, MAX_TOKENS, stochastic.clone()).await;
+        let stochastic_on = gate7_decode(&model, &copy_ids, MAX_TOKENS, stochastic.clone(), &stop_tokens).await;
         gate7_report("copy stochastic off", &stochastic_off);
         gate7_report("copy stochastic on ", &stochastic_on);
         assert_eq!(stochastic_on.0, stochastic_off.0, "prompt lookup changed same-seed stochastic output");
@@ -1930,7 +1948,7 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
         let mut coding = [Vec::new(), Vec::new()];
         for enabled in [false, true, true, false] {
             gate7_set_lookup(enabled);
-            let run = gate7_decode(&model, &coding_ids, MAX_TOKENS, greedy()).await;
+            let run = gate7_decode(&model, &coding_ids, MAX_TOKENS, greedy(), &stop_tokens).await;
             coding[usize::from(enabled)].push((
                 gate7_report(
                     if enabled {
@@ -1959,7 +1977,8 @@ fn gate7_prompt_lookup_greedy_parity_and_speed() {
         crate::engine::spec_depth_config::set_spec_depth_control(true);
         for (label, ids, baseline) in [("coding", &coding_ids, &coding[0][0].1), ("copy", &copy_ids, &copy_runs[0].1.0)]
         {
-            let (tokens, metrics, secs, depth_stats) = gate7_decode_with_depth(&model, ids, MAX_TOKENS, greedy()).await;
+            let (tokens, metrics, secs, depth_stats) =
+                gate7_decode_with_depth(&model, ids, MAX_TOKENS, greedy(), &stop_tokens).await;
             let tok_per_s = tokens.len().saturating_sub(1) as f64 / secs;
             eprintln!(
                 "[gate7] {label} greedy depth: {} tok in {secs:.3}s = {tok_per_s:.2} tok/s, passes={} tok/pass={:.2}",
