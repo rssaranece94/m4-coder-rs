@@ -76,7 +76,7 @@ impl AttentionMetalKernel {
         }
         match selection {
             "auto" => Ok(match config.head_dim {
-                128 | 256 => Some(KVQuantFormat::AsymmetricWht {
+                256 => Some(KVQuantFormat::AsymmetricWht {
                     k_bits: 8,
                     v_bits: 4,
                 }),
@@ -93,10 +93,7 @@ impl AttentionMetalKernel {
             },
             "paged_nvfp4" => match config.head_dim {
                 256 => Ok(Some(KVQuantFormat::Nvfp4Wht)),
-                128 => Ok(Some(KVQuantFormat::AsymmetricWht {
-                    k_bits: 8,
-                    v_bits: 4,
-                })),
+                128 => Ok(None),
                 dim => Err(MetalError::CannotCreateFunction(format!(
                     "paged KV is supported for head dimensions 128 and 256, got {dim}"
                 ))),

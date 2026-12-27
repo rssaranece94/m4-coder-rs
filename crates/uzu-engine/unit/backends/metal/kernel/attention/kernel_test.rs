@@ -66,9 +66,10 @@ fn attention_selects_paged_kv_by_head_dimension() {
     assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "int8_wht").unwrap(), None);
 
     config.head_dim = 128;
-    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), Some(k8v4));
+    // LFM3 (D=128) stays on non-paged int8_wht under `auto` and `paged_nvfp4`; explicit modes still opt in.
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "auto").unwrap(), None);
     assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "paged").unwrap(), Some(k8v4));
-    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "paged_nvfp4").unwrap(), Some(k8v4));
+    assert_eq!(AttentionMetalKernel::select_paged_format_for(&config, "paged_nvfp4").unwrap(), None);
     assert_eq!(
         AttentionMetalKernel::select_paged_format_for(&config, "paged_nvfp4_all").unwrap(),
         Some(KVQuantFormat::Nvfp4Wht)
@@ -97,6 +98,10 @@ fn attention_selects_paged_kv_by_head_dimension() {
     let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, false).unwrap();
     assert!(kernel.paged_kv_layout().is_none(), "unset UZU_KV_LAYOUT must default to non-paged int8_wht");
     let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &config, false, "auto").unwrap();
+    assert!(kernel.paged_kv_layout().is_none(), "auto must keep D=128 on int8_wht");
+    let mut d256 = config;
+    d256.head_dim = 256;
+    let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &d256, false, "auto").unwrap();
     assert_eq!(kernel.paged_kv_layout().unwrap().format, k8v4);
     config.head_dim = 256;
     let kernel = AttentionMetalKernel::new_with_mxu(&metal, &config, false).unwrap();
