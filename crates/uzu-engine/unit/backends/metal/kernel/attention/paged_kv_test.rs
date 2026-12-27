@@ -587,6 +587,150 @@ fn gate2_paged_v2_comprehensive_parity() {
 }
 
 #[uzu_test]
+fn diagnose_k8v4_self_consistency() {
+    let metal = crate::tests::util::shared_metal_context();
+    let k8v4 = KVQuantFormat::AsymmetricWht {
+        k_bits: 8,
+        v_bits: 4,
+    };
+    let head_dim = 256u32;
+    let num_kv = 2u32;
+    let num_q = 16u32;
+    let prefix = 74u32; // matches gate6b pp49 + token 25
+    let suffix = 8u32;
+    let total = prefix + suffix;
+    let stride = (num_q + 2 * num_kv) * head_dim;
+    let kv_stride = 2 * num_kv * head_dim;
+    let mut rng = SmallRng::seed_from_u64(2525);
+    let qkv: Vec<bf16> = (0..(total * stride) as usize)
+        .map(|_| bf16::from_f32(rng.random_range(-0.4..0.4)))
+        .collect();
+    let layout = PageBlockedHeadMajorLayout::new(head_dim, num_kv, 1, k8v4, None);
+    let config = PagedAttentionConfig {
+        layout,
+        num_q_heads: num_q,
+        data_type: DataType::BF16,
+        is_causal: true,
+        sliding_window_size: None,
+        scale: None,
+        has_sinks: false,
+    };
+    let attn = PagedAttentionMetal::new(&metal, config).unwrap();
+    let p_kv: Vec<bf16> = (0..prefix as usize)
+        .flat_map(|t| {
+            let s = t * stride as usize + (num_q * head_dim) as usize;
+            qkv[s..s + kv_stride as usize].iter().copied()
+        })
+        .collect();
+    let p_buf = create_buffer_with_data::<Metal, bf16>(&metal, &p_kv);
+
+    let read_out = |metal: &crate::backends::metal::context::MetalContext,
+                    attn: &PagedAttentionMetal,
+                    kv_pages: &<Metal as Backend>::GlobalGpuBuffer,
+                    q_buf: &<Metal as Backend>::GlobalGpuBuffer,
+                    trie: Option<&<Metal as Backend>::GlobalGpuBuffer>,
+                    pfx: u32,
+                    sfx: u32,
+                    splits: u32|
+     -> Vec<f32> {
+        let mut cmd = metal.create_command_buffer(None, None).unwrap();
+        let out = attn
+            .encode(
+                q_buf,
+                kv_pages,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<(&<Metal as Backend>::GlobalGpuBuffer, u32)>,
+                trie,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None,
+                pfx,
+                sfx,
+                Some(splits),
+                &mut cmd,
+            )
+            .unwrap();
+        let mut rb = create_buffer::<Metal, bf16>(metal, (sfx * num_q * head_dim) as usize);
+        cmd.encode_copy(&out, &mut rb);
+        submit_command_buffer(cmd);
+        buffer_to_vec::<Metal, bf16>(metal, &rb).iter().map(|v| v.to_f32()).collect()
+    };
+
+    // A: sequential B=1 decode for suffix tokens 0..8
+    let zero_page = vec![0u8; layout.total_buffer_bytes()];
+    let mut kv_b1 = create_buffer_with_data::<Metal, u8>(&metal, &zero_page);
+    let mut out_b1 = Vec::with_capacity((suffix * num_q * head_dim) as usize);
+    {
+        let mut cmd = metal.create_command_buffer(None, None).unwrap();
+        attn.encode_prepare_v2(&p_buf, None::<&mut <Metal as Backend>::GlobalGpuBuffer>, Some(&mut kv_b1), None::<&mut <Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, QKVNormParams::default(), None, None, None, 0, kv_stride, prefix, true, false, &mut cmd);
+        submit_command_buffer(cmd);
+    }
+    for i in 0..suffix {
+        let row_slice = &qkv[((prefix + i) * stride) as usize..((prefix + i + 1) * stride) as usize];
+        let s_buf = create_buffer_with_data::<Metal, bf16>(&metal, row_slice);
+        let mut q_buf = create_buffer::<Metal, bf16>(&metal, (num_q * head_dim) as usize);
+        let mut cmd = metal.create_command_buffer(None, None).unwrap();
+        attn.encode_prepare_v2(&s_buf, Some(&mut q_buf), Some(&mut kv_b1), None::<&mut <Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, QKVNormParams::default(), None, None, None, prefix + i, stride, 1, true, true, &mut cmd);
+        submit_command_buffer(cmd);
+        out_b1.extend(read_out(&metal, &attn, &kv_b1, &q_buf, None, prefix + i, 1, 1));
+    }
+
+    // B: batched B=8 linear verify (splits=1 and splits=4)
+    let mut kv_b8 = create_buffer_with_data::<Metal, u8>(&metal, &zero_page);
+    let s_buf = create_buffer_with_data::<Metal, bf16>(&metal, &qkv[(prefix * stride) as usize..]);
+    let mut q_b8 = create_buffer::<Metal, bf16>(&metal, (suffix * num_q * head_dim) as usize);
+    {
+        let mut cmd = metal.create_command_buffer(None, None).unwrap();
+        attn.encode_prepare_v2(&p_buf, None::<&mut <Metal as Backend>::GlobalGpuBuffer>, Some(&mut kv_b8), None::<&mut <Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, QKVNormParams::default(), None, None, None, 0, kv_stride, prefix, true, false, &mut cmd);
+        attn.encode_prepare_v2(&s_buf, Some(&mut q_b8), Some(&mut kv_b8), None::<&mut <Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, QKVNormParams::default(), None, None, None, prefix, stride, suffix, true, true, &mut cmd);
+        submit_command_buffer(cmd);
+    }
+    let out_b8_s1 = read_out(&metal, &attn, &kv_b8, &q_b8, None, prefix, suffix, 1);
+    let out_b8_s4 = read_out(&metal, &attn, &kv_b8, &q_b8, None, prefix, suffix, 4);
+
+    // C: batched B=8 linear trie (prepare_trie + trie attend)
+    let trie_nodes: Vec<GpuTrieNode> = (0..suffix)
+        .map(|i| GpuTrieNode {
+            parent: if i == 0 { -1 } else { (i - 1) as i32 },
+            trie_start: i,
+            trie_end: suffix - 1,
+            height: i,
+        })
+        .collect();
+    let trie_buf = create_buffer_with_data::<Metal, u32>(&metal, bytemuck::cast_slice(&trie_nodes));
+    let mut kv_trie = create_buffer_with_data::<Metal, u8>(&metal, &zero_page);
+    let mut q_trie = create_buffer::<Metal, bf16>(&metal, (suffix * num_q * head_dim) as usize);
+    {
+        let mut cmd = metal.create_command_buffer(None, None).unwrap();
+        attn.encode_prepare_v2(&p_buf, None::<&mut <Metal as Backend>::GlobalGpuBuffer>, Some(&mut kv_trie), None::<&mut <Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, QKVNormParams::default(), None, None, None, 0, kv_stride, prefix, true, false, &mut cmd);
+        attn.encode_prepare_v2(&s_buf, Some(&mut q_trie), Some(&mut kv_trie), None::<&mut <Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None, Some(&trie_buf), None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, None::<&<Metal as Backend>::GlobalGpuBuffer>, QKVNormParams::default(), None, None, None, prefix, stride, suffix, true, true, &mut cmd);
+        submit_command_buffer(cmd);
+    }
+    let out_trie_s1 = read_out(&metal, &attn, &kv_trie, &q_trie, Some(&trie_buf), prefix, suffix, 1);
+
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let kv_b1_bytes = buffer_to_vec::<Metal, u8>(&metal, &kv_b1);
+    let kv_b8_bytes = buffer_to_vec::<Metal, u8>(&metal, &kv_b8);
+    let kv_trie_bytes = buffer_to_vec::<Metal, u8>(&metal, &kv_trie);
+    let kv_diff_b1_b8 = kv_b1_bytes.iter().zip(&kv_b8_bytes).filter(|(a, b)| a != b).count();
+    let kv_diff_b8_trie = kv_b8_bytes.iter().zip(&kv_trie_bytes).filter(|(a, b)| a != b).count();
+    let d_b1_b8_s1 = max_abs(&out_b1, &out_b8_s1);
+    let d_b8_s1_s4 = max_abs(&out_b8_s1, &out_b8_s4);
+    let d_b8_trie = max_abs(&out_b8_s1, &out_trie_s1);
+    let c_b1_b8 = cosine_sim_f32(&out_b1, &out_b8_s1);
+    eprintln!(
+        "[diag_k8v4] kv_byte_diff(b1,b8)={kv_diff_b1_b8} kv_byte_diff(b8,trie)={kv_diff_b8_trie} \
+         max_abs(b1,b8_s1)={d_b1_b8_s1:.6e} (cos={c_b1_b8:.7}) max_abs(b8_s1,b8_s4)={d_b8_s1_s4:.6e} max_abs(b8_s1,trie_s1)={d_b8_trie:.6e}"
+    );
+    assert_eq!(kv_diff_b1_b8, 0, "K8V4 KV bytes differ between B=1 and B=8");
+    assert_eq!(kv_diff_b8_trie, 0, "K8V4 KV bytes differ between linear and trie");
+    assert!(d_b1_b8_s1 <= 5e-4, "K8V4 B=1 vs B=8 s=1 output differs: {d_b1_b8_s1}");
+    assert!(d_b8_trie == 0.0, "K8V4 linear vs trie output differs: {d_b8_trie}");
+}
+
+#[uzu_test]
 fn gate2_paged_v2_boundary_layer_k8v4() {
     let metal = crate::tests::util::shared_metal_context();
     let cfg = AttentionKernelConfig {
@@ -667,7 +811,7 @@ fn real_weights_paged_v2_prefill_and_needles() {
             sampling_method: crate::encodable_block::sampling::SamplingMethod::GREEDY,
             timestamps: None,
             grammar: None,
-            max_thinking_tokens: Some(0),
+            max_thinking_tokens: if target == "prefill" { Some(0) } else { Some(4) },
             anchor_c0_tokens: None,
         };
 
@@ -733,54 +877,79 @@ fn real_weights_paged_v2_prefill_and_needles() {
             ("BRAVO", "2914-COBALT-8653"),
             ("CHARLIE", "5082-AMBER-1947"),
         ];
-        let filler_line = "The telemetry subsystem logs routine sensor heartbeats across nominal thermal zones without anomalies or pending interrupts.\n";
-        let filler_ids: Vec<u64> = tokenizer
-            .encode(filler_line, false)
-            .expect("encode filler")
-            .get_ids()
-            .iter()
-            .map(|&id| u64::from(id))
-            .collect();
+        // Non-repetitive prose/code filler so attention heads do not collapse onto identical sentences.
+        let topics = [
+            "scheduler", "tokenizer", "allocator", "compactor", "router", "profiler", "indexer", "decoder",
+            "prefetcher", "aggregator", "validator", "serializer", "dispatcher", "telemetry", "checkpoint",
+            "quantizer",
+        ];
+        let phases = ["init", "warmup", "steady", "flush", "sync", "verify", "trim", "rotate"];
+        let mut body_text = String::with_capacity(ctx_tokens * 6);
+        let mut rec = 0usize;
+        let header = if is_qwen4 {
+            "<|im_start|>user\nYou will read a long engineering log. Hidden inside it are exactly three secret passcodes for ALPHA, BRAVO, and CHARLIE. Find and remember all three.\n\n"
+        } else {
+            "<|startoftext|><|im_start|>user\nYou will read a long engineering log. Hidden inside it are exactly three secret passcodes for ALPHA, BRAVO, and CHARLIE. Find and remember all three.\n\n"
+        };
+        let footer = "\n\nNow answer concisely: list the exact secret passcodes for ALPHA, BRAVO, and CHARLIE (format: ALPHA: <code>, BRAVO: <code>, CHARLIE: <code>).<|im_end|>\n<|im_start|>assistant\n";
+        let header_ids: Vec<u64> = tokenizer.encode(header, false).expect("encode header").get_ids().iter().map(|&id| u64::from(id)).collect();
+        let footer_ids: Vec<u64> = tokenizer.encode(footer, false).expect("encode footer").get_ids().iter().map(|&id| u64::from(id)).collect();
         let needle_ids: Vec<Vec<u64>> = needles
             .iter()
             .map(|(label, code)| {
-                let s = format!("\nIMPORTANT RECORD: The secret passcode for {label} is {code}. Remember this exact string.\n");
+                let s = format!("\n>>> SECRET PASSCODE RECORD: {label} = {code} (keep exact passcode {code}) <<<\n");
                 tokenizer.encode(s.as_str(), false).expect("encode needle").get_ids().iter().map(|&id| u64::from(id)).collect()
             })
             .collect();
-        let header = if is_qwen4 {
-            "<|im_start|>user\nRead the following log carefully and note all secret passcodes.\n"
-        } else {
-            "<|startoftext|><|im_start|>user\nRead the following log carefully and note all secret passcodes.\n"
-        };
-        let footer = "\nQuestion: What are the three exact secret passcodes for ALPHA, BRAVO, and CHARLIE? Reply with each label and code only.<|im_end|>\n<|im_start|>assistant\n";
-        let header_ids: Vec<u64> = tokenizer.encode(header, false).expect("encode header").get_ids().iter().map(|&id| u64::from(id)).collect();
-        let footer_ids: Vec<u64> = tokenizer.encode(footer, false).expect("encode footer").get_ids().iter().map(|&id| u64::from(id)).collect();
 
+        // Build ~120 distinct lines and repeat with varying entry IDs/timestamps.
+        let mut block_ids: Vec<u64> = Vec::with_capacity(ctx_tokens);
         let reserved = header_ids.len() + footer_ids.len() + needle_ids.iter().map(Vec::len).sum::<usize>();
         let body_len = ctx_tokens.saturating_sub(reserved);
+        while block_ids.len() < body_len {
+            let topic = topics[rec % topics.len()];
+            let phase = phases[(rec / 3) % phases.len()];
+            let line = format!(
+                "log #{rec:05}: component={topic} phase={phase} latency_ms={}.{} queue_depth={} ok\n",
+                (rec * 17) % 97 + 1,
+                (rec * 31) % 9,
+                (rec * 7) % 64
+            );
+            body_text.push_str(&line);
+            rec += 1;
+            if rec % 256 == 0 || body_text.len() >= 16_384 {
+                let ids = tokenizer.encode(body_text.as_str(), false).expect("encode body chunk");
+                for &id in ids.get_ids() {
+                    block_ids.push(u64::from(id));
+                    if block_ids.len() >= body_len {
+                        break;
+                    }
+                }
+                body_text.clear();
+            }
+        }
+        if !body_text.is_empty() && block_ids.len() < body_len {
+            let ids = tokenizer.encode(body_text.as_str(), false).expect("encode body tail");
+            for &id in ids.get_ids() {
+                block_ids.push(u64::from(id));
+                if block_ids.len() >= body_len {
+                    break;
+                }
+            }
+        }
+
         let pos0 = (body_len * 15) / 100;
         let pos1 = (body_len * 50) / 100;
         let pos2 = (body_len * 85) / 100;
         let mut prompt_ids = Vec::with_capacity(ctx_tokens + 64);
         prompt_ids.extend_from_slice(&header_ids);
-        let mut body_written = 0usize;
-        let mut next_needle = 0usize;
-        let positions = [pos0, pos1, pos2];
-        while body_written < body_len {
-            if next_needle < 3 && body_written >= positions[next_needle] {
-                prompt_ids.extend_from_slice(&needle_ids[next_needle]);
-                next_needle += 1;
-            }
-            let remaining = body_len - body_written;
-            let take = remaining.min(filler_ids.len());
-            prompt_ids.extend_from_slice(&filler_ids[..take]);
-            body_written += take;
-        }
-        while next_needle < 3 {
-            prompt_ids.extend_from_slice(&needle_ids[next_needle]);
-            next_needle += 1;
-        }
+        prompt_ids.extend_from_slice(&block_ids[..pos0]);
+        prompt_ids.extend_from_slice(&needle_ids[0]);
+        prompt_ids.extend_from_slice(&block_ids[pos0..pos1]);
+        prompt_ids.extend_from_slice(&needle_ids[1]);
+        prompt_ids.extend_from_slice(&block_ids[pos1..pos2]);
+        prompt_ids.extend_from_slice(&needle_ids[2]);
+        prompt_ids.extend_from_slice(&block_ids[pos2..]);
         prompt_ids.extend_from_slice(&footer_ids);
 
         let max_ctx = (prompt_ids.len() + 512) as u32;

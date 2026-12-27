@@ -19,8 +19,8 @@ use crate::{
             context::MetalContext,
             error::MetalError,
             kernel::{
-                PagedAttentionGqaV2MetalKernel, PagedKMeanComputeMetalKernel, PagedKVCacheUpdateV2MetalKernel,
-                PagedKVPrepareV2MetalKernel, PagedSplitKCombineV2MetalKernel,
+                PagedAttentionDecodeV2MetalKernel, PagedAttentionPrefillV2MetalKernel, PagedKMeanComputeMetalKernel,
+                PagedKVCacheUpdateV2MetalKernel, PagedKVPrepareV2MetalKernel, PagedSplitKCombineV2MetalKernel,
             },
         },
     },
@@ -278,10 +278,18 @@ pub struct PagedAttentionMetal {
     k_mean_linear: Option<PagedKMeanComputeMetal>,
     k_mean_mrope_grid: Option<PagedKMeanComputeMetal>,
     kv_update: PagedKVCacheUpdateV2Metal,
-    /// `[is_sparse * 2 + is_trie]` with `is_split = false`, fused sinks/WHT/gate.
-    direct: [PagedAttentionGqaV2MetalKernel; 4],
-    /// `[is_sparse * 2 + is_trie]` with `is_split = true`, writing BF16 partials + FP32 stats.
-    split: [PagedAttentionGqaV2MetalKernel; 4],
+    /// Decode/short-verify/sparse `[is_sparse * 2 + is_trie]` for `Q_PER_SG = 1`, direct (`!is_split`).
+    decode_q1_direct: [PagedAttentionDecodeV2MetalKernel; 4],
+    /// Decode/short-verify/sparse `[is_sparse * 2 + is_trie]` for `Q_PER_SG = 1`, split (`is_split`).
+    decode_q1_split: [PagedAttentionDecodeV2MetalKernel; 4],
+    /// Decode/short-verify/sparse `[is_sparse * 2 + is_trie]` for `Q_PER_SG = 2`, direct (`!is_split`).
+    decode_q2_direct: [PagedAttentionDecodeV2MetalKernel; 4],
+    /// Decode/short-verify/sparse `[is_sparse * 2 + is_trie]` for `Q_PER_SG = 2`, split (`is_split`).
+    decode_q2_split: [PagedAttentionDecodeV2MetalKernel; 4],
+    /// Q-tiled Flash prefill/deep-verify `[is_trie]`, direct (`!is_split`).
+    prefill_direct: [PagedAttentionPrefillV2MetalKernel; 2],
+    /// Q-tiled Flash prefill/deep-verify `[is_trie]`, split (`is_split`).
+    prefill_split: [PagedAttentionPrefillV2MetalKernel; 2],
     /// `[is_trie]`, reducing BF16 partials in FP32 with fused sinks/WHT/gate.
     combine: [PagedSplitKCombineV2MetalKernel; 2],
 }
@@ -310,11 +318,12 @@ impl PagedAttentionMetal {
             Self::compile_prepare_kernels(context, config, spec)?;
         let kv_update = PagedKVCacheUpdateV2Metal::new(context, config.layout)?;
 
-        let make_core = |is_sparse: bool, is_trie: bool, is_split: bool| {
-            PagedAttentionGqaV2MetalKernel::new(
+        let make_decode = |q_per_sg: u32, is_sparse: bool, is_trie: bool, is_split: bool| {
+            PagedAttentionDecodeV2MetalKernel::new(
                 context,
                 head_dim,
                 kv_mode,
+                q_per_sg,
                 config.is_causal,
                 is_sparse,
                 is_trie,
@@ -325,18 +334,46 @@ impl PagedAttentionMetal {
                 spec.has_bf16_sinks,
             )
         };
-        let direct = [
-            make_core(false, false, false)?,
-            make_core(false, true, false)?,
-            make_core(true, false, false)?,
-            make_core(true, true, false)?,
+        let decode_q1_direct = [
+            make_decode(1, false, false, false)?,
+            make_decode(1, false, true, false)?,
+            make_decode(1, true, false, false)?,
+            make_decode(1, true, true, false)?,
         ];
-        let split = [
-            make_core(false, false, true)?,
-            make_core(false, true, true)?,
-            make_core(true, false, true)?,
-            make_core(true, true, true)?,
+        let decode_q1_split = [
+            make_decode(1, false, false, true)?,
+            make_decode(1, false, true, true)?,
+            make_decode(1, true, false, true)?,
+            make_decode(1, true, true, true)?,
         ];
+        let decode_q2_direct = [
+            make_decode(2, false, false, false)?,
+            make_decode(2, false, true, false)?,
+            make_decode(2, true, false, false)?,
+            make_decode(2, true, true, false)?,
+        ];
+        let decode_q2_split = [
+            make_decode(2, false, false, true)?,
+            make_decode(2, false, true, true)?,
+            make_decode(2, true, false, true)?,
+            make_decode(2, true, true, true)?,
+        ];
+        let make_prefill = |is_trie: bool, is_split: bool| {
+            PagedAttentionPrefillV2MetalKernel::new(
+                context,
+                head_dim,
+                kv_mode,
+                config.is_causal,
+                is_trie,
+                is_split,
+                !is_split && spec.has_gate,
+                !is_split && spec.has_gate && spec.per_head_gate,
+                !is_split && config.has_sinks,
+                spec.has_bf16_sinks,
+            )
+        };
+        let prefill_direct = [make_prefill(false, false)?, make_prefill(true, false)?];
+        let prefill_split = [make_prefill(false, true)?, make_prefill(true, true)?];
         let make_combine = |is_trie: bool| {
             PagedSplitKCombineV2MetalKernel::new(
                 context,
@@ -360,8 +397,12 @@ impl PagedAttentionMetal {
             k_mean_linear,
             k_mean_mrope_grid,
             kv_update,
-            direct,
-            split,
+            decode_q1_direct,
+            decode_q1_split,
+            decode_q2_direct,
+            decode_q2_split,
+            prefill_direct,
+            prefill_split,
             combine,
         })
     }
@@ -613,8 +654,9 @@ impl PagedAttentionMetal {
         );
     }
 
-    /// GQA-grouped Split-K policy that stays at 1 split whenever query tiles saturate
-    /// `2 * gpu_core_count` cores (eliminating prefill and wide-verify over-splitting).
+    /// GQA-grouped Split-K policy tuned to saturate M4 Pro GPU cores (matching `policy.rs`):
+    /// stays at 1 split whenever query tiles saturate the GPU or context is very short, and
+    /// splits across keys with `MIN_KEYS_PER_SPLIT = 32` (sparse QSA) / `64` (dense decode).
     pub fn recommended_splits_v2(
         gpu_core_count: u32,
         num_kv_heads: u32,
@@ -623,28 +665,47 @@ impl PagedAttentionMetal {
         effective_kv_len: u32,
         is_sparse_qsa: bool,
     ) -> u32 {
-        const MIN_KEYS_PER_SPLIT: u32 = 128;
-        const MAX_SPLITS: u32 = 32;
+        const MAX_SPLITS: u32 = 64;
         const TARGET_TG_PER_CORE: u32 = 4;
 
         let cores = gpu_core_count.max(1);
-        let q_tiles_per_kv = if is_sparse_qsa {
-            gqa_factor.div_ceil(8).saturating_mul(suffix_length)
+        let q_per_sg = if gqa_factor <= 4 && (is_sparse_qsa || suffix_length == 1) {
+            1u32
         } else {
-            gqa_factor.saturating_mul(suffix_length).div_ceil(8)
+            2u32
+        };
+        let rows_per_tg = 4 * q_per_sg;
+        let q_tiles_per_kv = if is_sparse_qsa {
+            gqa_factor.div_ceil(rows_per_tg).saturating_mul(suffix_length)
+        } else {
+            gqa_factor.saturating_mul(suffix_length).div_ceil(rows_per_tg)
         };
         let base_tgs = num_kv_heads.saturating_mul(q_tiles_per_kv).max(1);
-        let key_cap = effective_kv_len.max(1).div_ceil(MIN_KEYS_PER_SPLIT).clamp(1, MAX_SPLITS);
+        let min_keys_per_split = if is_sparse_qsa { 32u32 } else { 64u32 };
+        let key_cap = effective_kv_len.max(1).div_ceil(min_keys_per_split).clamp(1, MAX_SPLITS);
 
-        if base_tgs >= cores.saturating_mul(2) || effective_kv_len <= MIN_KEYS_PER_SPLIT {
+        if effective_kv_len <= min_keys_per_split || base_tgs >= cores.saturating_mul(TARGET_TG_PER_CORE) {
             return 1;
         }
         let fill = cores.saturating_mul(TARGET_TG_PER_CORE).div_ceil(base_tgs).clamp(1, MAX_SPLITS);
-        if suffix_length > 1 && base_tgs >= cores {
-            fill.min(key_cap).min(4)
-        } else {
-            fill.min(key_cap)
+        fill.min(key_cap).max(1)
+    }
+
+    fn recommended_prefill_splits_v2(
+        gpu_core_count: u32,
+        num_kv_heads: u32,
+        q_tiles_per_kv: u32,
+        effective_kv_len: u32,
+    ) -> u32 {
+        const PREFILL_SPLIT_MIN_KV: u32 = 16_384;
+        const PREFILL_SPLIT_KEYS: u32 = 2_048;
+        const MAX_SPLITS: u32 = 32;
+
+        let base_tgs = num_kv_heads.saturating_mul(q_tiles_per_kv).max(1);
+        if effective_kv_len < PREFILL_SPLIT_MIN_KV || base_tgs >= gpu_core_count.max(1).saturating_mul(2) {
+            return 1;
         }
+        effective_kv_len.div_ceil(PREFILL_SPLIT_KEYS).clamp(1, MAX_SPLITS)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -670,10 +731,21 @@ impl PagedAttentionMetal {
         let gqa_factor = num_q_heads / num_kv_heads;
         let is_sparse = selected_blocks.is_some();
         let is_trie = trie.is_some();
-        let q_tiles_per_kv = if is_sparse {
-            gqa_factor.div_ceil(8).saturating_mul(suffix_length)
+        let use_prefill = !is_sparse && suffix_length >= 16;
+        let q_per_sg = if gqa_factor <= 4 && (is_sparse || suffix_length == 1) {
+            1u32
         } else {
-            gqa_factor.saturating_mul(suffix_length).div_ceil(8)
+            2u32
+        };
+        let rows_per_tg = if use_prefill {
+            if head_dim == 128 { 64u32 } else { 32u32 }
+        } else {
+            4 * q_per_sg
+        };
+        let q_tiles_per_kv = if is_sparse {
+            gqa_factor.div_ceil(rows_per_tg).saturating_mul(suffix_length)
+        } else {
+            gqa_factor.saturating_mul(suffix_length).div_ceil(rows_per_tg)
         };
         let effective_kv_len = match &selected_blocks {
             Some((_, blocks_per_query)) => blocks_per_query
@@ -684,19 +756,25 @@ impl PagedAttentionMetal {
         };
         let max_useful_splits = match &selected_blocks {
             Some((_, blocks_per_query)) => blocks_per_query.saturating_add(1).max(1),
+            None if use_prefill => effective_kv_len.div_ceil(32).max(1),
             None => effective_kv_len.max(1),
         };
         let splits = num_splits
             .unwrap_or_else(|| {
-                Self::recommended_splits_v2(
-                    command_buffer.context().gpu_core_count,
-                    num_kv_heads,
-                    gqa_factor,
-                    suffix_length,
-                    effective_kv_len,
-                    is_sparse,
-                )
-                .min(max_useful_splits)
+                let cores = command_buffer.context().gpu_core_count;
+                let auto = if use_prefill {
+                    Self::recommended_prefill_splits_v2(cores, num_kv_heads, q_tiles_per_kv, effective_kv_len)
+                } else {
+                    Self::recommended_splits_v2(
+                        cores,
+                        num_kv_heads,
+                        gqa_factor,
+                        suffix_length,
+                        effective_kv_len,
+                        is_sparse,
+                    )
+                };
+                auto.min(max_useful_splits)
             })
             .max(1);
         let attn_scale = self.config.scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
@@ -712,29 +790,58 @@ impl PagedAttentionMetal {
 
         if splits == 1 {
             // 1 dispatch, 0 bytes partial scratch: fused sinks, single inverse WHT, fused gate.
-            self.direct[variant].encode(
-                q_prepared,
-                kv_pages,
-                bf16_sinks,
-                blocks_buf,
-                trie,
-                gate,
-                sinks,
-                &mut output,
-                None::<&mut <Metal as Backend>::ScratchBuffer>,
-                None::<&mut <Metal as Backend>::ScratchBuffer>,
-                meta,
-                num_q_heads,
-                num_kv_heads,
-                suffix_length,
-                prefix_length,
-                q_tiles_per_kv,
-                1,
-                attn_scale,
-                blocks_per_query,
-                gate_row_stride,
-                command_buffer,
-            );
+            if use_prefill {
+                self.prefill_direct[usize::from(is_trie)].encode(
+                    q_prepared,
+                    kv_pages,
+                    bf16_sinks,
+                    trie,
+                    gate,
+                    sinks,
+                    &mut output,
+                    None::<&mut <Metal as Backend>::ScratchBuffer>,
+                    None::<&mut <Metal as Backend>::ScratchBuffer>,
+                    meta,
+                    num_q_heads,
+                    num_kv_heads,
+                    suffix_length,
+                    prefix_length,
+                    q_tiles_per_kv,
+                    1,
+                    attn_scale,
+                    gate_row_stride,
+                    command_buffer,
+                );
+            } else {
+                let decode = if q_per_sg == 1 {
+                    &self.decode_q1_direct[variant]
+                } else {
+                    &self.decode_q2_direct[variant]
+                };
+                decode.encode(
+                    q_prepared,
+                    kv_pages,
+                    bf16_sinks,
+                    blocks_buf,
+                    trie,
+                    gate,
+                    sinks,
+                    &mut output,
+                    None::<&mut <Metal as Backend>::ScratchBuffer>,
+                    None::<&mut <Metal as Backend>::ScratchBuffer>,
+                    meta,
+                    num_q_heads,
+                    num_kv_heads,
+                    suffix_length,
+                    prefix_length,
+                    q_tiles_per_kv,
+                    1,
+                    attn_scale,
+                    blocks_per_query,
+                    gate_row_stride,
+                    command_buffer,
+                );
+            }
             return Ok(output);
         }
 
@@ -746,29 +853,58 @@ impl PagedAttentionMetal {
         let mut partial_maxs = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
         let mut partial_sums = command_buffer.allocate_scratch_for_shape(&[partial_rows], DataType::F32)?;
 
-        self.split[variant].encode(
-            q_prepared,
-            kv_pages,
-            bf16_sinks,
-            blocks_buf,
-            trie,
-            None::<&<Metal as Backend>::GlobalGpuBuffer>,
-            None::<&<Metal as Backend>::GlobalGpuBuffer>,
-            &mut partial_out,
-            Some(&mut partial_maxs),
-            Some(&mut partial_sums),
-            meta,
-            num_q_heads,
-            num_kv_heads,
-            suffix_length,
-            prefix_length,
-            q_tiles_per_kv,
-            splits,
-            attn_scale,
-            blocks_per_query,
-            None,
-            command_buffer,
-        );
+        if use_prefill {
+            self.prefill_split[usize::from(is_trie)].encode(
+                q_prepared,
+                kv_pages,
+                bf16_sinks,
+                trie,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                &mut partial_out,
+                Some(&mut partial_maxs),
+                Some(&mut partial_sums),
+                meta,
+                num_q_heads,
+                num_kv_heads,
+                suffix_length,
+                prefix_length,
+                q_tiles_per_kv,
+                splits,
+                attn_scale,
+                None,
+                command_buffer,
+            );
+        } else {
+            let decode = if q_per_sg == 1 {
+                &self.decode_q1_split[variant]
+            } else {
+                &self.decode_q2_split[variant]
+            };
+            decode.encode(
+                q_prepared,
+                kv_pages,
+                bf16_sinks,
+                blocks_buf,
+                trie,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                &mut partial_out,
+                Some(&mut partial_maxs),
+                Some(&mut partial_sums),
+                meta,
+                num_q_heads,
+                num_kv_heads,
+                suffix_length,
+                prefix_length,
+                q_tiles_per_kv,
+                splits,
+                attn_scale,
+                blocks_per_query,
+                None,
+                command_buffer,
+            );
+        }
         self.combine[usize::from(is_trie)].encode(
             &partial_out,
             &partial_maxs,
