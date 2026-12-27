@@ -34,6 +34,7 @@ struct SparseAttentionKernels {
 impl AttentionKernel for VkAttentionKernel {
     type Backend = Vulkan;
     type Error = Error;
+    type PagedKVCacheUpdate = ();
 
     fn new(
         context: &VkContext,

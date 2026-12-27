@@ -4,13 +4,22 @@ use std::ops::Range;
 
 use half::bf16;
 
-use crate::data_type::DataType;
+use crate::{
+    backends::common::gpu_types::kv_page_layout::UnifiedPageMeta,
+    data_type::DataType,
+};
 
 /// Hardware sparse page size on Apple Silicon (256 KiB).
 pub const SPARSE_PAGE_BYTES: usize = 262_144;
 
 /// Number of tokens in one QSA compressed block.
 pub const QSA_BLOCK_TOKENS: u32 = 4;
+
+/// Byte alignment required for each region inside a unified 256 KiB page (128-bit `uint4`).
+pub const PAGE_REGION_ALIGN: usize = 16;
+
+/// Number of leading exact BF16 sink tokens mirrored in the sidecar for `Nvfp4Wht`.
+pub const PAGED_BF16_SINK_TOKENS: u32 = 4;
 
 /// KV cache quantization format stored inside `PageBlockedHeadMajorLayout` pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -19,6 +28,8 @@ pub enum KVQuantFormat {
     Int8Wht,
     /// NVFP4 (E2M1 4-bit codes + F8E4M3 group-16 scales), no rotation.
     Nvfp4,
+    /// K-mean smoothed + WHT rotated + Four-Over-Six NVFP4 + 4 BF16 sink tokens.
+    Nvfp4Wht,
     /// Asymmetric WHT-rotated KV: K uses Q8_0 (`k_bits == 8`), V uses unsigned Q3/Q4/Q8 (`v_bits in {3, 4, 8}`).
     AsymmetricWht {
         k_bits: u8,
@@ -26,10 +37,21 @@ pub enum KVQuantFormat {
     },
 }
 
+/// Region offsets (in bytes from the start of a 256 KiB page) for the unified single-buffer layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnifiedPageOffsets {
+    pub tokens_per_page: u32,
+    pub k_code_off: usize,
+    pub v_code_off: usize,
+    pub k_scale_off: usize,
+    pub v_scale_off: usize,
+    pub used_bytes: usize,
+}
+
 impl KVQuantFormat {
     /// Returns the Metal `KV_MODE` specialization constant for formats implemented in `paged_kv.metal`.
-    /// Metal specializations are NVFP4, K8V4, K8V3, and Int8Wht. K8V8 remains
-    /// unsupported by the paged shader.
+    /// Metal specializations are NVFP4 (0), K8V4 (1), K8V3 (2), Int8Wht (3), and Nvfp4Wht (4).
+    /// K8V8 remains unsupported by the paged shader.
     pub const fn metal_kv_mode(&self) -> Option<u32> {
         match *self {
             Self::Nvfp4 => Some(0),
@@ -42,13 +64,24 @@ impl KVQuantFormat {
                 v_bits: 3,
             } => Some(2),
             Self::Int8Wht => Some(3),
+            Self::Nvfp4Wht => Some(4),
             _ => None,
         }
     }
 
     /// Whether this format applies Walsh-Hadamard + sign rotation on Q/K/V/O.
     pub const fn uses_wht(&self) -> bool {
-        matches!(self, Self::Int8Wht | Self::AsymmetricWht { .. })
+        matches!(self, Self::Int8Wht | Self::Nvfp4Wht | Self::AsymmetricWht { .. })
+    }
+
+    /// Whether this format allocates the leading BF16 K/V sink sidecar buffer.
+    pub const fn uses_bf16_sinks(&self) -> bool {
+        matches!(self, Self::Nvfp4Wht)
+    }
+
+    /// Whether this format allocates the per-head FP32 K-mean smoothing sidecar buffer.
+    pub const fn uses_k_mean(&self) -> bool {
+        matches!(self, Self::Nvfp4Wht)
     }
 }
 
@@ -101,7 +134,7 @@ impl PageBlockedHeadMajorLayout {
         let dim = self.head_dim as usize;
         match self.format {
             KVQuantFormat::Int8Wht => dim,
-            KVQuantFormat::Nvfp4 => dim / 2,
+            KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => dim / 2,
             KVQuantFormat::AsymmetricWht {
                 k_bits,
                 ..
@@ -116,7 +149,7 @@ impl PageBlockedHeadMajorLayout {
             | KVQuantFormat::AsymmetricWht {
                 ..
             } => size_of::<bf16>(),
-            KVQuantFormat::Nvfp4 => self.head_dim as usize / 16,
+            KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => self.head_dim as usize / 16,
         }
     }
 
@@ -130,7 +163,7 @@ impl PageBlockedHeadMajorLayout {
         let dim = self.head_dim as usize;
         match self.format {
             KVQuantFormat::Int8Wht => dim,
-            KVQuantFormat::Nvfp4 => dim / 2,
+            KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => dim / 2,
             KVQuantFormat::AsymmetricWht {
                 v_bits,
                 ..
@@ -142,7 +175,7 @@ impl PageBlockedHeadMajorLayout {
     pub const fn v_scale_bytes_per_token(&self) -> usize {
         match self.format {
             KVQuantFormat::Int8Wht => size_of::<bf16>(),
-            KVQuantFormat::Nvfp4 => self.head_dim as usize / 16,
+            KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => self.head_dim as usize / 16,
             KVQuantFormat::AsymmetricWht {
                 ..
             } => 2 * size_of::<bf16>(),
@@ -152,6 +185,68 @@ impl PageBlockedHeadMajorLayout {
     /// Total bytes per token for V (codes + scales/zeros).
     pub const fn v_bytes_per_token(&self) -> usize {
         self.v_code_bytes_per_token() + self.v_scale_bytes_per_token()
+    }
+
+    /// Computes 16-byte-aligned region offsets packing K codes, V codes, K scales, and V scales
+    /// into a single unified 256 KiB page per `(kv_head, page_idx)`.
+    ///
+    /// `tokens_per_page` is always rounded down to a multiple of [`QSA_BLOCK_TOKENS`] so 4-token
+    /// QSA blocks never straddle page boundaries.
+    pub fn unified_page_offsets(&self) -> UnifiedPageOffsets {
+        let align16 = |x: usize| (x + PAGE_REGION_ALIGN - 1) & !(PAGE_REGION_ALIGN - 1);
+        let kc = self.k_code_bytes_per_token();
+        let vc = self.v_code_bytes_per_token();
+        let ks = self.k_scale_bytes_per_token();
+        let vs = self.v_scale_bytes_per_token();
+        let raw_tot = kc + vc + ks + vs;
+        let mut tpp = ((SPARSE_PAGE_BYTES / raw_tot) as u32) & !(QSA_BLOCK_TOKENS - 1);
+        while tpp > 0 {
+            let k_code_off = 0;
+            let v_code_off = align16(k_code_off + tpp as usize * kc);
+            let k_scale_off = align16(v_code_off + tpp as usize * vc);
+            let v_scale_off = align16(k_scale_off + tpp as usize * ks);
+            let used_bytes = v_scale_off + tpp as usize * vs;
+            if used_bytes <= SPARSE_PAGE_BYTES {
+                return UnifiedPageOffsets {
+                    tokens_per_page: tpp,
+                    k_code_off,
+                    v_code_off,
+                    k_scale_off,
+                    v_scale_off,
+                    used_bytes,
+                };
+            }
+            tpp -= QSA_BLOCK_TOKENS;
+        }
+        panic!("head_dim {} too large for 256 KiB unified page", self.head_dim);
+    }
+
+    /// Builds the GPU-facing [`UnifiedPageMeta`] descriptor matching `paged_kv.metal`.
+    pub fn unified_page_meta(&self) -> UnifiedPageMeta {
+        let offsets = self.unified_page_offsets();
+        UnifiedPageMeta {
+            tokens_per_page: offsets.tokens_per_page,
+            blocks_per_page: offsets.tokens_per_page / QSA_BLOCK_TOKENS,
+            max_pages_per_head: self.max_pages_per_head,
+            k_code_off: offsets.k_code_off as u32,
+            v_code_off: offsets.v_code_off as u32,
+            k_scale_off: offsets.k_scale_off as u32,
+            v_scale_off: offsets.v_scale_off as u32,
+            k_code_bytes_tok: self.k_code_bytes_per_token() as u32,
+            v_code_bytes_tok: self.v_code_bytes_per_token() as u32,
+            k_scale_bytes_tok: self.k_scale_bytes_per_token() as u32,
+            v_scale_bytes_tok: self.v_scale_bytes_per_token() as u32,
+        }
+    }
+
+    /// Size in bytes of the BF16 sink sidecar: `[num_kv_heads, 4 tokens, 2 (K,V), head_dim]` in BF16.
+    pub const fn bf16_sink_buffer_bytes(&self) -> usize {
+        self.num_kv_heads as usize * PAGED_BF16_SINK_TOKENS as usize * 2 * self.head_dim as usize * size_of::<bf16>()
+    }
+
+    /// Size in bytes of the FP32 K-mean smoothing sidecar: `[num_kv_heads, head_dim]` in F32.
+    pub const fn k_mean_buffer_bytes(&self) -> usize {
+        self.num_kv_heads as usize * self.head_dim as usize * size_of::<f32>()
     }
 
     /// Number of tokens stored in one 256 KiB page per head (always a multiple of 4).

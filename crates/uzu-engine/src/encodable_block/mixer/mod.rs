@@ -45,6 +45,9 @@ pub enum LayerStateSnapshot {
         swa_ring: Option<SwaRingSnapshot>,
         indexer_unpooled_keys: Option<Vec<u8>>,
         indexer_unpooled_rope: Option<Vec<u8>>,
+        k_mean: Option<Vec<u8>>,
+        k_mean_ready: bool,
+        bf16_sinks: Option<Vec<u8>>,
     },
     DeltaNet {
         is_empty: bool,
@@ -209,6 +212,15 @@ pub trait Mixer<B: Backend>: Any + Send + Sync {
         _command_buffer: &mut <<B as Backend>::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<bool, B::Error> {
         Ok(false)
+    }
+
+    /// Downgrades boundary full-attention/QSA layers from `Nvfp4Wht` to `K8V4` when
+    /// `UZU_KV_LAYOUT=paged_nvfp4` and `UZU_PAGED_NVFP4_BOUNDARY_K8V4 != 0`.
+    fn protect_paged_boundary_k8v4(
+        &mut self,
+        _context: &B::Context,
+    ) -> Result<(), B::Error> {
+        Ok(())
     }
 }
 

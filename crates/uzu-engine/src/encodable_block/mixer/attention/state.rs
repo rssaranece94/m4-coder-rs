@@ -21,7 +21,8 @@ use crate::{
 };
 
 #[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]
-use crate::backends::common::{BufferRef, GlobalBufferCpuGpu};
+use crate::backends::common::{BufferMut, BufferRef};
+use crate::backends::common::GlobalBufferCpuGpu;
 
 pub const ATTENTION_SUFFIX_CAPACITY: u32 = 4096; // TODO: remove hardcoded suffix capacity
 /// Maximum decoder prefill chunk. Sliding-window caches only reserve this many
@@ -140,11 +141,16 @@ impl KVCacheState {
 pub struct KVCache<B: Backend> {
     pub layout: KVLayout,
     pub paged_layout: Option<PageBlockedHeadMajorLayout>,
+    #[allow(dead_code)]
     pub sliding_window_size: Option<u32>,
     pub k_codes: Box<dyn GpuBuffer<Backend = B>>,
     pub v_codes: Box<dyn GpuBuffer<Backend = B>>,
     pub k_scales: Box<dyn GpuBuffer<Backend = B>>,
     pub v_scales: Box<dyn GpuBuffer<Backend = B>>,
+    #[allow(dead_code)]
+    pub bf16_sinks: Option<B::GlobalGpuBuffer>,
+    #[allow(dead_code)]
+    pub k_mean: Option<B::GlobalGpuBuffer>,
 }
 
 #[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]
@@ -153,6 +159,12 @@ pub struct KVCacheReadback<B: Backend> {
     pub v_codes: B::GlobalGpuBuffer,
     pub k_scales: B::GlobalGpuBuffer,
     pub v_scales: B::GlobalGpuBuffer,
+    #[allow(dead_code)]
+    pub bf16_sinks: Option<B::GlobalGpuBuffer>,
+    #[allow(dead_code)]
+    pub paged_layout: Option<PageBlockedHeadMajorLayout>,
+    #[allow(dead_code)]
+    pub active_pages: Option<std::ops::Range<u32>>,
     pub code_bytes: usize,
     pub scale_bytes: usize,
     pub layout: KVLayout,
@@ -171,6 +183,8 @@ impl<B: Backend> KVCache<B> {
             v_codes: Box::new(command_buffer.allocate_scratch(layout.code_bytes(max_elements))?),
             k_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
             v_scales: Box::new(command_buffer.allocate_scratch(layout.scale_bytes(max_elements))?),
+            bf16_sinks: None,
+            k_mean: None,
             layout,
         })
     }
@@ -181,7 +195,9 @@ pub struct AttentionState<B: Backend> {
     cache: KVCacheState,
     suffix_capacity: u32,
     pub kv: KVCache<B>,
+    pub k_mean_ready: bool,
     kv_cache_update: <B::Kernels as Kernels>::KVCacheUpdateKernel,
+    paged_kv_update: Option<<<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::PagedKVCacheUpdate>,
     #[cfg(all(test, feature = "ane", target_os = "macos"))]
     pub(crate) capture_qkvg_for_test: bool,
     #[cfg(all(test, feature = "ane", target_os = "macos"))]
@@ -207,13 +223,55 @@ impl<B: Backend> AttentionState<B> {
         sequence_length: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<Option<KVCacheReadback<B>>, B::Error> {
-        if self.kv.paged_layout.is_some() {
-            return Ok(None);
+        let context = command_buffer.context();
+        if let Some(paged) = self.kv.paged_layout {
+            let tpp = paged.unified_page_offsets().tokens_per_page;
+            let end_page = if sequence_length == 0 {
+                0
+            } else {
+                sequence_length.div_ceil(tpp).min(paged.max_pages_per_head)
+            };
+            let bytes_per_head = end_page as usize * SPARSE_PAGE_BYTES;
+            let total_bytes = (paged.num_kv_heads as usize * bytes_per_head).max(1);
+            let mut k_codes = context.create_buffer_cpu_gpu(total_bytes)?.handoff()?;
+            let v_codes = context.create_buffer_cpu_gpu(1)?.handoff()?;
+            let k_scales = context.create_buffer_cpu_gpu(1)?.handoff()?;
+            let v_scales = context.create_buffer_cpu_gpu(1)?.handoff()?;
+            let mut bf16_sinks = self
+                .kv
+                .bf16_sinks
+                .as_ref()
+                .map(|src| context.create_buffer_cpu_gpu(Buffer::size(src))?.handoff())
+                .transpose()?;
+            if end_page > 0 {
+                for head in 0..paged.num_kv_heads {
+                    let src_start = head as usize * paged.head_stride_bytes();
+                    let dst_start = head as usize * bytes_per_head;
+                    command_buffer.encode_copy(
+                        self.kv.k_codes.as_ref().subrange(src_start..src_start + bytes_per_head),
+                        (&mut k_codes).subrange_mut(dst_start..dst_start + bytes_per_head),
+                    );
+                }
+            }
+            if let (Some(src), Some(dst)) = (self.kv.bf16_sinks.as_ref(), bf16_sinks.as_mut()) {
+                command_buffer.encode_copy(src, dst);
+            }
+            return Ok(Some(KVCacheReadback {
+                k_codes,
+                v_codes,
+                k_scales,
+                v_scales,
+                bf16_sinks,
+                paged_layout: Some(paged),
+                active_pages: Some(0..end_page),
+                code_bytes: paged.num_kv_heads as usize * bytes_per_head,
+                scale_bytes: 0,
+                layout: self.kv.layout,
+            }));
         }
 
         let code_bytes = self.kv.layout.code_bytes(sequence_length);
         let scale_bytes = self.kv.layout.scale_bytes(sequence_length);
-        let context = command_buffer.context();
         let mut k_codes = context.create_buffer_cpu_gpu(code_bytes)?.handoff()?;
         let mut v_codes = context.create_buffer_cpu_gpu(code_bytes)?.handoff()?;
         let mut k_scales = context.create_buffer_cpu_gpu(scale_bytes)?.handoff()?;
@@ -227,6 +285,9 @@ impl<B: Backend> AttentionState<B> {
             v_codes,
             k_scales,
             v_scales,
+            bf16_sinks: None,
+            paged_layout: None,
+            active_pages: None,
             code_bytes,
             scale_bytes,
             layout: self.kv.layout,
@@ -242,29 +303,43 @@ impl<B: Backend> AttentionState<B> {
         self.cache.rope_position += length;
     }
 
+    /// Clears `k_mean_ready` and zeros CPU-accessible `k_mean` / `bf16_sinks` sidecars on full reset.
+    fn reset_paged_sidecars(&mut self) {
+        self.k_mean_ready = false;
+        if let Some(buf) = self.kv.k_mean.as_mut()
+            && let Some(bytes) = buf.cpu_bytes_mut()
+        {
+            bytes.fill(0);
+        }
+        if let Some(buf) = self.kv.bf16_sinks.as_mut()
+            && let Some(bytes) = buf.cpu_bytes_mut()
+        {
+            bytes.fill(0);
+        }
+    }
+
     fn unmap_sparse_beyond(
         &mut self,
         target_context_length: u32,
     ) -> Result<usize, B::Error> {
         if let Some(layout) = self.kv.paged_layout {
-            let active_pages = layout.active_page_indices(target_context_length, 0, self.kv.sliding_window_size);
+            let tpp = layout.unified_page_offsets().tokens_per_page;
+            let end_page = if target_context_length == 0 {
+                0
+            } else {
+                target_context_length.div_ceil(tpp).min(layout.max_pages_per_head)
+            };
             let mut reclaimed_bytes = 0usize;
-            for buffer in [&mut self.kv.k_codes, &mut self.kv.v_codes] {
-                let Some(sparse) = (buffer.as_mut() as &mut dyn Any).downcast_mut::<B::SparseBuffer>() else {
-                    continue;
-                };
+            if let Some(sparse) = (self.kv.k_codes.as_mut() as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
                 for head in 0..layout.num_kv_heads {
                     let base = head as usize * layout.head_stride_bytes();
-                    let keep_start = base + active_pages.start as usize * SPARSE_PAGE_BYTES;
-                    let keep_end = base + active_pages.end as usize * SPARSE_PAGE_BYTES;
+                    let keep_end = base + end_page as usize * SPARSE_PAGE_BYTES;
                     let head_end = base + layout.head_stride_bytes();
-                    for range in [base..keep_start, keep_end..head_end] {
-                        if range.start < range.end {
-                            let before = sparse.mapped_page_count();
-                            sparse.unmap_range(range.clone())?;
-                            let after = sparse.mapped_page_count();
-                            reclaimed_bytes += before.saturating_sub(after) * sparse.page_size();
-                        }
+                    if keep_end < head_end {
+                        let before = sparse.mapped_page_count();
+                        sparse.unmap_range(keep_end..head_end)?;
+                        let after = sparse.mapped_page_count();
+                        reclaimed_bytes += before.saturating_sub(after) * sparse.page_size();
                     }
                 }
             }
@@ -345,8 +420,15 @@ impl<B: Backend> AttentionState<B> {
         let allocate_dense = |bytes| -> Result<Box<dyn GpuBuffer<Backend = B>>, B::Error> {
             Ok(Box::new(context.create_buffer_gpu(bytes)?))
         };
+        // Unified v2 paged KV: single sparse `k_codes` buffer + 1-byte dense dummies for `v_codes`/scales.
         let (k_codes, v_codes, k_scales, v_scales) = if let Some(paged) = paged_layout {
-            (allocate(paged.total_buffer_bytes())?, allocate(paged.total_buffer_bytes())?, allocate(1)?, allocate(1)?)
+            let _ = paged.unified_page_offsets();
+            (
+                allocate(paged.total_buffer_bytes())?,
+                allocate_dense(1)?,
+                allocate_dense(1)?,
+                allocate_dense(1)?,
+            )
         } else if attention.ring_capacity.is_some() {
             // Non-paged sliding-window rings are small fixed-size buffers (e.g. 256 + 256 tokens
             // for LFM3) and need CPU-accessible storage so `snapshot_cpu`/`restore_cpu` can
@@ -360,11 +442,33 @@ impl<B: Backend> AttentionState<B> {
         } else {
             (allocate(code_bytes)?, allocate(code_bytes)?, allocate(scale_bytes)?, allocate(scale_bytes)?)
         };
+        let bf16_sinks = paged_layout
+            .filter(|paged| paged.format.uses_bf16_sinks())
+            .map(|paged| {
+                let mut buf = context.create_buffer_cpu_gpu(paged.bf16_sink_buffer_bytes())?.handoff()?;
+                if let Some(bytes) = buf.cpu_bytes_mut() {
+                    bytes.fill(0);
+                }
+                Ok::<_, B::Error>(buf)
+            })
+            .transpose()?;
+        let k_mean = paged_layout
+            .filter(|paged| paged.format.uses_k_mean())
+            .map(|paged| {
+                let mut buf = context.create_buffer_cpu_gpu(paged.k_mean_buffer_bytes())?.handoff()?;
+                if let Some(bytes) = buf.cpu_bytes_mut() {
+                    bytes.fill(0);
+                }
+                Ok::<_, B::Error>(buf)
+            })
+            .transpose()?;
         let kv = KVCache {
             k_codes,
             v_codes,
             k_scales,
             v_scales,
+            bf16_sinks,
+            k_mean,
             layout,
             paged_layout,
             sliding_window_size: attention.ring_capacity,
@@ -376,6 +480,12 @@ impl<B: Backend> AttentionState<B> {
             layout.backend_opaque_layout,
             false,
         )?;
+        let paged_kv_update = paged_layout
+            .map(|paged| {
+                <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::create_paged_kv_update(context, paged)
+            })
+            .transpose()?
+            .flatten();
 
         Ok(Self {
             indexer: if let Some(indexer) = &attention.indexer {
@@ -391,7 +501,9 @@ impl<B: Backend> AttentionState<B> {
             cache,
             suffix_capacity,
             kv,
+            k_mean_ready: false,
             kv_cache_update,
+            paged_kv_update,
             #[cfg(all(test, feature = "ane", target_os = "macos"))]
             capture_qkvg_for_test: false,
             #[cfg(all(test, feature = "ane", target_os = "macos"))]
@@ -409,22 +521,22 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         assert!(suffix_length <= self.suffix_capacity, "suffix exceeds allocated capacity");
 
         if let Some(layout) = self.kv.paged_layout {
-            let pages = layout.active_page_indices(context_length, suffix_length, self.kv.sliding_window_size);
-            let map_pages = |buffer: &mut dyn GpuBuffer<Backend = B>| -> Result<(), B::Error> {
-                let Some(sparse) = (buffer as &mut dyn Any).downcast_mut::<B::SparseBuffer>() else {
-                    return Ok(());
-                };
+            let tpp = layout.unified_page_offsets().tokens_per_page;
+            let total = context_length.saturating_add(suffix_length);
+            let end_page = if total == 0 {
+                0
+            } else {
+                total.div_ceil(tpp).min(layout.max_pages_per_head)
+            };
+            if let Some(sparse) = (self.kv.k_codes.as_mut() as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
                 for head in 0..layout.num_kv_heads {
-                    let start = head as usize * layout.head_stride_bytes() + pages.start as usize * SPARSE_PAGE_BYTES;
-                    let end = head as usize * layout.head_stride_bytes() + pages.end as usize * SPARSE_PAGE_BYTES;
+                    let start = head as usize * layout.head_stride_bytes();
+                    let end = start + end_page as usize * SPARSE_PAGE_BYTES;
                     if start < end {
                         sparse.map_range(start..end)?;
                     }
                 }
-                Ok(())
-            };
-            map_pages(self.kv.k_codes.as_mut())?;
-            map_pages(self.kv.v_codes.as_mut())?;
+            }
             return Ok(());
         }
 
@@ -463,6 +575,21 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         );
 
         if !copies.is_empty() {
+            if let Some(paged_layout) = self.kv.paged_layout {
+                let updater = self
+                    .paged_kv_update
+                    .as_ref()
+                    .expect("paged KV layout requires a pre-compiled PagedKVCacheUpdateV2 kernel");
+                <<B::Kernels as Kernels>::AttentionKernel as AttentionKernel>::encode_paged_kv_update(
+                    updater,
+                    self.kv.k_codes.as_mut(),
+                    self.kv.bf16_sinks.as_mut(),
+                    &copies,
+                    paged_layout,
+                    command_buffer,
+                );
+                return Ok(());
+            }
             // New rows are written after the ring, no overlap in copy.
             let copies_per_group = if self.cache.ring_capacity.is_some_and(|capacity| copies[0].source >= capacity) {
                 4 // tuned on M5 Max
@@ -527,6 +654,16 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             Some(indexer) => indexer.snapshot_cpu(self.cache.prefix_len()),
             None => (None, None),
         };
+        let k_mean = if self.k_mean_ready {
+            self.kv.k_mean.as_ref().and_then(|buf| buf.cpu_bytes().map(|b| b.to_vec()))
+        } else {
+            None
+        };
+        let bf16_sinks = if context_length > 0 {
+            self.kv.bf16_sinks.as_ref().and_then(|buf| buf.cpu_bytes().map(|b| b.to_vec()))
+        } else {
+            None
+        };
 
         Ok(LayerStateSnapshot::Attention {
             context_length,
@@ -534,6 +671,9 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             swa_ring,
             indexer_unpooled_keys,
             indexer_unpooled_rope,
+            k_mean,
+            k_mean_ready: self.k_mean_ready,
+            bf16_sinks,
         })
     }
 
@@ -547,6 +687,9 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
             swa_ring,
             indexer_unpooled_keys,
             indexer_unpooled_rope,
+            k_mean,
+            k_mean_ready,
+            bf16_sinks,
         } = snapshot
         else {
             panic!("mismatched snapshot type for AttentionState");
@@ -580,6 +723,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         if *context_length == 0 {
             self.cache.context_length = 0;
             self.cache.rope_position = *rope_position;
+            self.reset_paged_sidecars();
             if let Some(indexer) = &mut self.indexer {
                 indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
             }
@@ -598,6 +742,19 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         }
         self.cache.context_length = *context_length;
         self.cache.rope_position = *rope_position;
+        if let Some(src) = k_mean
+            && let Some(buf) = self.kv.k_mean.as_mut()
+            && let Some(dst) = buf.cpu_bytes_mut()
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
+        self.k_mean_ready = *k_mean_ready;
+        if let Some(src) = bf16_sinks
+            && let Some(buf) = self.kv.bf16_sinks.as_mut()
+            && let Some(dst) = buf.cpu_bytes_mut()
+        {
+            dst[..src.len()].copy_from_slice(src);
+        }
         if let Some(indexer) = &mut self.indexer {
             indexer.restore_cpu(indexer_unpooled_keys.as_deref(), indexer_unpooled_rope.as_deref());
         }
@@ -648,6 +805,9 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         }
         self.cache.context_length = target_context_length;
         self.cache.rope_position = target_rope_position;
+        if target_context_length == 0 {
+            self.reset_paged_sidecars();
+        }
         let reclaimed = if unmap_freed_sparse {
             self.unmap_sparse_beyond(target_context_length)?
         } else {

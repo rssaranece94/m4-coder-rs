@@ -37,6 +37,7 @@ impl Kernels for WebGPUKernels {
 impl AttentionKernel for Unsupported<WebGPU> {
     type Backend = WebGPU;
     type Error = WebGPUError;
+    type PagedKVCacheUpdate = ();
 
     fn kv_layout(&self) -> KVLayout {
         unreachable!()

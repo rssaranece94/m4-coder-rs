@@ -195,6 +195,8 @@ fn swa_ring_rewind_past_capacity_never_panics() {
             v_codes: alloc(code_bytes),
             k_scales: alloc(scale_bytes),
             v_scales: alloc(scale_bytes),
+            bf16_sinks: None,
+            k_mean: None,
             layout,
             paged_layout: None,
             sliding_window_size: Some(ring_capacity),
@@ -212,7 +214,9 @@ fn swa_ring_rewind_past_capacity_never_panics() {
             cache: KVCacheState::new(0, Some(ring_capacity)),
             suffix_capacity: suffix_cap,
             kv,
+            k_mean_ready: false,
             kv_cache_update,
+            paged_kv_update: None,
             #[cfg(all(test, feature = "ane", target_os = "macos"))]
             capture_qkvg_for_test: false,
             #[cfg(all(test, feature = "ane", target_os = "macos"))]
@@ -241,6 +245,9 @@ fn swa_ring_rewind_past_capacity_never_panics() {
             swa_ring: None,
             indexer_unpooled_keys: None,
             indexer_unpooled_rope: None,
+            k_mean: None,
+            k_mean_ready: false,
+            bf16_sinks: None,
         };
         assert!(!state.try_restore_cpu(&snap_mid).expect("try_restore_cpu"));
         assert_eq!(state.cache.context_length(), 400);
@@ -270,6 +277,9 @@ fn swa_ring_rewind_past_capacity_never_panics() {
             swa_ring: None,
             indexer_unpooled_keys: None,
             indexer_unpooled_rope: None,
+            k_mean: None,
+            k_mean_ready: false,
+            bf16_sinks: None,
         };
         assert!(!state.try_restore_cpu(&snap_fwd).expect("try_restore_cpu forward"));
         assert_eq!(state.cache.context_length(), 128);
@@ -283,6 +293,9 @@ fn swa_ring_rewind_past_capacity_never_panics() {
             swa_ring: None,
             indexer_unpooled_keys: None,
             indexer_unpooled_rope: None,
+            k_mean: None,
+            k_mean_ready: false,
+            bf16_sinks: None,
         };
         assert!(state.try_restore_cpu(&snap_zero).expect("try_restore_cpu zero"));
         assert_eq!(state.cache.context_length(), 0);
@@ -295,4 +308,128 @@ fn swa_ring_rewind_past_capacity_never_panics() {
         check::<crate::backends::metal::Metal>(false);
         check::<crate::backends::metal::Metal>(true);
     }
+}
+
+#[cfg(backend = "metal")]
+#[uzu_test]
+fn paged_nvfp4_wht_snapshot_rewind_and_reset() {
+    use super::{AttentionState, KVCache, KVCacheState};
+    use crate::{
+        backends::{
+            common::{
+                Backend, Context, GlobalBufferCpuGpu, GlobalGpuBuffer,
+                kernel::{
+                    AttentionKernel, KVCacheUpdateKernel, Kernels,
+                    kv_layout::KVLayout,
+                    kv_page_layout::{KVQuantFormat, PageBlockedHeadMajorLayout},
+                },
+            },
+            metal::Metal,
+        },
+        encodable_block::mixer::{LayerStateSnapshot, MixerState},
+    };
+
+    let context = create_context::<Metal>();
+    let head_dim = 256u32;
+    let num_kv_heads = 2u32;
+    let paged = PageBlockedHeadMajorLayout::new(head_dim, num_kv_heads, 2, KVQuantFormat::Nvfp4Wht, None);
+    let layout = KVLayout::new(head_dim, num_kv_heads, 32, 0);
+    let mut k_mean_buf = context.create_buffer_cpu_gpu(paged.k_mean_buffer_bytes()).unwrap().handoff().unwrap();
+    let mut sinks_buf = context.create_buffer_cpu_gpu(paged.bf16_sink_buffer_bytes()).unwrap().handoff().unwrap();
+    k_mean_buf.cpu_bytes_mut().unwrap().fill(0);
+    sinks_buf.cpu_bytes_mut().unwrap().fill(0);
+
+    let kv = KVCache {
+        k_codes: Box::new(context.create_buffer_gpu(paged.total_buffer_bytes()).unwrap()),
+        v_codes: Box::new(context.create_buffer_gpu(1).unwrap()),
+        k_scales: Box::new(context.create_buffer_gpu(1).unwrap()),
+        v_scales: Box::new(context.create_buffer_gpu(1).unwrap()),
+        bf16_sinks: Some(sinks_buf),
+        k_mean: Some(k_mean_buf),
+        layout,
+        paged_layout: Some(paged),
+        sliding_window_size: None,
+    };
+    let kv_cache_update =
+        <<Metal as Backend>::Kernels as Kernels>::KVCacheUpdateKernel::new(&context, head_dim, num_kv_heads, 0, false)
+            .unwrap();
+    let paged_kv_update =
+        <<<Metal as Backend>::Kernels as Kernels>::AttentionKernel as AttentionKernel>::create_paged_kv_update(
+            &context, paged,
+        )
+        .unwrap();
+    let mut state = AttentionState {
+        indexer: None,
+        cache: KVCacheState::new(128, None),
+        suffix_capacity: 4096,
+        kv,
+        k_mean_ready: false,
+        kv_cache_update,
+        paged_kv_update,
+        #[cfg(all(test, feature = "ane", target_os = "macos"))]
+        capture_qkvg_for_test: false,
+        #[cfg(all(test, feature = "ane", target_os = "macos"))]
+        qkvg_readback_for_test: None,
+    };
+
+    // Populate synthetic k_mean (2 KiB) and bf16_sinks (8 KiB).
+    let expected_k_mean: Vec<u8> = (0..paged.k_mean_buffer_bytes()).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+    let expected_sinks: Vec<u8> = (0..paged.bf16_sink_buffer_bytes()).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+    state.kv.k_mean.as_mut().unwrap().cpu_bytes_mut().unwrap().copy_from_slice(&expected_k_mean);
+    state.kv.bf16_sinks.as_mut().unwrap().cpu_bytes_mut().unwrap().copy_from_slice(&expected_sinks);
+    state.k_mean_ready = true;
+    assert_eq!(expected_k_mean.len(), 2_048);
+    assert_eq!(expected_sinks.len(), 8_192);
+
+    let snap = state.snapshot_cpu().unwrap();
+    match &snap {
+        LayerStateSnapshot::Attention {
+            k_mean,
+            k_mean_ready,
+            bf16_sinks,
+            ..
+        } => {
+            assert!(*k_mean_ready);
+            assert_eq!(k_mean.as_deref(), Some(expected_k_mean.as_slice()));
+            assert_eq!(bf16_sinks.as_deref(), Some(expected_sinks.as_slice()));
+        },
+        _ => panic!("expected Attention snapshot"),
+    }
+
+    // Advance, clobber sidecars, then restore Anchor C0 checkpoint.
+    state.cache.context_length = 256;
+    state.cache.rope_position = 256;
+    state.kv.k_mean.as_mut().unwrap().cpu_bytes_mut().unwrap().fill(0xEE);
+    state.kv.bf16_sinks.as_mut().unwrap().cpu_bytes_mut().unwrap().fill(0xDD);
+    state.k_mean_ready = false;
+
+    assert!(state.try_restore_cpu(&snap).unwrap());
+    assert_eq!(state.cache.context_length(), 128);
+    assert!(state.k_mean_ready);
+    assert_eq!(state.kv.k_mean.as_ref().unwrap().cpu_bytes().unwrap(), expected_k_mean.as_slice());
+    assert_eq!(state.kv.bf16_sinks.as_ref().unwrap().cpu_bytes().unwrap(), expected_sinks.as_slice());
+
+    // Full reset via try_rewind_kv(0, 0, true) clears k_mean_ready and zeros sidecars.
+    let _ = state.try_rewind_kv(0, 0, true).unwrap();
+    assert_eq!(state.cache.context_length(), 0);
+    assert!(!state.k_mean_ready);
+    assert!(state.kv.k_mean.as_ref().unwrap().cpu_bytes().unwrap().iter().all(|&b| b == 0));
+    assert!(state.kv.bf16_sinks.as_ref().unwrap().cpu_bytes().unwrap().iter().all(|&b| b == 0));
+
+    // Full reset via try_restore_cpu(context_length = 0) also clears k_mean_ready and zeros sidecars.
+    state.kv.k_mean.as_mut().unwrap().cpu_bytes_mut().unwrap().fill(0xAA);
+    state.k_mean_ready = true;
+    let snap_reset = LayerStateSnapshot::Attention {
+        context_length: 0,
+        rope_position: 0,
+        swa_ring: None,
+        indexer_unpooled_keys: None,
+        indexer_unpooled_rope: None,
+        k_mean: None,
+        k_mean_ready: false,
+        bf16_sinks: None,
+    };
+    assert!(state.try_restore_cpu(&snap_reset).unwrap());
+    assert!(!state.k_mean_ready);
+    assert!(state.kv.k_mean.as_ref().unwrap().cpu_bytes().unwrap().iter().all(|&b| b == 0));
 }

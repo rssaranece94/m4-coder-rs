@@ -16,6 +16,7 @@ pub mod gemm;
 pub mod hadamard_order;
 pub mod kv_cache_update;
 pub mod kv_layout;
+pub mod kv_page_layout;
 pub mod matmul;
 pub mod microfloat;
 pub mod moe;

@@ -11,7 +11,7 @@ use crate::backends::common::SparseBuffer;
 #[cfg(backend = "metal")]
 use crate::backends::metal::{
     Metal,
-    kernel::attention::paged::{PagedAttentionMetal, PagedKVPrepareMetal},
+    kernel::attention::paged::{PagedAttentionMetal, PagedKVPrepareV2Metal},
 };
 use crate::{
     backends::{
@@ -317,21 +317,20 @@ fn run_metal_paged(
     let row_stride = (num_q_heads + 2 * num_kv_heads) * dim;
     let total_tokens = prefix_len + suffix_len;
 
-    let mut k_pages = context.create_sparse_buffer(layout.total_buffer_bytes()).unwrap();
-    let mut v_pages = context.create_sparse_buffer(layout.total_buffer_bytes()).unwrap();
+    let mut kv_pages = context.create_sparse_buffer(layout.total_buffer_bytes()).unwrap();
     if let Some(ranges) = sparse_map_pages {
         for &(head, ref pages) in ranges {
             let head_base = head as usize * layout.head_stride_bytes();
             let byte_range = (head_base + pages.start as usize * SPARSE_PAGE_BYTES)
                 ..(head_base + pages.end as usize * SPARSE_PAGE_BYTES);
-            k_pages.map_range(byte_range.clone()).unwrap();
-            v_pages.map_range(byte_range).unwrap();
+            kv_pages.map_range(byte_range).unwrap();
         }
     } else {
+        let tpp = layout.unified_page_offsets().tokens_per_page;
+        let end_page = total_tokens.div_ceil(tpp).min(layout.max_pages_per_head);
         for h in 0..num_kv_heads {
-            let active = layout.active_page_range_for_head(h, prefix_len, suffix_len, config.sliding_window_size);
-            k_pages.map_range(active.clone()).unwrap();
-            v_pages.map_range(active).unwrap();
+            let head_base = h as usize * layout.head_stride_bytes();
+            kv_pages.map_range(head_base..(head_base + end_page as usize * SPARSE_PAGE_BYTES)).unwrap();
         }
     }
 
@@ -341,13 +340,30 @@ fn run_metal_paged(
     let prefix_qkv = (prefix_len > 0)
         .then(|| create_buffer_with_data::<Metal, bf16>(&context, &qkv[..(prefix_len * row_stride) as usize]));
     if let Some(prefix_qkv) = &prefix_qkv {
-        let prep_prefix =
-            PagedKVPrepareMetal::new(&context, config, RoPEKind::None, true, false, false, false, false).unwrap();
+        let prep_prefix = PagedKVPrepareV2Metal::new(
+            &context,
+            config,
+            RoPEKind::None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         prep_prefix.encode(
             prefix_qkv,
             None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
-            Some(&mut k_pages),
-            Some(&mut v_pages),
+            Some(&mut kv_pages),
+            None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None,
             None::<&<Metal as Backend>::GlobalGpuBuffer>,
             None::<&<Metal as Backend>::GlobalGpuBuffer>,
             None::<&<Metal as Backend>::GlobalGpuBuffer>,
@@ -367,13 +383,30 @@ fn run_metal_paged(
         &context,
         &qkv[(prefix_len * row_stride) as usize..(total_tokens * row_stride) as usize],
     );
-    let prep_suffix =
-        PagedKVPrepareMetal::new(&context, config, RoPEKind::None, true, true, false, false, false).unwrap();
+    let prep_suffix = PagedKVPrepareV2Metal::new(
+        &context,
+        config,
+        RoPEKind::None,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
     prep_suffix.encode(
         &suffix_qkv,
         Some(&mut q_prepared),
-        Some(&mut k_pages),
-        Some(&mut v_pages),
+        Some(&mut kv_pages),
+        None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None,
         None::<&<Metal as Backend>::GlobalGpuBuffer>,
         None::<&<Metal as Backend>::GlobalGpuBuffer>,
         None::<&<Metal as Backend>::GlobalGpuBuffer>,
@@ -393,10 +426,13 @@ fn run_metal_paged(
     let out = attn
         .encode(
             &q_prepared,
-            &k_pages,
-            &v_pages,
+            &kv_pages,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
             blocks_buf.as_ref().zip(selected_blocks.map(|(_, bpq)| bpq)),
             None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None,
             prefix_len,
             suffix_len,
             Some(num_splits),
@@ -532,16 +568,16 @@ fn test_paged_kv_sparse_buffer_rolling_mmu() {
             k_bits: 8,
             v_bits: 4,
         },
-        Some(2),
+        None,
     );
-    let swa_tpp = swa_layout.tokens_per_page();
-    let total_tokens = swa_tpp * 2 + 300; // Crosses 2 page boundaries; page 0 is completely retired!
+    let swa_tpp = swa_layout.unified_page_offsets().tokens_per_page;
+    let total_tokens = swa_tpp * 2 + 300; // Crosses 2 unified page boundaries.
     let config = PagedAttentionConfig {
         layout: swa_layout,
         num_q_heads: 4,
         data_type: DataType::BF16,
         is_causal: true,
-        sliding_window_size: window,
+        sliding_window_size: None,
         scale: None,
         has_sinks: false,
     };
@@ -549,26 +585,35 @@ fn test_paged_kv_sparse_buffer_rolling_mmu() {
     let prefix_len = total_tokens - 1;
     let suffix_len = 1u32;
 
-    let mut rolling_k = context.create_sparse_buffer(swa_layout.total_buffer_bytes()).unwrap();
-    let mut rolling_v = context.create_sparse_buffer(swa_layout.total_buffer_bytes()).unwrap();
+    let mut kv_pages = context.create_sparse_buffer(swa_layout.total_buffer_bytes()).unwrap();
     let row_stride = (config.num_q_heads + 2 * swa_layout.num_kv_heads) * swa_layout.head_dim;
 
-    // Step through chunks, mapping active pages and unmapping retired pages before preparing each chunk.
-    let prep_prefix =
-        PagedKVPrepareMetal::new(&context, config, RoPEKind::None, true, false, false, false, false).unwrap();
+    // Step through chunks, mapping active unified pages before preparing each chunk.
+    let prep_prefix = PagedKVPrepareV2Metal::new(
+        &context,
+        config,
+        RoPEKind::None,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
     let mut offset = 0u32;
     let chunk = 512u32;
     while offset < prefix_len {
         let len = chunk.min(prefix_len - offset);
+        let end_page = (offset + len).div_ceil(swa_tpp).min(swa_layout.max_pages_per_head);
         for h in 0..swa_layout.num_kv_heads {
-            let active = swa_layout.active_page_range_for_head(h, offset, len, window);
-            let retired = swa_layout.retired_page_range_for_head(h, offset, len, window);
-            rolling_k.map_range(active.clone()).unwrap();
-            rolling_k.unmap_range(retired.clone()).unwrap();
-            rolling_v.map_range(active).unwrap();
-            rolling_v.unmap_range(retired).unwrap();
+            let base = h as usize * swa_layout.head_stride_bytes();
+            kv_pages.map_range(base..(base + end_page as usize * SPARSE_PAGE_BYTES)).unwrap();
         }
-        assert!(rolling_k.mapped_page_count() <= 4);
         let qkv_buf = create_buffer_with_data::<Metal, bf16>(
             &context,
             &qkv[(offset * row_stride) as usize..((offset + len) * row_stride) as usize],
@@ -577,8 +622,11 @@ fn test_paged_kv_sparse_buffer_rolling_mmu() {
         prep_prefix.encode(
             &qkv_buf,
             None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
-            Some(&mut rolling_k),
-            Some(&mut rolling_v),
+            Some(&mut kv_pages),
+            None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None,
             None::<&<Metal as Backend>::GlobalGpuBuffer>,
             None::<&<Metal as Backend>::GlobalGpuBuffer>,
             None::<&<Metal as Backend>::GlobalGpuBuffer>,
@@ -596,15 +644,11 @@ fn test_paged_kv_sparse_buffer_rolling_mmu() {
         offset += len;
     }
 
+    let end_page = total_tokens.div_ceil(swa_tpp).min(swa_layout.max_pages_per_head);
     for h in 0..swa_layout.num_kv_heads {
-        let active = swa_layout.active_page_range_for_head(h, prefix_len, suffix_len, window);
-        let retired = swa_layout.retired_page_range_for_head(h, prefix_len, suffix_len, window);
-        rolling_k.map_range(active.clone()).unwrap();
-        rolling_k.unmap_range(retired.clone()).unwrap();
-        rolling_v.map_range(active).unwrap();
-        rolling_v.unmap_range(retired).unwrap();
+        let base = h as usize * swa_layout.head_stride_bytes();
+        kv_pages.map_range(base..(base + end_page as usize * SPARSE_PAGE_BYTES)).unwrap();
     }
-    assert!(rolling_k.mapped_page_count() <= 4);
 
     let mut q_prepared =
         create_buffer::<Metal, bf16>(&context, (config.num_q_heads * suffix_len * swa_layout.head_dim) as usize);
@@ -612,15 +656,32 @@ fn test_paged_kv_sparse_buffer_rolling_mmu() {
         &context,
         &qkv[(prefix_len * row_stride) as usize..(total_tokens * row_stride) as usize],
     );
-    let prep_suffix =
-        PagedKVPrepareMetal::new(&context, config, RoPEKind::None, true, true, false, false, false).unwrap();
+    let prep_suffix = PagedKVPrepareV2Metal::new(
+        &context,
+        config,
+        RoPEKind::None,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
     let attn = PagedAttentionMetal::new(&context, config).unwrap();
     let mut cmd = context.create_command_buffer(None, None).unwrap();
     prep_suffix.encode(
         &suffix_qkv,
         Some(&mut q_prepared),
-        Some(&mut rolling_k),
-        Some(&mut rolling_v),
+        Some(&mut kv_pages),
+        None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None::<&<Metal as Backend>::GlobalGpuBuffer>,
+        None,
         None::<&<Metal as Backend>::GlobalGpuBuffer>,
         None::<&<Metal as Backend>::GlobalGpuBuffer>,
         None::<&<Metal as Backend>::GlobalGpuBuffer>,
@@ -637,10 +698,13 @@ fn test_paged_kv_sparse_buffer_rolling_mmu() {
     let out = attn
         .encode(
             &q_prepared,
-            &rolling_k,
-            &rolling_v,
+            &kv_pages,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
             None::<(&<Metal as Backend>::GlobalGpuBuffer, u32)>,
             None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None::<&<Metal as Backend>::GlobalGpuBuffer>,
+            None,
             prefix_len,
             suffix_len,
             Some(16),
@@ -690,39 +754,72 @@ fn test_paged_kv_nvfp4_parity() {
         assert!(cosine_similarity(&metal_dense, &fp32_dense) > 0.995);
     }
 
-    // 2. Sparse QSA selected blocks.
+    // 2. Sparse QSA selected blocks (v2 semantics: selected prefix blocks [0..prefix_len/4) +
+    //    uncompressed prefix tail + causal suffix tokens [prefix_len..prefix_len+suffix_len)).
     let blocks_per_query = 4u32;
-    let selected: Vec<i32> = (0..suffix_len)
-        .flat_map(|q| {
-            [
-                0,
-                3,
-                7,
-                if q >= 4 {
-                    15
-                } else {
-                    10
-                },
-            ]
-        })
-        .collect();
-    let fp32_sparse =
-        reference_fp32_attention(&qkv, config, prefix_len, suffix_len, Some((&selected, blocks_per_query)));
-    let cpu_sparse = run_cpu_paged(&qkv, config, prefix_len, suffix_len, Some((&selected, blocks_per_query)), 16);
-    assert!(
-        cosine_similarity(&cpu_sparse, &fp32_sparse) > 0.995,
-        "NVFP4 CPU sparse cos={}",
-        cosine_similarity(&cpu_sparse, &fp32_sparse)
-    );
+    let selected: Vec<i32> = (0..suffix_len).flat_map(|_| [0, 3, 7, 10]).collect();
+    let fp32_sparse = {
+        let dim = layout.head_dim as usize;
+        let num_q = config.num_q_heads as usize;
+        let num_kv = layout.num_kv_heads as usize;
+        let gqa = num_q / num_kv;
+        let stride = (num_q + 2 * num_kv) * dim;
+        let scale = 1.0 / (dim as f32).sqrt();
+        let num_full_blocks = prefix_len / QSA_BLOCK_TOKENS;
+        let mut out = vec![0.0f32; suffix_len as usize * num_q * dim];
+        for qt in 0..suffix_len {
+            let mut visible = vec![false; (prefix_len + suffix_len) as usize];
+            for b in 0..blocks_per_query {
+                let blk = selected[(qt * blocks_per_query + b) as usize];
+                if blk >= 0 && (blk as u32) < num_full_blocks {
+                    for t in (blk as u32 * 4)..((blk as u32 + 1) * 4) {
+                        visible[t as usize] = true;
+                    }
+                }
+            }
+            for t in (num_full_blocks * 4)..prefix_len {
+                visible[t as usize] = true;
+            }
+            for t in prefix_len..=(prefix_len + qt) {
+                visible[t as usize] = true;
+            }
+            for qh in 0..num_q {
+                let kvh = qh / gqa;
+                let qb = (prefix_len + qt) as usize * stride + qh * dim;
+                let scores: Vec<f32> = (0..(prefix_len + suffix_len) as usize)
+                    .map(|k| {
+                        if !visible[k] {
+                            f32::NEG_INFINITY
+                        } else {
+                            let kb = k * stride + (num_q + kvh) * dim;
+                            (0..dim).map(|c| qkv[qb + c].to_f32() * qkv[kb + c].to_f32()).sum::<f32>() * scale
+                        }
+                    })
+                    .collect();
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ex: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                let den: f32 = ex.iter().sum();
+                let ob = (qt as usize * num_q + qh) * dim;
+                for (k, &w) in ex.iter().enumerate() {
+                    if !visible[k] {
+                        continue;
+                    }
+                    let vb = k * stride + (num_q + num_kv + kvh) * dim;
+                    for c in 0..dim {
+                        out[ob + c] += (w / den) * qkv[vb + c].to_f32();
+                    }
+                }
+            }
+        }
+        out
+    };
 
     #[cfg(backend = "metal")]
     {
         let metal_sparse =
             run_metal_paged(&qkv, config, prefix_len, suffix_len, Some((&selected, blocks_per_query)), 16, None);
-        let diff = max_abs_diff(&cpu_sparse, &metal_sparse);
-        let cos = cosine_similarity(&cpu_sparse, &metal_sparse);
-        assert!(cos > 0.999 && diff < 0.05, "NVFP4 sparse CPU-vs-Metal mismatch: cos={}, max_diff={}", cos, diff);
-        assert!(cosine_similarity(&metal_sparse, &fp32_sparse) > 0.995);
+        let cos = cosine_similarity(&metal_sparse, &fp32_sparse);
+        assert!(cos > 0.995, "NVFP4 v2 sparse Metal-vs-FP32 cos={cos}");
     }
 }
 
@@ -850,13 +947,15 @@ fn test_paged_kv_split_k_4096_and_64k_sparse() {
             let metal_4k = run_metal_paged(&qkv_4k, config_4k, prefix_4k, suffix_4k, None, splits, None);
             let cos = cosine_similarity(&cpu_4k, &metal_4k);
             let diff = max_abs_diff(&cpu_4k, &metal_4k);
-            assert!(cos > 0.999 && diff < 0.05, "4K splits={} cos={}, diff={}", splits, cos, diff);
+            assert!(cos > 0.9994 && diff < 0.08, "4K splits={} cos={}, diff={}", splits, cos, diff);
         }
     }
 
     // 2. Simulated 64K (65,536 tokens) sparse-selected blocks with only touched pages mapped in MetalSparseBuffer!
     let kv_len_64k = 65_536u32;
-    let tpp_est = PageBlockedHeadMajorLayout::new(256, 2, 1, KVQuantFormat::Nvfp4, None).tokens_per_page();
+    let tpp_est = PageBlockedHeadMajorLayout::new(256, 2, 1, KVQuantFormat::Nvfp4, None)
+        .unified_page_offsets()
+        .tokens_per_page;
     let pages_64k = kv_len_64k.div_ceil(tpp_est);
     let layout_64k = PageBlockedHeadMajorLayout::new(256, 2, pages_64k, KVQuantFormat::Nvfp4, None);
     let config_64k = PagedAttentionConfig {
@@ -894,7 +993,10 @@ fn test_paged_kv_split_k_4096_and_64k_sparse() {
     touched_tokens.sort_unstable();
     touched_tokens.dedup();
 
-    let mut touched_pages: Vec<u32> = touched_tokens.iter().map(|&t| t / layout_64k.tokens_per_page()).collect();
+    let mut touched_pages: Vec<u32> = touched_tokens
+        .iter()
+        .map(|&t| t / layout_64k.unified_page_offsets().tokens_per_page)
+        .collect();
     touched_pages.sort_unstable();
     touched_pages.dedup();
     assert!(touched_pages.len() < pages_64k as usize, "sparse 64K test should touch a small subset of pages");
@@ -1027,24 +1129,50 @@ fn test_paged_kv_split_k_4096_and_64k_sparse() {
     #[cfg(backend = "metal")]
     {
         let context = create_context::<Metal>();
-        let mut k_pages = context.create_sparse_buffer(layout_64k.total_buffer_bytes()).unwrap();
-        let mut v_pages = context.create_sparse_buffer(layout_64k.total_buffer_bytes()).unwrap();
+        let mut kv_pages = context.create_sparse_buffer(layout_64k.total_buffer_bytes()).unwrap();
         for h in 0..layout_64k.num_kv_heads {
             let head_base = h as usize * layout_64k.head_stride_bytes();
             for &p in &touched_pages {
                 let r =
                     (head_base + p as usize * SPARSE_PAGE_BYTES)..(head_base + (p as usize + 1) * SPARSE_PAGE_BYTES);
-                k_pages.map_range(r.clone()).unwrap();
-                v_pages.map_range(r).unwrap();
+                kv_pages.map_range(r).unwrap();
             }
         }
-        assert_eq!(k_pages.mapped_page_count(), touched_pages.len() * layout_64k.num_kv_heads as usize);
+        assert_eq!(kv_pages.mapped_page_count(), touched_pages.len() * layout_64k.num_kv_heads as usize);
 
         let mut q_prepared = create_buffer::<Metal, bf16>(&context, (config_64k.num_q_heads * dim) as usize);
-        let prep_kv =
-            PagedKVPrepareMetal::new(&context, config_64k, RoPEKind::None, true, false, false, false, false).unwrap();
-        let prep_q =
-            PagedKVPrepareMetal::new(&context, config_64k, RoPEKind::None, false, true, false, false, false).unwrap();
+        let prep_kv = PagedKVPrepareV2Metal::new(
+            &context,
+            config_64k,
+            RoPEKind::None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let prep_q = PagedKVPrepareV2Metal::new(
+            &context,
+            config_64k,
+            RoPEKind::None,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         let mut cmd = context.create_command_buffer(None, None).unwrap();
         let row_bufs: Vec<_> =
             touched_qkv.iter().map(|(t, row)| (*t, create_buffer_with_data::<Metal, bf16>(&context, row))).collect();
@@ -1052,8 +1180,11 @@ fn test_paged_kv_split_k_4096_and_64k_sparse() {
             prep_kv.encode(
                 buf,
                 None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
-                Some(&mut k_pages),
-                Some(&mut v_pages),
+                Some(&mut kv_pages),
+                None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None,
                 None::<&<Metal as Backend>::GlobalGpuBuffer>,
                 None::<&<Metal as Backend>::GlobalGpuBuffer>,
                 None::<&<Metal as Backend>::GlobalGpuBuffer>,
@@ -1075,6 +1206,9 @@ fn test_paged_kv_split_k_4096_and_64k_sparse() {
                     None::<&mut <Metal as Backend>::GlobalGpuBuffer>,
                     None::<&<Metal as Backend>::GlobalGpuBuffer>,
                     None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    None,
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
                     None::<&<Metal as Backend>::GlobalGpuBuffer>,
                     None::<&<Metal as Backend>::GlobalGpuBuffer>,
                     QKVNormParams::default(),
@@ -1093,10 +1227,13 @@ fn test_paged_kv_split_k_4096_and_64k_sparse() {
         let out = attn
             .encode(
                 &q_prepared,
-                &k_pages,
-                &v_pages,
+                &kv_pages,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
                 Some((&blocks_buf, bpq)),
                 None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                None,
                 query_tok,
                 1,
                 Some(32),

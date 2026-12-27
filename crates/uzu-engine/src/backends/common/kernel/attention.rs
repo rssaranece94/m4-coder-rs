@@ -3,7 +3,11 @@ use std::error::Error;
 use crate::{
     backends::common::{
         Backend, BufferMut, BufferRef, CommandBuffer, Kernels,
-        gpu_types::{qkv_norm::QKVNormParams, rope::RoPEKind},
+        gpu_types::{
+            kv_cache_update::Copy as KVCacheCopy,
+            qkv_norm::QKVNormParams,
+            rope::{RoPEGridParams, RoPEKind},
+        },
         kernel::{
             kv_layout::KVLayout,
             kv_page_layout::{PageBlockedHeadMajorLayout, PagedAttentionConfig},
@@ -16,6 +20,7 @@ use crate::{
 pub trait AttentionKernel: Sized + Send + Sync {
     type Backend: Backend<Kernels: Kernels<AttentionKernel = Self>>;
     type Error: Error + Send + 'static;
+    type PagedKVCacheUpdate: Send + Sync;
 
     fn new(
         context: &<Self::Backend as Backend>::Context,
@@ -26,6 +31,89 @@ pub trait AttentionKernel: Sized + Send + Sync {
 
     fn paged_kv_layout(&self) -> Option<PageBlockedHeadMajorLayout> {
         None
+    }
+
+    fn configure_paged_prepare(
+        &mut self,
+        _context: &<Self::Backend as Backend>::Context,
+        _rope_kind: RoPEKind,
+        _has_query_norm_scales: bool,
+        _has_key_norm_scales: bool,
+        _has_value_norm_scales: bool,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn protect_paged_boundary_k8v4(
+        &mut self,
+        _context: &<Self::Backend as Backend>::Context,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_paged_k_mean_compute(
+        &self,
+        _qkvg: impl BufferRef<Backend = Self::Backend>,
+        _k_mean: impl BufferMut<Backend = Self::Backend>,
+        _rope_inverse_frequencies: Option<impl BufferRef<Backend = Self::Backend>>,
+        _rope_grid: Option<RoPEGridParams>,
+        _key_norm_scales: Option<impl BufferRef<Backend = Self::Backend>>,
+        _norm_params: QKVNormParams,
+        _rope_dim: Option<u32>,
+        _rope_scale: Option<f32>,
+        _rope_position_offset: Option<u32>,
+        _input_row_stride: u32,
+        _suffix_length: u32,
+        _command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        Ok(())
+    }
+
+    fn create_paged_kv_update(
+        _context: &<Self::Backend as Backend>::Context,
+        _layout: PageBlockedHeadMajorLayout,
+    ) -> Result<Option<Self::PagedKVCacheUpdate>, <Self::Backend as Backend>::Error> {
+        Ok(None)
+    }
+
+    fn encode_paged_kv_update(
+        _updater: &Self::PagedKVCacheUpdate,
+        _kv_pages: impl BufferMut<Backend = Self::Backend>,
+        _bf16_sinks: Option<impl BufferMut<Backend = Self::Backend>>,
+        _copies: &[KVCacheCopy],
+        _layout: PageBlockedHeadMajorLayout,
+        _command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) {
+        panic!("paged KV cache update is unsupported by this attention backend")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_paged_v2(
+        &self,
+        _qkvg: impl BufferRef<Backend = Self::Backend>,
+        _q_out: Option<impl BufferMut<Backend = Self::Backend>>,
+        _kv_pages: Option<impl BufferMut<Backend = Self::Backend>>,
+        _bf16_sinks: Option<impl BufferMut<Backend = Self::Backend>>,
+        _k_mean: Option<impl BufferRef<Backend = Self::Backend>>,
+        _rope_inverse_frequencies: Option<impl BufferRef<Backend = Self::Backend>>,
+        _rope_grid: Option<RoPEGridParams>,
+        _trie: Option<impl BufferRef<Backend = Self::Backend>>,
+        _query_norm_scales: Option<impl BufferRef<Backend = Self::Backend>>,
+        _key_norm_scales: Option<impl BufferRef<Backend = Self::Backend>>,
+        _value_norm_scales: Option<impl BufferRef<Backend = Self::Backend>>,
+        _norm_params: QKVNormParams,
+        _rope_dim: Option<u32>,
+        _rope_scale: Option<f32>,
+        _rope_position_offset: Option<u32>,
+        _kv_token_offset: u32,
+        _input_row_stride: u32,
+        _suffix_length: u32,
+        _append_kv: bool,
+        _has_queries: bool,
+        _command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        panic!("paged KV prepare v2 is unsupported by this attention backend")
     }
 
     #[allow(clippy::too_many_arguments)]

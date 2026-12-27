@@ -340,3 +340,21 @@ cargo run --release --offline -p cli --features ane -- server \
 The checked-in launcher [`scripts/run-m4-coder-server.sh`](../../scripts/run-m4-coder-server.sh) runs the same command with `--prompt-lookup --sidecar-routing auto` added unless `M4_CODER_LOSSLESS_SPEEDUPS=0`; `M4_CODER_DRY_RUN=1` prints the command, and extra arguments are forwarded. The server's default port is `8000`.
 
 Routes exposed on `GET /v1/models` and `POST /v1/chat/completions`: `qwen4-coder-fast`, `qwen4-coder`, `qwen4-coder-deep`, `lfm3-sidecar`, plus the resolved model names.
+
+### Paged KV v2 Opt-In Modes (ADR-026, default stays `int8_wht`)
+
+| `UZU_KV_LAYOUT` | Qwen4 (`D=256`) | LFM3 Global (`D=128`) | LFM3 SWA | Notes |
+| --- | --- | --- | --- | --- |
+| `int8_wht` *(default)* | Non-paged `int8_wht` | Non-paged `int8_wht` | Dense ring | Default / instant rollback switch (held pending `<= +0.8 ms/pass` Variant B gate). |
+| `auto` | Unified `K8V4` | Non-paged `int8_wht` | Dense ring | `server-smoke` PASS, `3/3` recall @ 64K/256K, `-5.0%` decode & `-0.63 GiB` @ 256K (`~2.5 GiB` @ 1M). |
+| `paged_nvfp4` | Unified `Nvfp4Wht` (boundary `K8V4`) | Non-paged `int8_wht` | Dense ring | 1M opt-in: `server-smoke` PASS, `3/3` recall @ 64K/256K, `-4.0%` decode & `-1.00 GiB` @ 256K (`~4.0 GiB` @ 1M). |
+| `paged` | Unified `K8V4` | Unified `K8V4` | Dense ring | Explicit paged KV on both dims (LFM3 `64K/128K` decode slower than `int8_wht`). |
+| `paged_nvfp4_all` | Unified `Nvfp4Wht` | Unified `Nvfp4Wht` | Dense ring | Experimental all-layer `Nvfp4Wht`. |
+
+Reproduce the live Variant B desktop A/B (AC power, `iogpu.wired_limit_mb=43008`):
+
+```bash
+scripts/benchmarks/bench_paged_kv_v2.sh
+UZU_KV_LAYOUT=auto M4_CODER_ENABLE_ANE=0 scripts/verify-m4.sh --only server-smoke
+UZU_KV_LAYOUT=paged_nvfp4 M4_CODER_ENABLE_ANE=0 scripts/verify-m4.sh --only server-smoke
+```

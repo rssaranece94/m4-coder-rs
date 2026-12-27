@@ -359,18 +359,38 @@ impl PagedKVPrepareCpu {
                                 };
                                 for (g, chunk) in values.chunks_exact(16).enumerate() {
                                     let g_max = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                                    let scale_e4m3 = float_to_e4m3_scale(g_max / 6.0);
-                                    let q_scale = e4m3_to_f32(scale_e4m3);
-                                    let inv_scale = if q_scale > 0.0 {
-                                        1.0 / q_scale
-                                    } else {
-                                        0.0
-                                    };
-                                    unsafe { *base_ptr.add(scale_off + g) = scale_e4m3 };
+                                    if g_max < 1e-12 {
+                                        unsafe { *base_ptr.add(scale_off + g) = 0 };
+                                        for b in 0..8 {
+                                            unsafe { *base_ptr.add(code_off + g * 8 + b) = 0 };
+                                        }
+                                        continue;
+                                    }
+                                    let s6_e4m3 = float_to_e4m3_scale(g_max / 6.0);
+                                    let s4_e4m3 = float_to_e4m3_scale(g_max / 4.0);
+                                    let s6 = e4m3_to_f32(s6_e4m3);
+                                    let s4 = e4m3_to_f32(s4_e4m3);
+                                    let inv6 = if s6 > 0.0 { 1.0 / s6 } else { 0.0 };
+                                    let inv4 = if s4 > 0.0 { 1.0 / s4 } else { 0.0 };
+                                    let mut mse6 = 0.0f32;
+                                    let mut mse4 = 0.0f32;
+                                    let mut c6 = [0u8; 16];
+                                    let mut c4 = [0u8; 16];
+                                    for i in 0..16 {
+                                        c6[i] = float_to_e2m1(chunk[i] * inv6);
+                                        let d6 = chunk[i] - e2m1_to_f32(c6[i]) * s6;
+                                        mse6 += d6 * d6;
+                                        c4[i] = float_to_e2m1(chunk[i] * inv4);
+                                        let d4 = chunk[i] - e2m1_to_f32(c4[i]) * s4;
+                                        mse4 += d4 * d4;
+                                    }
+                                    let pick4 = mse4 < mse6;
+                                    let chosen = if pick4 { &c4 } else { &c6 };
+                                    unsafe { *base_ptr.add(scale_off + g) = if pick4 { s4_e4m3 } else { s6_e4m3 } };
                                     for b in 0..8 {
-                                        let c0 = float_to_e2m1(chunk[2 * b] * inv_scale);
-                                        let c1 = float_to_e2m1(chunk[2 * b + 1] * inv_scale);
-                                        unsafe { *base_ptr.add(code_off + g * 8 + b) = c0 | (c1 << 4) };
+                                        unsafe {
+                                            *base_ptr.add(code_off + g * 8 + b) = chosen[2 * b] | (chosen[2 * b + 1] << 4)
+                                        };
                                     }
                                 }
                             },
@@ -400,6 +420,9 @@ impl PagedKVPrepareCpu {
                                     let q = (v / scale_f).round_ties_even().clamp(-Q8_MAX, Q8_MAX) as i8;
                                     unsafe { *base_ptr.add(code_off + c).cast::<i8>() = q };
                                 }
+                            },
+                            KVQuantFormat::Nvfp4Wht => {
+                                unimplemented!("Nvfp4Wht CPU reference is implemented alongside the unified v2 kernels");
                             },
                             KVQuantFormat::AsymmetricWht {
                                 v_bits,
@@ -550,6 +573,9 @@ impl PagedAttentionCpu {
                             }
                         }
                     },
+                    KVQuantFormat::Nvfp4Wht => {
+                        unimplemented!("Nvfp4Wht CPU reference is implemented alongside the unified v2 kernels");
+                    },
                     KVQuantFormat::Int8Wht
                     | KVQuantFormat::AsymmetricWht {
                         ..
@@ -576,6 +602,9 @@ impl PagedAttentionCpu {
                                 acc[g * 16 + 2 * b + 1] += prob * e2m1_to_f32(byte >> 4) * s;
                             }
                         }
+                    },
+                    KVQuantFormat::Nvfp4Wht => {
+                        unimplemented!("Nvfp4Wht CPU reference is implemented alongside the unified v2 kernels");
                     },
                     KVQuantFormat::Int8Wht => {
                         let s = (*base.add(scale_off).cast::<bf16>()).to_f32();
