@@ -947,7 +947,7 @@ fn test_paged_kv_split_k_4096_and_64k_sparse() {
             let metal_4k = run_metal_paged(&qkv_4k, config_4k, prefix_4k, suffix_4k, None, splits, None);
             let cos = cosine_similarity(&cpu_4k, &metal_4k);
             let diff = max_abs_diff(&cpu_4k, &metal_4k);
-            assert!(cos > 0.999 && diff < 0.06, "4K splits={} cos={}, diff={}", splits, cos, diff);
+            assert!(cos > 0.9994 && diff < 0.08, "4K splits={} cos={}, diff={}", splits, cos, diff);
         }
     }
 

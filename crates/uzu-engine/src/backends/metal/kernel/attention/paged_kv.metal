@@ -428,7 +428,52 @@ METAL_FUNC void load_v_vec_sg(
   }
 }
 
+// Preload raw V codes for a 16-element chunk into registers to overlap DRAM latency with Q@K^T.
+template <uint HEAD_DIM, uint KV_MODE>
+METAL_FUNC void preload_paged_v_chunks(
+    const device uchar* kv_pages,
+    uint kv_head,
+    const constant uzu::kv_page_layout::UnifiedPageMeta& meta,
+    bool has_bf16_sinks,
+    const threadgroup uint* chunk_toks,
+    const threadgroup uint* chunk_page_tip,
+    uint tid,
+    thread uint4 (&v_raw)[HEAD_DIM / 128u]
+) {
+  constexpr uint CHUNKS_PER_ROW = HEAD_DIM / 16u;
+  constexpr uint V_PER_THREAD = HEAD_DIM / 128u;
+  const size_t head_page_base = size_t(kv_head) * size_t(meta.max_pages_per_head);
+  const size_t code_off = size_t(meta.v_code_off);
+  const size_t code_bt = size_t(meta.v_code_bytes_tok);
+
+  METAL_PRAGMA_UNROLL
+  for (uint i = 0; i < V_PER_THREAD; ++i) {
+    const uint c = tid + i * 256u;
+    const uint k_in_blk = c / CHUNKS_PER_ROW;
+    const uint ch_grp = c % CHUNKS_PER_ROW;
+    const uint abs_tok = chunk_toks[k_in_blk];
+    if (abs_tok == 0xFFFFFFFFu || (has_bf16_sinks && abs_tok < BF16_SINK_COUNT)) {
+      v_raw[i] = uint4(0u);
+      continue;
+    }
+    const uint pt = chunk_page_tip[k_in_blk];
+    const uint page = pt >> 16u;
+    const uint tip = pt & 0xFFFFu;
+    const size_t pbase = (head_page_base + size_t(page)) * PAGE_BYTES;
+    const device uchar* codes = kv_pages + pbase + code_off + size_t(tip) * code_bt;
+    if constexpr (KV_MODE == 3) {
+      v_raw[i] = *reinterpret_cast<const device uint4*>(codes + ch_grp * 16u);
+    } else if constexpr (KV_MODE == 0 || KV_MODE == 1 || KV_MODE == 4) {
+      const uint2 packed = *reinterpret_cast<const device uint2*>(codes + ch_grp * 8u);
+      v_raw[i] = uint4(packed.x, packed.y, 0u, 0u);
+    } else {
+      v_raw[i] = uint4(0u);
+    }
+  }
+}
+
 // Helper: stage 16-element chunks of a BK=32 paged K or V tile into threadgroup half tile [BK, HEAD_DIM+8].
+// When IS_VALUE && KV_MODE != 2, consumes preloaded `v_raw` words instead of issuing DRAM loads.
 template <uint HEAD_DIM, uint KV_MODE, bool IS_VALUE>
 METAL_FUNC void stage_paged_tile(
     const device uchar* kv_pages,
@@ -437,24 +482,25 @@ METAL_FUNC void stage_paged_tile(
     const constant uzu::kv_page_layout::UnifiedPageMeta& meta,
     bool has_bf16_sinks,
     const threadgroup uint* chunk_toks,
-    const threadgroup uint* chunk_tips,
-    const threadgroup uint* chunk_pages,
+    const threadgroup uint* chunk_page_tip,
     const threadgroup float* chunk_v_scales,
     const threadgroup float* chunk_v_zeros,
+    const thread uint4 (&v_raw)[HEAD_DIM / 128u],
     threadgroup half* kv_tile,
     uint tid
 ) {
-  constexpr uint BK = 32u;
   constexpr uint ROW_STRIDE = HEAD_DIM + 8u;
   constexpr uint CHUNKS_PER_ROW = HEAD_DIM / 16u;
-  constexpr uint TOTAL_CHUNKS = BK * CHUNKS_PER_ROW; // 256 (D=128) or 512 (D=256)
+  constexpr uint V_PER_THREAD = HEAD_DIM / 128u;
   const size_t head_page_base = size_t(kv_head) * size_t(meta.max_pages_per_head);
   const size_t code_off = IS_VALUE ? size_t(meta.v_code_off) : size_t(meta.k_code_off);
   const size_t scale_off = IS_VALUE ? size_t(meta.v_scale_off) : size_t(meta.k_scale_off);
   const size_t code_bt = IS_VALUE ? size_t(meta.v_code_bytes_tok) : size_t(meta.k_code_bytes_tok);
   const size_t scale_bt = IS_VALUE ? size_t(meta.v_scale_bytes_tok) : size_t(meta.k_scale_bytes_tok);
 
-  for (uint c = tid; c < TOTAL_CHUNKS; c += 256u) {
+  METAL_PRAGMA_UNROLL
+  for (uint i = 0; i < V_PER_THREAD; ++i) {
+    const uint c = tid + i * 256u;
     const uint k_in_blk = c / CHUNKS_PER_ROW;
     const uint ch_grp = c % CHUNKS_PER_ROW;
     const uint ch = ch_grp * 16u;
@@ -480,14 +526,16 @@ METAL_FUNC void stage_paged_tile(
       continue;
     }
 
-    const size_t pbase = (head_page_base + size_t(chunk_pages[k_in_blk])) * PAGE_BYTES;
-    const size_t tip = size_t(chunk_tips[k_in_blk]);
-    const device uchar* codes = kv_pages + pbase + code_off + tip * code_bt;
+    const uint pt = chunk_page_tip[k_in_blk];
+    const uint page = pt >> 16u;
+    const uint tip = pt & 0xFFFFu;
+    const size_t pbase = (head_page_base + size_t(page)) * PAGE_BYTES;
+    const device uchar* codes = kv_pages + pbase + code_off + size_t(tip) * code_bt;
 
     if constexpr (KV_MODE == 0 || KV_MODE == 4) {
-      const uchar s_byte = kv_pages[pbase + scale_off + tip * scale_bt + ch_grp];
+      const uchar s_byte = kv_pages[pbase + scale_off + size_t(tip) * scale_bt + ch_grp];
       const half s_h = uzu::e4m3_to_half(s_byte);
-      const uint2 packed = *reinterpret_cast<const device uint2*>(codes + ch_grp * 8u);
+      const uint2 packed = IS_VALUE ? v_raw[i].xy : *reinterpret_cast<const device uint2*>(codes + ch_grp * 8u);
       const uint w0 = packed.x;
       const uint w1 = packed.y;
       dst4[0] = half4(
@@ -515,7 +563,7 @@ METAL_FUNC void stage_paged_tile(
           uzu::fp4_to_half(uchar((w1 >> 28u) & 0xFu)) * s_h
       );
     } else if constexpr (!IS_VALUE || KV_MODE == 3) {
-      const uint4 raw = *reinterpret_cast<const device uint4*>(codes + ch);
+      const uint4 raw = IS_VALUE ? v_raw[i] : *reinterpret_cast<const device uint4*>(codes + ch);
       if constexpr (IS_VALUE) {
         const float s = chunk_v_scales[k_in_blk];
         METAL_PRAGMA_UNROLL
@@ -531,7 +579,7 @@ METAL_FUNC void stage_paged_tile(
     } else if constexpr (KV_MODE == 1) {
       const float s = chunk_v_scales[k_in_blk];
       const float z = chunk_v_zeros[k_in_blk];
-      const uint2 packed = *reinterpret_cast<const device uint2*>(codes + ch_grp * 8u);
+      const uint2 packed = v_raw[i].xy;
       const uint w0 = packed.x;
       const uint w1 = packed.y;
       dst4[0] = half4(
@@ -1098,72 +1146,102 @@ KERNEL(PagedAttentionDecodeV2)(
   const size_t head_page_base = size_t(kv_head) * size_t(meta.max_pages_per_head);
   const uint tpp = meta.tokens_per_page;
 
-  const auto attend_one_key = [&](
+  const auto attend_tile = [&](
       const device uchar* k_codes_base,
       const device uchar* v_codes_base,
       const device uchar* k_scales_base,
       const device uchar* v_scales_base,
-      uint abs_tok,
-      uint tip,
-      bool apply_suffix_mask,
-      uint key_trie_start,
-      uint key_trie_end
+      uint abs_base,
+      uint tip_base,
+      uint n_keys,
+      bool apply_suffix_mask
   ) {
-    float k_vals[ELEMS];
-    float k_scale;
-    load_k_vec_sg<HEAD_DIM, KV_MODE, ELEMS>(
-        k_codes_base, k_scales_base, bf16_sinks, kv_head, abs_tok, tip, meta, has_bf16_sinks, ch, k_vals, k_scale
-    );
-
-    float prob[Q_PER_SG];
-    float max_p = 0.0f;
+    // Store one key's score per lane (32 lanes == TILE_KEYS=32, zero TG SRAM, zero barriers!).
+    float s_tile[Q_PER_SG];
     METAL_PRAGMA_UNROLL
     for (uint r = 0; r < Q_PER_SG; ++r) {
-      float dot_val = 0.0f;
-      if (active_r[r]) {
-        METAL_PRAGMA_UNROLL
-        for (uint e = 0; e < ELEMS; ++e) {
-          dot_val = fma(float(q_reg[r][e]), k_vals[e], dot_val);
+      s_tile[r] = -INFINITY;
+    }
+
+    for (uint j = 0; j < n_keys; ++j) {
+      const uint abs_tok = abs_base + j;
+      uint key_trie_start = 0u;
+      uint key_trie_end = 0u;
+      if (apply_suffix_mask && is_trie) {
+        const uzu::trie::TrieNode node = trie[abs_tok - prefix_length];
+        key_trie_start = node.trie_start;
+        key_trie_end = node.trie_end;
+      }
+
+      float k_vals[ELEMS];
+      float k_scale;
+      load_k_vec_sg<HEAD_DIM, KV_MODE, ELEMS>(
+          k_codes_base, k_scales_base, bf16_sinks, kv_head, abs_tok, tip_base + j, meta, has_bf16_sinks, ch, k_vals,
+          k_scale
+      );
+
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < Q_PER_SG; ++r) {
+        float dot_val = 0.0f;
+        if (active_r[r]) {
+          METAL_PRAGMA_UNROLL
+          for (uint e = 0; e < ELEMS; ++e) {
+            dot_val = fma(float(q_reg[r][e]), k_vals[e], dot_val);
+          }
+        }
+        const float s_raw = simd_sum(dot_val) * k_scale;
+        if (lane == j) {
+          bool vis = active_r[r];
+          if (vis && apply_suffix_mask) {
+            if (is_trie) {
+              vis = (key_trie_start != 0xFFFFFFFFu) && (q_tok_r[r] >= key_trie_start) && (q_tok_r[r] <= key_trie_end);
+            } else if (is_causal) {
+              vis = (abs_tok - prefix_length) <= q_tok_r[r];
+            }
+          }
+          s_tile[r] = vis ? s_raw : -INFINITY;
         }
       }
-      const float s_raw = simd_sum(dot_val);
-      bool vis = active_r[r];
-      if (vis && apply_suffix_mask) {
-        if (is_trie) {
-          vis = (key_trie_start != 0xFFFFFFFFu) && (q_tok_r[r] >= key_trie_start) && (q_tok_r[r] <= key_trie_end);
-        } else if (is_causal) {
-          vis = (abs_tok - prefix_length) <= q_tok_r[r];
-        }
-      }
-      if (vis) {
-        const float score = s_raw * k_scale;
-        const float next_max = max(m_r[r], score);
-        const float corr = l_r[r] > 0.0f ? fast::exp2(m_r[r] - next_max) : 0.0f;
-        const float p = fast::exp2(score - next_max);
-        if (l_r[r] > 0.0f) {
+    }
+
+    // One tile_max, one exp2, and one o_reg rescale per TILE_KEYS=32 keys (32x less overhead!).
+    float p_tile[Q_PER_SG];
+    float max_p_lane = 0.0f;
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < Q_PER_SG; ++r) {
+      const float tile_max = simd_max(s_tile[r]);
+      if (isfinite(tile_max)) {
+        const float next_max = max(m_r[r], tile_max);
+        if (l_r[r] > 0.0f && next_max > m_r[r]) {
+          const float corr = fast::exp2(m_r[r] - next_max);
           METAL_PRAGMA_UNROLL
           for (uint e = 0; e < ELEMS; ++e) {
             o_reg[r][e] *= corr;
           }
           l_r[r] *= corr;
         }
+        const float p_lane = (s_tile[r] > -INFINITY) ? fast::exp2(s_tile[r] - next_max) : 0.0f;
+        l_r[r] += simd_sum(p_lane);
         m_r[r] = next_max;
-        l_r[r] += p;
-        prob[r] = p;
-        max_p = max(max_p, p);
+        p_tile[r] = p_lane;
+        max_p_lane = max(max_p_lane, p_lane);
       } else {
-        prob[r] = 0.0f;
+        p_tile[r] = 0.0f;
       }
     }
 
-    if (max_p >= SPARSE_V_EPS) {
+    // Visit ONLY keys whose max probability across Q rows >= SPARSE_V_EPS (skips 97%+ of V loads at 64K!).
+    uint active_mask = static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot(max_p_lane >= SPARSE_V_EPS)));
+    while (active_mask != 0u) {
+      const uint j = ctz(active_mask);
+      active_mask &= active_mask - 1u;
       float v_vals[ELEMS];
       load_v_vec_sg<HEAD_DIM, KV_MODE, ELEMS>(
-          v_codes_base, v_scales_base, bf16_sinks, kv_head, abs_tok, tip, meta, has_bf16_sinks, ch, v_vals
+          v_codes_base, v_scales_base, bf16_sinks, kv_head, abs_base + j, tip_base + j, meta, has_bf16_sinks, ch, v_vals
       );
       METAL_PRAGMA_UNROLL
       for (uint r = 0; r < Q_PER_SG; ++r) {
-        const float pr = prob[r];
+        const float pr = simd_shuffle(p_tile[r], ushort(j));
         if (pr >= SPARSE_V_EPS) {
           METAL_PRAGMA_UNROLL
           for (uint e = 0; e < ELEMS; ++e) {
@@ -1197,10 +1275,7 @@ KERNEL(PagedAttentionDecodeV2)(
         const device uchar* vc = kv_pages + pbase + size_t(meta.v_code_off);
         const device uchar* ks = kv_pages + pbase + size_t(meta.k_scale_off);
         const device uchar* vs = kv_pages + pbase + size_t(meta.v_scale_off);
-        METAL_PRAGMA_UNROLL
-        for (uint j = 0; j < 4u; ++j) {
-          attend_one_key(kc, vc, ks, vs, base_tok + j, tip_base + j, false, 0u, 0u);
-        }
+        attend_tile(kc, vc, ks, vs, base_tok, tip_base, QSA_BLOCK_TOKENS, false);
       }
 
       if (split_idx == 0u) {
@@ -1213,9 +1288,7 @@ KERNEL(PagedAttentionDecodeV2)(
           const device uchar* vc = kv_pages + pbase + size_t(meta.v_code_off);
           const device uchar* ks = kv_pages + pbase + size_t(meta.k_scale_off);
           const device uchar* vs = kv_pages + pbase + size_t(meta.v_scale_off);
-          for (uint k = tail_start; k < prefix_length; ++k) {
-            attend_one_key(kc, vc, ks, vs, k, tip_base + (k - tail_start), false, 0u, 0u);
-          }
+          attend_tile(kc, vc, ks, vs, tail_start, tip_base, prefix_length - tail_start, false);
         }
       }
     } else {
@@ -1233,8 +1306,11 @@ KERNEL(PagedAttentionDecodeV2)(
           const device uchar* ks = kv_pages + pbase + size_t(meta.k_scale_off);
           const device uchar* vs = kv_pages + pbase + size_t(meta.v_scale_off);
           const uint end_tip = min(tpp, tip + (k_end - k));
-          for (; tip < end_tip; ++tip, ++k) {
-            attend_one_key(kc, vc, ks, vs, k, tip, false, 0u, 0u);
+          while (tip < end_tip) {
+            const uint n_keys = min(32u, end_tip - tip);
+            attend_tile(kc, vc, ks, vs, k, tip, n_keys, false);
+            tip += n_keys;
+            k += n_keys;
           }
           ++page;
           tip = 0u;
@@ -1256,15 +1332,11 @@ KERNEL(PagedAttentionDecodeV2)(
         const device uchar* ks = kv_pages + pbase + size_t(meta.k_scale_off);
         const device uchar* vs = kv_pages + pbase + size_t(meta.v_scale_off);
         const uint end_tip = min(tpp, tip + (s_end - k));
-        for (; tip < end_tip; ++tip, ++k) {
-          uint ts = 0u;
-          uint te = 0u;
-          if (is_trie) {
-            const uzu::trie::TrieNode node = trie[k - prefix_length];
-            ts = node.trie_start;
-            te = node.trie_end;
-          }
-          attend_one_key(kc, vc, ks, vs, k, tip, true, ts, te);
+        while (tip < end_tip) {
+          const uint n_keys = min(32u, end_tip - tip);
+          attend_tile(kc, vc, ks, vs, k, tip, n_keys, true);
+          tip += n_keys;
+          k += n_keys;
         }
         ++page;
         tip = 0u;
@@ -1407,12 +1479,11 @@ KERNEL(PagedAttentionPrefillV2)(
     threadgroup half kv_tile[(HEAD_DIM == 256 ? 8448 : 8192)],
     threadgroup float exchange[(HEAD_DIM == 256 ? 2048 : 1)],
     threadgroup float2 tile_stats[64],
-    threadgroup uint chunk_toks[32],
-    threadgroup uint chunk_tips[32],
-    threadgroup uint chunk_pages[32],
-    threadgroup float chunk_k_scales[32],
-    threadgroup float chunk_v_scales[32],
-    threadgroup float chunk_v_zeros[32],
+    threadgroup uint chunk_toks[128],
+    threadgroup uint chunk_page_tip[128],
+    threadgroup float chunk_k_scales[128],
+    threadgroup float chunk_v_scales[128],
+    threadgroup float chunk_v_zeros[128],
     const uint32_t kv_head GROUPS(num_kv_heads),
     const uint32_t q_tile GROUPS(q_tiles_per_kv),
     const uint32_t split_idx GROUPS(num_splits),
@@ -1489,52 +1560,64 @@ KERNEL(PagedAttentionPrefillV2)(
   float denominator = 0.0f;
   threadgroup float* score_slot = exchange + sg_id * (8u * BK);
 
+  constexpr uint CHUNK_KEYS = 128u;
+  constexpr uint CHUNK_BLOCKS = CHUNK_KEYS / BK;
   for (uint block = b_start; block < b_end; ++block) {
     const uint key_base = block * BK;
-    if (tid < BK) {
+    const uint chunk_off = ((block - b_start) % CHUNK_BLOCKS) * BK;
+    if (chunk_off == 0u && tid < CHUNK_KEYS) {
       const uint abs_tok = key_base + tid;
       if (abs_tok < k_len_total) {
         const uint page = abs_tok / tpp;
         const uint tip = abs_tok % tpp;
         const size_t pbase = (head_page_base + size_t(page)) * PAGE_BYTES;
         chunk_toks[tid] = abs_tok;
-        chunk_pages[tid] = page;
-        chunk_tips[tid] = tip;
+        chunk_page_tip[tid] = (page << 16u) | tip;
         if constexpr (KV_MODE == 0 || KV_MODE == 4) {
           chunk_k_scales[tid] = 1.0f;
           chunk_v_scales[tid] = 1.0f;
           chunk_v_zeros[tid] = 0.0f;
+        } else if (has_bf16_sinks && abs_tok < BF16_SINK_COUNT) {
+          chunk_k_scales[tid] = 1.0f;
+          chunk_v_scales[tid] = 1.0f;
+          chunk_v_zeros[tid] = 0.0f;
         } else {
-          if (has_bf16_sinks && abs_tok < BF16_SINK_COUNT) {
-            chunk_k_scales[tid] = 1.0f;
-            chunk_v_scales[tid] = 1.0f;
-            chunk_v_zeros[tid] = 0.0f;
-          } else {
-            chunk_k_scales[tid] = float(*reinterpret_cast<const device bfloat*>(
-                kv_pages + pbase + size_t(meta.k_scale_off) + size_t(tip) * size_t(meta.k_scale_bytes_tok)
-            ));
-            const device bfloat* vp = reinterpret_cast<const device bfloat*>(
-                kv_pages + pbase + size_t(meta.v_scale_off) + size_t(tip) * size_t(meta.v_scale_bytes_tok)
-            );
-            chunk_v_scales[tid] = float(vp[0]);
-            chunk_v_zeros[tid] = (KV_MODE == 3) ? 0.0f : float(vp[1]);
-          }
+          chunk_k_scales[tid] = float(*reinterpret_cast<const device bfloat*>(
+              kv_pages + pbase + size_t(meta.k_scale_off) + size_t(tip) * size_t(meta.k_scale_bytes_tok)
+          ));
+          const device bfloat* vp = reinterpret_cast<const device bfloat*>(
+              kv_pages + pbase + size_t(meta.v_scale_off) + size_t(tip) * size_t(meta.v_scale_bytes_tok)
+          );
+          chunk_v_scales[tid] = float(vp[0]);
+          chunk_v_zeros[tid] = (KV_MODE == 3) ? 0.0f : float(vp[1]);
         }
       } else {
         chunk_toks[tid] = 0xFFFFFFFFu;
+        chunk_page_tip[tid] = 0u;
         chunk_k_scales[tid] = 0.0f;
         chunk_v_scales[tid] = 0.0f;
         chunk_v_zeros[tid] = 0.0f;
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (chunk_off == 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
+    uint4 v_raw[HEAD_DIM / 128u];
     // Stage K tile [BK, HEAD_DIM+8] in half.
     stage_paged_tile<HEAD_DIM, KV_MODE, false>(
         kv_pages, bf16_sinks, kv_head, meta, has_bf16_sinks,
-        chunk_toks, chunk_tips, chunk_pages, chunk_v_scales, chunk_v_zeros, kv_tile, tid
+        chunk_toks + chunk_off, chunk_page_tip + chunk_off,
+        chunk_v_scales + chunk_off, chunk_v_zeros + chunk_off, v_raw, kv_tile, tid
     );
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Overlap V DRAM loads behind Q@K^T MMA (mirrors matrix_simd.h).
+    if constexpr (KV_MODE != 2) {
+      preload_paged_v_chunks<HEAD_DIM, KV_MODE>(
+          kv_pages, kv_head, meta, has_bf16_sinks, chunk_toks + chunk_off, chunk_page_tip + chunk_off, tid, v_raw
+      );
+    }
 
     Scores scores;
     scores.clear();
@@ -1559,15 +1642,16 @@ KERNEL(PagedAttentionPrefillV2)(
       scores.for_each_lane([&](ushort, ushort, thread float& score, thread float& value) { score += value; }, partial);
     }
 
-    // Stage V tile [BK, HEAD_DIM+8] in half (overwrites K tile after all simdgroups finish Q@K^T).
+    // Write preloaded V tile into kv_tile while softmax computes below (overlapped before barrier).
     stage_paged_tile<HEAD_DIM, KV_MODE, true>(
         kv_pages, bf16_sinks, kv_head, meta, has_bf16_sinks,
-        chunk_toks, chunk_tips, chunk_pages, chunk_v_scales, chunk_v_zeros, kv_tile, tid
+        chunk_toks + chunk_off, chunk_page_tip + chunk_off,
+        chunk_v_scales + chunk_off, chunk_v_zeros + chunk_off, v_raw, kv_tile, tid
     );
 
     if constexpr (KV_MODE != 0 && KV_MODE != 4) {
       scores.map_coords(lane, [&](short, short col, float score) {
-        return score * chunk_k_scales[col];
+        return score * chunk_k_scales[chunk_off + col];
       });
     }
 
@@ -1576,7 +1660,7 @@ KERNEL(PagedAttentionPrefillV2)(
       scores.for_each_lane([&](ushort, ushort lane_col, thread float& score) {
         const uint col = lane_col / Ops::THREAD_ELEMENT_COLS * Ops::FRAGMENT_COLS + uint(position.x) +
                          lane_col % Ops::THREAD_ELEMENT_COLS;
-        const uint abs_tok = chunk_toks[col];
+        const uint abs_tok = chunk_toks[chunk_off + col];
         bool vis = row_active && (abs_tok != 0xFFFFFFFFu);
         if (vis && abs_tok >= prefix_length) {
           if (is_trie) {

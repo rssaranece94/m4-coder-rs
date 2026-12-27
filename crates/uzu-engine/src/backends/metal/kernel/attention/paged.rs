@@ -665,7 +665,11 @@ impl PagedAttentionMetal {
         effective_kv_len: u32,
         is_sparse_qsa: bool,
     ) -> u32 {
-        const MAX_SPLITS: u32 = 64;
+        let max_splits = if !is_sparse_qsa && effective_kv_len >= 16_384 {
+            128u32
+        } else {
+            64u32
+        };
         const TARGET_TG_PER_CORE: u32 = 4;
 
         let cores = gpu_core_count.max(1);
@@ -682,12 +686,17 @@ impl PagedAttentionMetal {
         };
         let base_tgs = num_kv_heads.saturating_mul(q_tiles_per_kv).max(1);
         let min_keys_per_split = if is_sparse_qsa { 32u32 } else { 64u32 };
-        let key_cap = effective_kv_len.max(1).div_ceil(min_keys_per_split).clamp(1, MAX_SPLITS);
+        let key_cap = effective_kv_len.max(1).div_ceil(min_keys_per_split).clamp(1, max_splits);
 
         if effective_kv_len <= min_keys_per_split || base_tgs >= cores.saturating_mul(TARGET_TG_PER_CORE) {
             return 1;
         }
-        let fill = cores.saturating_mul(TARGET_TG_PER_CORE).div_ceil(base_tgs).clamp(1, MAX_SPLITS);
+        // Saturate 20 M4 Pro cores on long dense decode (mirroring policy.rs simd_decode_splits).
+        if !is_sparse_qsa && effective_kv_len >= 16_384 {
+            let target_tgs = cores.saturating_mul(TARGET_TG_PER_CORE).saturating_mul(2);
+            return target_tgs.div_ceil(base_tgs).min(key_cap).clamp(1, max_splits);
+        }
+        let fill = cores.saturating_mul(TARGET_TG_PER_CORE).div_ceil(base_tgs).clamp(1, max_splits);
         fill.min(key_cap).max(1)
     }
 
