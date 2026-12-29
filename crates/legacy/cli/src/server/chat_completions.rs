@@ -51,7 +51,7 @@ use crate::{
         },
         content_part::{OaiContentPart, deserialize_message_content},
         error::{OaiError, OaiErrorResponse, strip_backend_prefixes},
-        request_info::{CacheBypass, RequestInfo},
+        request_info::{CacheBypass, RequestInfo, ToolFilterBypass},
         request_log::RequestLog,
         tool_recovery::{ToolRecovery, candidate_texts, hold_boundary},
     },
@@ -2269,6 +2269,7 @@ pub async fn handle_chat_completions(
     request_info: &RequestInfo,
     content_type: &ContentType,
     cache_bypass: CacheBypass,
+    tool_filter_bypass: ToolFilterBypass,
 ) -> ChatCompletionResult {
     let max_body_mb = chat.options.max_body_mb;
     let body = match body.open(ByteUnit::Mebibyte(max_body_mb)).into_string().await {
@@ -2367,16 +2368,20 @@ pub async fn handle_chat_completions(
     let is_stream = request.stream.unwrap_or(false);
     let arbiter = chat.arbiter.clone();
     if !route.is_sidecar {
-        let filtered = maybe_filter_tool_outputs(
-            &mut request.messages,
-            chat.sidecar.as_ref(),
-            arbiter.as_ref(),
-            &chat.tool_filter_cache,
-            chat.compactor,
-        )
-        .await;
-        if filtered > 0 {
-            tracing::info!(filtered_tool_outputs = filtered, "compressed oversized tool outputs");
+        if tool_filter_bypass.0 {
+            tracing::info!("tool-output sidecar filter bypassed for this request (X-M4-Tool-Filter: off)");
+        } else {
+            let filtered = maybe_filter_tool_outputs(
+                &mut request.messages,
+                chat.sidecar.as_ref(),
+                arbiter.as_ref(),
+                &chat.tool_filter_cache,
+                chat.compactor,
+            )
+            .await;
+            if filtered > 0 {
+                tracing::info!(filtered_tool_outputs = filtered, "compressed oversized tool outputs");
+            }
         }
         match maybe_compact_episodes(
             &mut request.messages,
