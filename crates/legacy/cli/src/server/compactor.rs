@@ -89,10 +89,21 @@ pub struct CompactorConfig {
     pub sidecar_routing: SidecarRoutingMode,
 }
 
+/// Env var overriding [`DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS`]. `0` disables the filter.
+pub const TOOL_FILTER_THRESHOLD_ENV: &str = "M4_CODER_TOOL_FILTER_THRESHOLD";
+
+/// Parses `M4_CODER_TOOL_FILTER_THRESHOLD`: unset or invalid falls back to
+/// [`DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS`]; `0` disables tool-output filtering.
+pub fn parse_tool_filter_threshold(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS)
+}
+
 impl Default for CompactorConfig {
     fn default() -> Self {
+        let raw = std::env::var(TOOL_FILTER_THRESHOLD_ENV).ok();
         Self {
-            tool_filter_threshold_tokens: DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS,
+            tool_filter_threshold_tokens: parse_tool_filter_threshold(raw.as_deref()),
             compaction_token_threshold: DEFAULT_COMPACTION_TOKEN_THRESHOLD,
             sidecar_routing: SidecarRoutingMode::Static,
         }
@@ -307,6 +318,9 @@ pub fn should_filter_tool_text(
     text: &str,
     threshold_tokens: usize,
 ) -> bool {
+    if threshold_tokens == 0 {
+        return false;
+    }
     estimate_token_count(text) >= threshold_tokens
 }
 
@@ -1092,6 +1106,12 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(should_filter_tool_text(&big_log, DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS));
+        assert!(!should_filter_tool_text(&big_log, 0));
+        assert_eq!(parse_tool_filter_threshold(None), DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS);
+        assert_eq!(parse_tool_filter_threshold(Some("")), DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS);
+        assert_eq!(parse_tool_filter_threshold(Some("nope")), DEFAULT_TOOL_FILTER_THRESHOLD_TOKENS);
+        assert_eq!(parse_tool_filter_threshold(Some("0")), 0);
+        assert_eq!(parse_tool_filter_threshold(Some(" 5000 ")), 5000);
 
         let cache = Arc::new(Mutex::new(ToolOutputFilterCache::default()));
         let mut msgs_turn1 = vec![oai_msg("system", "sys"), oai_msg("tool", &big_log)];
