@@ -19,6 +19,8 @@
 #                                memory pressure into the red; set 1 with UZU_PLE_BACKING=mmap for cold-cache warming
 #   UZU_PLE_BACKING=pread        read PLE shards via F_NOCACHE pread instead of mmap (set mmap for old behavior)
 #   UZU_HOT_GPU_SLOTS=4          wired Tier-1 DeltaNet checkpoint slots (default 4, down from 16; saves ~0.80 GiB)
+#   M4_CODER_TOOL_FILTER_THRESHOLD=5000  lfm3-sidecar tool-output filter threshold in tokens (0 disables;
+#                                keeps router-capped 12K-char source reads verbatim for Hermes while filtering huge logs)
 #   UZU_ANE_PREFILL_MAX_TOKENS=8192  (when M4_CODER_ENABLE_ANE=1) sidecar prompts up to 8192 tokens prefill on the ANE
 #                                (engine default 4096); above 4096 the ANE->Metal K/V import has no hardware parity test
 #   UZU_KERNEL_CHECK=race        load-time bit check and race of the new kernels (ADR-022); a failed check falls back to
@@ -98,8 +100,9 @@ if [[ "${M4_CODER_ENGINE_FLAGS:-1}" != "0" ]]; then
   export UZU_PLE_PREWARM="${UZU_PLE_PREWARM:-0}"
   export UZU_PLE_BACKING="${UZU_PLE_BACKING:-pread}"
   export UZU_HOT_GPU_SLOTS="${UZU_HOT_GPU_SLOTS:-4}"
+  export M4_CODER_TOOL_FILTER_THRESHOLD="${M4_CODER_TOOL_FILTER_THRESHOLD:-5000}"
   engine_flags+=(UZU_LOOKUP_DEEP_VERIFY UZU_LOOKUP_DEEP_ADAPTIVE UZU_SCREENED_HEAD UZU_KERNEL_CHECK \
-    UZU_PLE_PREWARM UZU_PLE_BACKING UZU_HOT_GPU_SLOTS)
+    UZU_PLE_PREWARM UZU_PLE_BACKING UZU_HOT_GPU_SLOTS M4_CODER_TOOL_FILTER_THRESHOLD)
   if [[ "$enable_ane" == "1" ]]; then
     export UZU_ANE_PREFILL_MAX_TOKENS="${UZU_ANE_PREFILL_MAX_TOKENS:-8192}"
     engine_flags+=(UZU_ANE_PREFILL_MAX_TOKENS)
