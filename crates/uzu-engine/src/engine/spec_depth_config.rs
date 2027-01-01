@@ -1,33 +1,87 @@
 //! Process-wide switch for adaptive speculative draft depth (`speculators::depth_controller`).
 //!
 //! When on and a DFlash speculator is loaded, each decode pass picks between plain decode and the configured
-//! DFlash tree at reduced or full budget, by expected tokens per second. OFF by default: with it off the decode
-//! path is exactly the fixed-shape path. Pattern follows [`super::prompt_lookup_config`]: a pure parser, a
-//! process-wide atomic seeded lazily from the environment, and an explicit setter that wins over the environment.
+//! DFlash tree at reduced or full budget, by expected tokens per second.
+//!
+//! On non-MXU GPUs (`!supports_mxu`, Apple M1-M4 ~25 FLOPs/byte ridge), depth control defaults ON and the top
+//! speculative arm is capped at `UZU_M4_SPEC_MAX_TOKENS` (default `8`; `0` = uncapped) unless
+//! `UZU_SPEC_DEPTH_CONTROL=0` is explicitly set. On MXU GPUs (`supports_mxu == true`), it stays OFF by default.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// `1`/`true` (case-insensitive) enables, `0`/`false`/unset disables.
+/// `1`/`true` (case-insensitive) enables, `0`/`false` disables. Default: ON on `!supports_mxu`, OFF on MXU.
 pub const SPEC_DEPTH_CONTROL_ENV: &str = "UZU_SPEC_DEPTH_CONTROL";
 
-/// Pure parser over the raw environment value (`None` = unset). Unset/blank is off silently; an invalid value is
-/// off with one warning.
-pub fn parse_spec_depth_control(raw: Option<&str>) -> (bool, Vec<String>) {
+/// Maximum verification token budget for the top speculative arm on `!supports_mxu` GPUs.
+/// `0` disables the cap (uses the speculator's configured full `tree_budget`). Default: `8`.
+pub const M4_SPEC_MAX_TOKENS_ENV: &str = "UZU_M4_SPEC_MAX_TOKENS";
+pub const DEFAULT_M4_SPEC_MAX_TOKENS: u32 = 8;
+
+/// Pure parser over the raw `UZU_SPEC_DEPTH_CONTROL` value with explicit MXU capability.
+/// Unset/blank defaults to `!supports_mxu`; invalid values fall back to the default with one warning.
+pub fn parse_spec_depth_control_for(
+    raw: Option<&str>,
+    supports_mxu: bool,
+) -> (bool, Vec<String>) {
+    let default = !supports_mxu;
     let mut warnings = Vec::new();
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (false, warnings);
+        return (default, warnings);
     };
     let enabled = if raw == "1" || raw.eq_ignore_ascii_case("true") {
         true
-    } else {
-        if !(raw == "0" || raw.eq_ignore_ascii_case("false")) {
-            warnings.push(format!(
-                "[spec-depth] ignoring invalid {SPEC_DEPTH_CONTROL_ENV}={raw:?} (expected 1|true|0|false); disabled"
-            ));
-        }
+    } else if raw == "0" || raw.eq_ignore_ascii_case("false") {
         false
+    } else {
+        warnings.push(format!(
+            "[spec-depth] ignoring invalid {SPEC_DEPTH_CONTROL_ENV}={raw:?} (expected 1|true|0|false); using {default}"
+        ));
+        default
     };
     (enabled, warnings)
+}
+
+/// Pure parser preserving the historical MXU (`supports_mxu = true`, default OFF) contract.
+pub fn parse_spec_depth_control(raw: Option<&str>) -> (bool, Vec<String>) {
+    parse_spec_depth_control_for(raw, true)
+}
+
+/// Pure parser for `UZU_M4_SPEC_MAX_TOKENS`.
+/// Returns `Some(cap)` to bound the top speculative arm, or `None` when uncapped (`0` or MXU default).
+pub fn parse_m4_spec_max_tokens(
+    raw: Option<&str>,
+    supports_mxu: bool,
+) -> (Option<u32>, Vec<String>) {
+    let default = (!supports_mxu).then_some(DEFAULT_M4_SPEC_MAX_TOKENS);
+    let mut warnings = Vec::new();
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (default, warnings);
+    };
+    match raw.parse::<u32>() {
+        Ok(0) => (None, warnings),
+        Ok(v) => (Some(v), warnings),
+        Err(_) => {
+            warnings.push(format!(
+                "[spec-depth] ignoring invalid {M4_SPEC_MAX_TOKENS_ENV}={raw:?} (expected non-negative u32; 0=uncapped); using {default:?}"
+            ));
+            (default, warnings)
+        },
+    }
+}
+
+/// Effective verification token cap for `!supports_mxu` GPUs (read from `UZU_M4_SPEC_MAX_TOKENS`).
+pub fn m4_spec_max_tokens_for(supports_mxu: bool) -> Option<u32> {
+    let raw = std::env::var(M4_SPEC_MAX_TOKENS_ENV).ok();
+    let (cap, warnings) = parse_m4_spec_max_tokens(raw.as_deref(), supports_mxu);
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if !warnings.is_empty() {
+        WARNED.call_once(|| {
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+        });
+    }
+    cap
 }
 
 // 0 = unset, 1 = off, 2 = on.
@@ -48,20 +102,26 @@ pub fn set_spec_depth_control(enabled: bool) {
     );
 }
 
-/// Effective switch. Until [`set_spec_depth_control`] is called it is read once from `UZU_SPEC_DEPTH_CONTROL`.
-pub fn spec_depth_control_enabled() -> bool {
+/// Effective switch for a backend with the given `supports_mxu` capability.
+/// Explicit `set_spec_depth_control` or `UZU_SPEC_DEPTH_CONTROL` always wins; unset defaults to `!supports_mxu`.
+pub fn spec_depth_control_enabled_for(supports_mxu: bool) -> bool {
     match STATE.load(Ordering::SeqCst) {
         ON => return true,
         OFF => return false,
         _ => {},
     }
-    let (enabled, warnings) = parse_spec_depth_control(std::env::var(SPEC_DEPTH_CONTROL_ENV).ok().as_deref());
+    let raw = std::env::var(SPEC_DEPTH_CONTROL_ENV).ok();
+    let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (enabled, warnings) = parse_spec_depth_control_for(trimmed, supports_mxu);
+    if trimmed.is_none() {
+        return enabled;
+    }
     let wanted = if enabled {
         ON
     } else {
         OFF
     };
-    // Only the first initialiser prints the warnings; an explicit setter always wins.
+    // Only the first explicit initialiser prints warnings; an explicit setter always wins.
     match STATE.compare_exchange(UNSET, wanted, Ordering::SeqCst, Ordering::SeqCst) {
         Ok(_) => {
             for warning in warnings {
@@ -73,10 +133,15 @@ pub fn spec_depth_control_enabled() -> bool {
     }
 }
 
+/// Effective switch using the historical MXU default (OFF when unset).
+pub fn spec_depth_control_enabled() -> bool {
+    spec_depth_control_enabled_for(true)
+}
+
 /// One-line description for startup logs.
 pub fn describe_spec_depth_control() -> String {
     format!(
-        "speculative depth control: {} ({SPEC_DEPTH_CONTROL_ENV})",
+        "speculative depth control: {} ({SPEC_DEPTH_CONTROL_ENV}; non-MXU default=on, {M4_SPEC_MAX_TOKENS_ENV}={DEFAULT_M4_SPEC_MAX_TOKENS})",
         if spec_depth_control_enabled() {
             "on"
         } else {

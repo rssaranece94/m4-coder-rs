@@ -1,7 +1,8 @@
 use uzu_engine_macros::uzu_test;
 
 use super::{
-    describe_spec_depth_control, parse_spec_depth_control, set_spec_depth_control, spec_depth_control_enabled,
+    DEFAULT_M4_SPEC_MAX_TOKENS, describe_spec_depth_control, parse_m4_spec_max_tokens, parse_spec_depth_control,
+    parse_spec_depth_control_for, set_spec_depth_control, spec_depth_control_enabled,
 };
 
 #[uzu_test]
@@ -10,6 +11,33 @@ fn parser_defaults_off_and_silent() {
         let (enabled, warnings) = parse_spec_depth_control(raw);
         assert!(!enabled && warnings.is_empty(), "{raw:?}");
     }
+}
+
+#[uzu_test]
+fn non_mxu_defaults_on_and_explicit_zero_disables() {
+    for raw in [None, Some(""), Some("  ")] {
+        let (enabled, warnings) = parse_spec_depth_control_for(raw, false);
+        assert!(enabled && warnings.is_empty(), "{raw:?}");
+    }
+    let (enabled, warnings) = parse_spec_depth_control_for(Some("0"), false);
+    assert!(!enabled && warnings.is_empty());
+    let (enabled, warnings) = parse_spec_depth_control_for(Some("false"), false);
+    assert!(!enabled && warnings.is_empty());
+    let (enabled, warnings) = parse_spec_depth_control_for(Some("1"), true);
+    assert!(enabled && warnings.is_empty());
+}
+
+#[uzu_test]
+fn m4_spec_max_tokens_defaults_and_overrides() {
+    assert_eq!(parse_m4_spec_max_tokens(None, false), (Some(DEFAULT_M4_SPEC_MAX_TOKENS), vec![]));
+    assert_eq!(parse_m4_spec_max_tokens(None, true), (None, vec![]));
+    assert_eq!(parse_m4_spec_max_tokens(Some("0"), false), (None, vec![]));
+    assert_eq!(parse_m4_spec_max_tokens(Some("12"), false), (Some(12), vec![]));
+    assert_eq!(parse_m4_spec_max_tokens(Some("6"), true), (Some(6), vec![]));
+    let (cap, warnings) = parse_m4_spec_max_tokens(Some("bad"), false);
+    assert_eq!(cap, Some(DEFAULT_M4_SPEC_MAX_TOKENS));
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("UZU_M4_SPEC_MAX_TOKENS"));
 }
 
 #[uzu_test]
