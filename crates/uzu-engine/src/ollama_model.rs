@@ -2144,7 +2144,7 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         eprintln!("[ane] --enable-ane-lfm3 requested without `ane` feature enabled on macOS; falling back to Metal");
     }
 
-    Ok(LanguageModel::from_parts(
+    let model = LanguageModel::from_parts(
         engine.clone(),
         decoder,
         speculator,
@@ -2157,7 +2157,9 @@ pub(crate) async fn load_ollama_language_model<B: Backend>(
         #[cfg(all(feature = "ane", target_os = "macos"))]
         ane_lfm3,
         memory_reservations,
-    ))
+    );
+    model.warm_pipelines();
+    Ok(model)
 }
 
 #[cfg(all(feature = "ane", target_os = "macos"))]
