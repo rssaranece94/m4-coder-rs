@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use crate::backends::{
     common::{
         Backend, BufferRef, Context, CpuBuffer, DeviceCapabilities,
-        allocator::{block::BlockAllocator, pool::PoolAllocator},
+        allocator::{block::BlockAllocator, bump::BumpAllocator, pool::PoolAllocator},
         capture_matcher::CAPTURE_MATCHER,
     },
     metal::{
@@ -56,7 +56,10 @@ pub struct MetalContext {
     pub(super) block_allocator: Arc<BlockAllocator<MetalDenseBuffer>>,
     pub(super) heaps: Arc<MetalHeaps>,
     pub(super) peak_memory_usage: Arc<AtomicUsize>,
+    pub(super) backing_buffer_allocs: AtomicUsize,
+    pub(super) residency_commits: AtomicUsize,
     pub(super) command_allocator_cache: Mutex<Vec<Retained<ProtocolObject<dyn MTL4CommandAllocator>>>>,
+    pub(super) constant_allocator_cache: Mutex<Vec<BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>>>,
     library_cache: Mutex<HashMap<usize, Retained<ProtocolObject<dyn MTLLibrary>>>>,
     pipeline_cache: Mutex<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
     pub(super) blit_copy: [OnceLock<BlitCopyMetalKernel>; 3],
@@ -68,6 +71,16 @@ pub struct MetalContext {
 impl MetalContext {
     pub(super) fn gpu_clock(&self) -> &MetalGpuClock {
         self.gpu_clock.get_or_init(|| MetalGpuClock::sample(&self.device))
+    }
+
+    #[allow(dead_code)]
+    pub fn backing_buffer_allocs(&self) -> usize {
+        self.backing_buffer_allocs.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn residency_commits(&self) -> usize {
+        self.residency_commits.load(Ordering::Relaxed)
     }
 
     fn library(
@@ -190,7 +203,10 @@ impl Context for MetalContext {
             block_allocator,
             heaps,
             peak_memory_usage,
+            backing_buffer_allocs: AtomicUsize::new(0),
+            residency_commits: AtomicUsize::new(0),
             command_allocator_cache: Mutex::new(Vec::with_capacity(32)),
+            constant_allocator_cache: Mutex::new(Vec::with_capacity(8)),
             library_cache: Mutex::new(HashMap::new()),
             pipeline_cache: Mutex::new(HashMap::new()),
             blit_copy: std::array::from_fn(|_| OnceLock::new()),

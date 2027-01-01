@@ -26,6 +26,8 @@ impl MetalDenseBuffer {
         context.residency_set.add_allocation(buffer.as_ref());
         context.residency_set.commit();
         context.residency_set.request_residency();
+        context.backing_buffer_allocs.fetch_add(1, Ordering::Relaxed);
+        context.residency_commits.fetch_add(1, Ordering::Relaxed);
 
         context.peak_memory_usage.fetch_max(context.device.current_allocated_size(), Ordering::Relaxed);
 
