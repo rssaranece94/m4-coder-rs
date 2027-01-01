@@ -573,17 +573,25 @@ impl<B: Backend> LanguageModel<B> {
                                     &greedy,
                                     &mut cb,
                                 );
-                                let _ = self.sampling.encode(
-                                    logits,
-                                    None::<&B::GlobalGpuBuffer>,
-                                    None::<&B::GlobalGpuBuffer>,
-                                    None::<&B::GlobalGpuBuffer>,
-                                    None::<&B::GlobalGpuBuffer>,
-                                    &topology,
-                                    std::range::Range::from(0..1u32),
-                                    &stochastic,
-                                    &mut cb,
+                                let seed_buf = context.create_buffer_cpu_gpu(std::mem::size_of::<u64>()).ok().and_then(
+                                    |mut buf| {
+                                        buf.copyin(&[0u64]);
+                                        buf.handoff().ok()
+                                    },
                                 );
+                                if let Some(seed_buf) = seed_buf.as_ref() {
+                                    let _ = self.sampling.encode(
+                                        logits,
+                                        Some(seed_buf),
+                                        None::<&B::GlobalGpuBuffer>,
+                                        None::<&B::GlobalGpuBuffer>,
+                                        None::<&B::GlobalGpuBuffer>,
+                                        &topology,
+                                        std::range::Range::from(0..1u32),
+                                        &stochastic,
+                                        &mut cb,
+                                    );
+                                }
                             }
                             drop(out);
                             warmed_regimes.push(batch_size);
