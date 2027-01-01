@@ -684,6 +684,7 @@ impl AttentionKernel for AttentionMetalKernel {
                 *compression_ratio,
             )
         } else {
+            // Exact Metal dispatch grid for `split_count == 1` (`matrix.metal`: `query_tiles * num_kv_heads`).
             let threadgroups =
                 tile.map_or(split_rows.div_ceil(4 * vector_queries), |tile| num_groups * (padded_rows / tile.rows));
             let useful_simdgroups =
