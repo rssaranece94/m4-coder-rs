@@ -397,9 +397,12 @@ impl<B: Backend> IndexerCache<B> {
     ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         let unpooled_count = (prefix_len % self.compression_ratio) as usize;
         let block_count = (prefix_len / self.compression_ratio) as usize;
+        let cached_block_row = ATTENTION_SUFFIX_CAPACITY as usize;
         let unpooled_key_bytes = unpooled_count * self.head_dim as usize * DataType::BF16.size_in_bytes();
         let unpooled_rope_bytes = unpooled_count * 3 * size_of::<u32>();
+        let block_code_start = cached_block_row * self.head_dim as usize;
         let block_code_bytes = block_count * self.head_dim as usize;
+        let block_scale_start = cached_block_row * DataType::BF16.size_in_bytes();
         let block_scale_bytes = block_count * DataType::BF16.size_in_bytes();
 
         let unpooled_keys = self
@@ -415,12 +418,22 @@ impl<B: Backend> IndexerCache<B> {
         let block_codes = self
             .block_codes
             .cpu_bytes()
-            .map(|b| b[..block_code_bytes.min(b.len())].to_vec())
+            .map(|b| {
+                let start = block_code_start.min(b.len());
+                let end = start.saturating_add(block_code_bytes).min(b.len());
+                b[start..end].to_vec()
+            })
             .unwrap_or_default();
         let block_scales = self
             .block_scales
             .as_ref()
-            .and_then(|buf| buf.cpu_bytes().map(|b| b[..block_scale_bytes.min(b.len())].to_vec()))
+            .and_then(|buf| {
+                buf.cpu_bytes().map(|b| {
+                    let start = block_scale_start.min(b.len());
+                    let end = start.saturating_add(block_scale_bytes).min(b.len());
+                    b[start..end].to_vec()
+                })
+            })
             .unwrap_or_default();
         (unpooled_keys, unpooled_rope, block_codes, block_scales)
     }
@@ -433,6 +446,9 @@ impl<B: Backend> IndexerCache<B> {
         block_codes: &[u8],
         block_scales: &[u8],
     ) {
+        let cached_block_row = ATTENTION_SUFFIX_CAPACITY as usize;
+        let block_code_start = cached_block_row * self.head_dim as usize;
+        let block_scale_start = cached_block_row * DataType::BF16.size_in_bytes();
         if !unpooled_keys.is_empty()
             && let Some(dst) = self.unpooled_keys.cpu_bytes_mut()
         {
@@ -447,13 +463,17 @@ impl<B: Backend> IndexerCache<B> {
         if !block_codes.is_empty()
             && let Some(dst) = self.block_codes.cpu_bytes_mut()
         {
-            dst[..block_codes.len()].copy_from_slice(block_codes);
+            let end = block_code_start + block_codes.len();
+            assert!(end <= dst.len(), "indexer block_codes restore out of bounds ({end} > {})", dst.len());
+            dst[block_code_start..end].copy_from_slice(block_codes);
         }
         if !block_scales.is_empty()
             && let Some(buf) = &mut self.block_scales
             && let Some(dst) = buf.cpu_bytes_mut()
         {
-            dst[..block_scales.len()].copy_from_slice(block_scales);
+            let end = block_scale_start + block_scales.len();
+            assert!(end <= dst.len(), "indexer block_scales restore out of bounds ({end} > {})", dst.len());
+            dst[block_scale_start..end].copy_from_slice(block_scales);
         }
     }
 

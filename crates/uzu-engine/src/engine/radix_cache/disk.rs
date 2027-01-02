@@ -574,6 +574,7 @@ mod tests {
                 prefix_hash: hash_tokens(&tokens),
                 tokens,
                 layers: vec![],
+                stream_ops: vec![],
             };
             (header, vec![0xABu8; payload_len])
         };
