@@ -47,11 +47,28 @@ if [[ "$enable_sidecar" == "0" ]]; then
   enable_ane="0"
 fi
 
+ollama_lib="/Users/Shared/ollama/manifests/registry.ollama.ai/library"
+default_base_manifest="$ollama_lib/qwen4/35b-a3b-nvfp4"
+default_bundled_manifest="$ollama_lib/qwen4/35b-a3b-dflash2-nvfp4"
+if [[ -n "${M4_CODER_MODEL_MANIFEST:-}" ]]; then
+  model_manifest="$M4_CODER_MODEL_MANIFEST"
+elif [[ -n "${QWEN4_MANIFEST:-}" ]]; then
+  model_manifest="$QWEN4_MANIFEST"
+elif [[ -f "$default_base_manifest" ]]; then
+  model_manifest="$default_base_manifest"
+else
+  model_manifest="$default_bundled_manifest"
+fi
+drafter_manifest="${M4_CODER_DRAFTER_MANIFEST:-$default_bundled_manifest}"
+
 args=(
   server
-  --model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-nvfp4
-  --drafter-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4
+  --model "$model_manifest"
 )
+# Only pass --drafter-model when it is a separate manifest; bundled manifests load `draft.*` directly.
+if [[ -n "$drafter_manifest" && "$drafter_manifest" != "$model_manifest" && -f "$drafter_manifest" ]]; then
+  args+=(--drafter-model "$drafter_manifest")
+fi
 
 if [[ "$enable_sidecar" != "0" ]]; then
   args+=(--sidecar-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8)

@@ -17,6 +17,16 @@ PORT=8000
 BASE_URL="http://127.0.0.1:$PORT"
 LOG_DIR="${BENCH_LOG_DIR:-$HOME/Code/m4-coder-rs-logs/bench-paged-kv-v2}"
 SERVER_TIMEOUT="${BENCH_SERVER_TIMEOUT:-900}"
+OLLAMA_LIB="/Users/Shared/ollama/manifests/registry.ollama.ai/library"
+if [[ -n "${M4_CODER_MODEL_MANIFEST:-}" ]]; then
+  MODEL_MANIFEST="$M4_CODER_MODEL_MANIFEST"
+elif [[ -n "${QWEN4_MANIFEST:-}" ]]; then
+  MODEL_MANIFEST="$QWEN4_MANIFEST"
+elif [[ -f "$OLLAMA_LIB/qwen4/35b-a3b-nvfp4" ]]; then
+  MODEL_MANIFEST="$OLLAMA_LIB/qwen4/35b-a3b-nvfp4"
+else
+  MODEL_MANIFEST="$OLLAMA_LIB/qwen4/35b-a3b-dflash2-nvfp4"
+fi
 LAYOUTS="${BENCH_LAYOUTS:-int8_wht auto paged_nvfp4}"
 SERVER_PID=""
 SERVER_LOG=""
@@ -67,7 +77,8 @@ start_server() {
   SERVER_LOG="$LOG_DIR/$layout.server.log"
   : >"$SERVER_LOG"
 
-  UZU_KV_LAYOUT="$layout" \
+  M4_CODER_MODEL_MANIFEST="$MODEL_MANIFEST" \
+    UZU_KV_LAYOUT="$layout" \
     M4_CODER_ENABLE_ANE=0 \
     M4_CODER_ENABLE_SIDECAR=1 \
     UZU_PLE_BACKING=pread \
@@ -201,6 +212,7 @@ printf 'Host: '
 pmset -g batt 2>/dev/null | sed -n '1p'
 printf 'iogpu.wired_limit_mb: %s\n' "$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo unknown)"
 printf 'swap: %s\n' "$(sysctl -n vm.swapusage 2>/dev/null || echo unknown)"
+printf 'Model manifest: %s\n' "$MODEL_MANIFEST"
 printf 'Profile: Variant B (M4_CODER_ENABLE_ANE=0, sidecar=1, UZU_PLE_BACKING=pread, UZU_HOT_GPU_SLOTS=4)\n'
 printf 'Layouts: %s\n' "$LAYOUTS"
 printf 'Logs: %s\n\n' "$LOG_DIR"
