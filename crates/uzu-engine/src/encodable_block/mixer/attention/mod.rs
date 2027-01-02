@@ -35,7 +35,7 @@ use crate::{
 #[cfg(all(test, feature = "ane", target_os = "macos"))]
 use crate::backends::common::{Buffer, Context, GlobalBufferCpuGpu};
 
-mod indexer;
+pub(crate) mod indexer;
 pub mod state;
 
 use indexer::Indexer;
@@ -46,30 +46,30 @@ pub use state::{ATTENTION_PREFILL_CHUNK_SIZE, ATTENTION_SUFFIX_CAPACITY, Attenti
 pub mod rope;
 
 pub struct Attention<B: Backend> {
-    indexer: Option<Indexer<B>>,
-    head_dim: u32,
-    num_q_heads: u32,
-    num_groups: u32,
-    num_kv_heads: Option<u32>,
-    ring_capacity: Option<u32>,
+    pub(crate) indexer: Option<Indexer<B>>,
+    pub(crate) head_dim: u32,
+    pub(crate) num_q_heads: u32,
+    pub(crate) num_groups: u32,
+    pub(crate) num_kv_heads: Option<u32>,
+    pub(crate) ring_capacity: Option<u32>,
     #[allow(dead_code)]
     is_causal: bool,
     #[allow(dead_code)]
-    scale: Option<f32>,
-    rope: Option<RoPE<B>>,
-    data_type: DataType,
-    has_gate: bool,
-    has_per_head_gate: bool,
-    projection_dim: u32,
-    projection: Box<dyn Linear<B>>,
-    qkv_norm_params: QKVNormParams,
-    qkv_norm_scales: [Option<B::GlobalGpuBuffer>; 3],
+    pub(crate) scale: Option<f32>,
+    pub(crate) rope: Option<RoPE<B>>,
+    pub(crate) data_type: DataType,
+    pub(crate) has_gate: bool,
+    pub(crate) has_per_head_gate: bool,
+    pub(crate) projection_dim: u32,
+    pub(crate) projection: Box<dyn Linear<B>>,
+    pub(crate) qkv_norm_params: QKVNormParams,
+    pub(crate) qkv_norm_scales: [Option<B::GlobalGpuBuffer>; 3],
     prepare: <B::Kernels as Kernels>::AttentionPrepareKernel,
     prepare_trie: <B::Kernels as Kernels>::AttentionPrepareKernel,
     prepare_kv_only: <B::Kernels as Kernels>::AttentionPrepareKernel,
-    sinks: Option<B::GlobalGpuBuffer>,
-    kernel: <B::Kernels as Kernels>::AttentionKernel,
-    out_projection: Box<dyn Linear<B>>,
+    pub(crate) sinks: Option<B::GlobalGpuBuffer>,
+    pub(crate) kernel: <B::Kernels as Kernels>::AttentionKernel,
+    pub(crate) out_projection: Box<dyn Linear<B>>,
 }
 
 #[derive(Debug, Error)]

@@ -86,7 +86,7 @@ struct TransformerLayerConv<B: Backend> {
     coefficient_count: u32,
 }
 
-struct Sublayer<B: Backend> {
+pub(crate) struct Sublayer<B: Backend> {
     pre_norm: Option<Normalization<B>>,
     conv: Option<TransformerLayerConv<B>>,
     post_norm: Option<Normalization<B>>,
@@ -144,12 +144,12 @@ impl<B: Backend> StreamOpStates<B> {
 }
 
 pub struct TransformerLayer<B: Backend> {
-    prologue: Box<[StreamOp<B>]>,
+    pub(crate) prologue: Box<[StreamOp<B>]>,
     pub mixer: Box<dyn Mixer<B>>,
-    mixer_sublayer: Sublayer<B>,
+    pub(crate) mixer_sublayer: Sublayer<B>,
     pub mlp: Box<dyn Mlp<B>>,
-    mlp_sublayer: Sublayer<B>,
-    epilogue: Box<[StreamOp<B>]>,
+    pub(crate) mlp_sublayer: Sublayer<B>,
+    pub(crate) epilogue: Box<[StreamOp<B>]>,
 }
 
 impl<B: Backend> TransformerLayerConv<B> {
@@ -360,7 +360,7 @@ impl<B: Backend> Sublayer<B> {
         })
     }
 
-    fn encode(
+    pub(crate) fn encode(
         &self,
         stream: ResidualStream<B>,
         row_count: u32,

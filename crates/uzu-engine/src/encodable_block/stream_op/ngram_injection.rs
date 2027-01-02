@@ -55,18 +55,18 @@ pub struct NGramSnapshot {
 
 pub struct NGramInjectionState<B: Backend> {
     /// Up to the last `ngram_size - 1` accepted token ids, most recent last.
-    history: Vec<u32>,
-    history_length: usize,
+    pub(crate) history: Vec<u32>,
+    pub(crate) history_length: usize,
     /// Token ids of the batch whose rows were filled and not yet accepted.
     pending_tokens: Vec<u32>,
     /// Rows that arrived before `encode`, until encoded.
     pending_rows: Option<Vec<u8>>,
     /// Buffers `encode` left for `fill_rows`, each with its bytes per row.
     row_buffers: Vec<(B::ConstantBuffer, usize)>,
-    conv_state: B::GlobalGpuBuffer,
+    pub(crate) conv_state: B::GlobalGpuBuffer,
     pending_conv_state: B::GlobalGpuBuffer,
     suffix_status: Option<NGramSuffixStatus<B>>,
-    is_empty: bool,
+    pub(crate) is_empty: bool,
 }
 
 impl<B: Backend> NGramInjectionState<B> {
@@ -189,18 +189,18 @@ pub struct NGramInjection<B: Backend> {
     /// `[stream_count, model_dim]`, `f32`
     conv_scales: B::GlobalGpuBuffer,
     /// `[stream_count * model_dim, conv_kernel_size]`, `f32`
-    conv_weights: B::GlobalGpuBuffer,
-    hash_config: NGramHashConfig,
+    pub(crate) conv_weights: B::GlobalGpuBuffer,
+    pub(crate) hash_config: NGramHashConfig,
     gate_kernel: <B::Kernels as Kernels>::NGramGateKernel,
     conv_kernel: <B::Kernels as Kernels>::NGramConvInjectKernel,
     conv_trie_kernel: <B::Kernels as Kernels>::NGramConvInjectTrieKernel,
     model_dim: u32,
     stream_count: u32,
     embedding_dim: u32,
-    conv_kernel_size: u32,
+    pub(crate) conv_kernel_size: u32,
     norm_epsilon: f32,
     norm_scale_offset: f32,
-    data_type: DataType,
+    pub(crate) data_type: DataType,
 }
 
 impl<B: Backend> NGramInjection<B> {
@@ -431,12 +431,140 @@ impl<B: Backend> NGramInjection<B> {
         })
     }
 
-    fn num_heads(&self) -> u32 {
+    pub(crate) fn num_heads(&self) -> u32 {
         num_heads(&self.hash_config)
     }
 
-    fn channels(&self) -> u32 {
+    pub(crate) fn channels(&self) -> u32 {
         self.stream_count * self.model_dim
+    }
+
+    /// Computes per-sequence n-gram row IDs from each slot's own token history and runs
+    /// `NGramGate`, returning `(gated, conv_input)` ready for `NGramConvInjectBatched`.
+    #[cfg(feature = "metal")]
+    pub(crate) fn encode_batched_gate(
+        &self,
+        stream: &mut B::ScratchBuffer,
+        histories: &[&[u32]],
+        token_ids: &[u32],
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(B::ScratchBuffer, B::ScratchBuffer), String> {
+        let num_seqs = token_ids.len() as u32;
+        assert_eq!(histories.len(), token_ids.len(), "histories length must match token_ids");
+        let heads = self.num_heads() as usize;
+        let mut all_ids = Vec::with_capacity(token_ids.len() * heads);
+        for (&hist, &tok) in histories.iter().zip(token_ids.iter()) {
+            let mut row_ids = vec![0u32; heads];
+            hash(&self.hash_config, hist, &[tok], None, &mut row_ids);
+            all_ids.extend_from_slice(&row_ids);
+        }
+        let rows_vec = crate::encodable_block::embedding_table_disk::start_lookup(
+            &[(&self.ngram_embedding, all_ids.as_slice())],
+            None,
+        )
+        .finish()
+        .map_err(|e| format!("ngram lookup failed: {e}"))?;
+        let rows_bytes = rows_vec.into_iter().next().unwrap_or_default();
+
+        let mut embeddings = command_buffer
+            .allocate_scratch_for_shape(&[num_seqs, self.embedding_dim], self.data_type)
+            .map_err(|e| format!("alloc ngram embeddings: {e:?}"))?;
+        let mut row_buffers = Vec::new();
+        if let Some(quantized) = &self.quantized_records {
+            let heads_u32 = self.num_heads();
+            let total_rows = num_seqs as usize * heads;
+            let ids: Vec<u32> = (0..num_seqs * heads_u32).collect();
+            let ids = command_buffer.allocate_constant_from_slice(&ids).map_err(|e| format!("{e:?}"))?;
+            let codes = command_buffer
+                .allocate_constant(total_rows * quantized.code_bytes)
+                .map_err(|e| format!("{e:?}"))?;
+            let scales = command_buffer
+                .allocate_constant(total_rows * quantized.scale_bytes)
+                .map_err(|e| format!("{e:?}"))?;
+            let corrections = (quantized.correction_bytes > 0)
+                .then(|| command_buffer.allocate_constant(total_rows * quantized.correction_bytes))
+                .transpose()
+                .map_err(|e| format!("{e:?}"))?;
+            let corrections = corrections.filter(|_| quantized.method != QuantizationMethod::ScaleSymmetric);
+            let zero_points = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleZeroPoint);
+            let biases = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleBias);
+            quantized.lookup_kernel.encode(
+                &ids,
+                None::<&B::GlobalGpuBuffer>,
+                &codes,
+                Some(&scales),
+                zero_points,
+                biases,
+                quantized.output_signs.as_ref(),
+                None::<&B::GlobalGpuBuffer>,
+                None::<&B::GlobalGpuBuffer>,
+                None::<&B::GlobalGpuBuffer>,
+                &mut embeddings,
+                num_seqs * heads_u32,
+                num_seqs * heads_u32,
+                0,
+                0,
+                self.embedding_dim / heads_u32,
+                1.0,
+                command_buffer,
+            );
+            drop(ids);
+            row_buffers.extend([(codes, quantized.code_bytes), (scales, quantized.scale_bytes)]);
+            row_buffers.extend(corrections.map(|corrections| (corrections, quantized.correction_bytes)));
+        } else {
+            let row_size = size_for_shape(&[1, self.embedding_dim], self.data_type);
+            let rows = command_buffer
+                .allocate_constant(num_seqs as usize * row_size)
+                .map_err(|e| format!("{e:?}"))?;
+            command_buffer.encode_copy(&rows, &mut embeddings);
+            row_buffers.push((rows, row_size));
+        }
+
+        // Fill constant buffers immediately from `rows_bytes` before dropping them.
+        let row_bytes_sum: usize = row_buffers.iter().map(|(_, b)| b).sum();
+        assert_eq!(rows_bytes.len() % row_bytes_sum, 0, "wrong ngram rows size");
+        let mut slots: Vec<(&mut [u8], usize)> =
+            row_buffers.iter_mut().map(|(buf, b)| (buf.as_slice_mut::<u8>(), *b)).collect();
+        for (index, record) in rows_bytes.chunks_exact(row_bytes_sum).enumerate() {
+            let mut rest = record;
+            for (slot, b) in &mut slots {
+                let (field, tail) = rest.split_at(*b);
+                slot[index * *b..][..*b].copy_from_slice(field);
+                rest = tail;
+            }
+        }
+        drop(slots);
+        drop(row_buffers);
+
+        let mut key_input = command_buffer.allocate_scratch(embeddings.size()).map_err(|e| format!("{e:?}"))?;
+        command_buffer.encode_copy(&embeddings, &mut key_input);
+        let keys = self.key_projection.encode(key_input, num_seqs, command_buffer).map_err(|e| format!("{e:?}"))?;
+        let values = self.value_projection.encode(embeddings, num_seqs, command_buffer).map_err(|e| format!("{e:?}"))?;
+
+        let stream_shape = [num_seqs, self.stream_count, self.model_dim];
+        let mut gated = command_buffer
+            .allocate_scratch_for_shape(&stream_shape, self.data_type)
+            .map_err(|e| format!("{e:?}"))?;
+        let mut conv_input = command_buffer
+            .allocate_scratch_for_shape(&stream_shape, self.data_type)
+            .map_err(|e| format!("{e:?}"))?;
+        self.gate_kernel.encode(
+            &keys,
+            &*stream,
+            &values,
+            &self.key_scales,
+            &self.query_scales,
+            &self.conv_scales,
+            &mut gated,
+            &mut conv_input,
+            num_seqs,
+            self.stream_count,
+            self.model_dim,
+            self.norm_epsilon,
+            self.norm_scale_offset,
+            command_buffer,
+        );
+        Ok((gated, conv_input))
     }
 
     pub fn create_empty_state(

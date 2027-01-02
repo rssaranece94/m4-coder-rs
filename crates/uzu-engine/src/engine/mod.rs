@@ -13,6 +13,7 @@ use crate::{
     engine::governor::{MemoryGovernor, MemoryGovernorConfig},
 };
 
+pub mod batched_decode;
 pub mod classifier_model;
 pub mod decision_model;
 pub mod governor;

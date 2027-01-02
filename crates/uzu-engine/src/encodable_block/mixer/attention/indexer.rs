@@ -285,13 +285,13 @@ enum IndexerCacheAccept<B: Backend> {
 }
 
 pub struct IndexerCache<B: Backend> {
-    unpooled_keys: B::GlobalGpuBuffer,
-    block_codes: B::GlobalGpuBuffer,
-    block_scales: Option<B::GlobalGpuBuffer>,
-    unpooled_rope_coordinates: Option<B::GlobalGpuBuffer>,
+    pub(crate) unpooled_keys: B::GlobalGpuBuffer,
+    pub(crate) block_codes: B::GlobalGpuBuffer,
+    pub(crate) block_scales: Option<B::GlobalGpuBuffer>,
+    pub(crate) unpooled_rope_coordinates: Option<B::GlobalGpuBuffer>,
     accept: IndexerCacheAccept<B>,
-    head_dim: u32,
-    compression_ratio: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) compression_ratio: u32,
 }
 
 impl<B: Backend> IndexerCache<B> {

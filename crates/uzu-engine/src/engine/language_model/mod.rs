@@ -39,6 +39,13 @@ pub struct LanguageModel<B: Backend> {
     _memory_reservations: Vec<MemoryReservationGuard>,
 }
 
+impl<B: Backend> LanguageModel<B> {
+    #[allow(dead_code)]
+    pub(crate) fn sampling(&self) -> &Sampling<B> {
+        &self.sampling
+    }
+}
+
 /// Storage of the token embedding rows the ANE prefill reads from disk.
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
