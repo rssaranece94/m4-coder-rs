@@ -52,12 +52,40 @@ use uzu_engine::{
 pub const MAX_CONCURRENT_SEQS_ENV: &str = "UZU_MAX_CONCURRENT_SEQS";
 pub const PREFILL_CHUNK_TOKENS_ENV: &str = "UZU_PREFILL_CHUNK_TOKENS";
 pub const KV_LAYOUT_ENV: &str = "UZU_KV_LAYOUT";
+pub const MAX_CONTEXT_LENGTH_ENV: &str = "UZU_MAX_CONTEXT_LENGTH";
+pub const MAX_PHYSICAL_BLOCKS_ENV: &str = "UZU_MAX_PHYSICAL_BLOCKS";
 pub const DEFAULT_PREFILL_CHUNK_TOKENS: usize = 1024;
 pub const MAX_SUPPORTED_CONCURRENT_SEQS: usize = 6;
+/// Upper bound supported by `UZU_MAX_CONTEXT_LENGTH` (512K tokens).
+pub const MAX_SUPPORTED_CONTEXT_LENGTH: u32 = 524_288;
 /// Minimum headroom kept free for macOS / IDE / sidecar on 48 GiB UMA (8 GiB).
 const MIN_FREE_HEADROOM_BYTES: usize = 8 * 1024 * 1024 * 1024;
 const DEFAULT_MAX_PHYSICAL_BLOCKS: u32 = 256;
 const DEFAULT_BATCHED_MAX_CONTEXT: u32 = 32_768;
+
+/// Reads `UZU_MAX_CONTEXT_LENGTH` (optional override, clamped to `1..=524_288`).
+pub fn max_context_length_from_env() -> Option<u32> {
+    std::env::var(MAX_CONTEXT_LENGTH_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.min(MAX_SUPPORTED_CONTEXT_LENGTH))
+}
+
+/// Auto-sizes the sparse physical block pool from `max_ctx` and `tokens_per_page`.
+/// For 512K with Qwen4 K8V4 (`tpp = 672`), `ceil(524288 / 672) = 781`, rounded with headroom
+/// into `1,024..=1,536` blocks (`5.0–7.5 GiB` lazy-mapped VA, 0 wired RAM when idle).
+pub fn default_physical_blocks_for_context(
+    max_ctx: u32,
+    tokens_per_page: u32,
+) -> u32 {
+    if max_ctx <= DEFAULT_BATCHED_MAX_CONTEXT {
+        return DEFAULT_MAX_PHYSICAL_BLOCKS;
+    }
+    let tpp = tokens_per_page.max(1);
+    let needed = max_ctx.div_ceil(tpp);
+    needed.saturating_add(needed / 3).clamp(1_024, 1_536)
+}
 
 /// Returns `true` when `kv_layout` explicitly selects a paged KV layout.
 pub fn is_paged_kv_layout(kv_layout: &str) -> bool {
@@ -235,14 +263,16 @@ impl BatchScheduler {
         let stop_token_ids = merge_stop_token_ids(&backend_stops, &enc_stops);
         drop(test_enc);
 
+        let requested_ctx = max_context_length_from_env().unwrap_or(DEFAULT_BATCHED_MAX_CONTEXT);
         let max_ctx = model
             .max_context_length()
-            .map_or(DEFAULT_BATCHED_MAX_CONTEXT, |m| m.min(DEFAULT_BATCHED_MAX_CONTEXT));
-        let max_blocks = std::env::var("UZU_BATCH_MAX_BLOCKS")
+            .map_or(requested_ctx, |m| m.min(requested_ctx));
+        let max_blocks = std::env::var(MAX_PHYSICAL_BLOCKS_ENV)
+            .or_else(|_| std::env::var("UZU_BATCH_MAX_BLOCKS"))
             .ok()
-            .and_then(|v| v.parse::<u32>().ok())
+            .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&v| v >= 16)
-            .unwrap_or(DEFAULT_MAX_PHYSICAL_BLOCKS);
+            .unwrap_or_else(|| default_physical_blocks_for_context(max_ctx, 672));
         let pool_cfg = BatchedPoolConfig {
             // Reserve +1 internal slot for the shared prefix donor so all `max_concurrent_seqs`
             // requests can run concurrently while sharing prefix pages via `fork_prefix`.
@@ -1342,6 +1372,14 @@ mod tests {
     fn stop_token_union_preserves_im_end() {
         let merged = merge_stop_token_ids(&[248044], &[248046, 248044]);
         assert_eq!(&*merged, &[248044, 248046]);
+    }
+
+    #[test]
+    fn high_context_block_autosizing() {
+        assert_eq!(default_physical_blocks_for_context(32_768, 672), 256);
+        // 512K with Qwen4 K8V4 (tpp = 672): ceil(524288/672) = 781, +33% = 1041 in [1024, 1536].
+        let b512 = default_physical_blocks_for_context(524_288, 672);
+        assert!((1_024..=1_536).contains(&b512), "got {b512}");
     }
 
     #[test]

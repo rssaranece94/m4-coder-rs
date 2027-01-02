@@ -706,3 +706,69 @@ fn batched_decode_matches_solo_sequences() {
         "[phase3b-parity] PASS: 4 seqs x 32 steps | max_attn_delta={max_attn_delta:.6} max_gdn_delta={max_gdn_delta:.6} max_ng_delta={max_ng_delta:.6} tokens={got_tokens:?}"
     );
 }
+
+#[uzu_test]
+fn sparse_kv_page_pool_1024_blocks_alloc_and_release_to_zero() {
+    let ctx = block_on(<Metal as Backend>::Context::new()).expect("metal context");
+    // Qwen4 K8V4 head_dim=256, 2 KV heads, 1024 physical blocks (512K capable).
+    let layout = PageBlockedHeadMajorLayout::new(
+        256,
+        2,
+        1024,
+        KVQuantFormat::AsymmetricWht {
+            k_bits: 8,
+            v_bits: 4,
+        },
+        None,
+    );
+    let mut pool = KvPagePool::<Metal>::new(&ctx, layout, 1024).expect("1024-block sparse pool");
+    assert_eq!(pool.allocated_block_count(), 0);
+    assert_eq!(pool.free_block_count(), 1024);
+
+    // Allocate 4 blocks for seq 0, fork 2 zero-copy into seq 1, then release both.
+    let mut pt0 = Vec::new();
+    for _ in 0..4 {
+        pt0.push(pool.alloc_block().expect("alloc block"));
+    }
+    let mut pt1 = pool.fork_prefix(&pt0, 2).expect("fork 2 blocks");
+    assert_eq!(pool.allocated_block_count(), 4);
+    assert_eq!(pool.refcount(pt0[0]), 2);
+    assert_eq!(pool.refcount(pt0[2]), 1);
+
+    pool.release_page_table(&mut pt1);
+    assert_eq!(pool.refcount(pt0[0]), 1);
+    assert_eq!(pool.allocated_block_count(), 4);
+
+    pool.release_page_table(&mut pt0);
+    assert_eq!(pool.allocated_block_count(), 0);
+    assert_eq!(pool.free_block_count(), 1024);
+}
+
+#[uzu_test]
+fn radix_top_k_small_preserves_u32_block_ids_above_u16_max() {
+    use crate::backends::common::kernel::radix_top_k_small::RadixTopKSmall;
+    use crate::backends::metal::kernel::radix_top_k_small::MetalRadixTopKSmall;
+
+    let ctx = block_on(<Metal as Backend>::Context::new()).expect("metal context");
+    let topk = MetalRadixTopKSmall::new(&ctx).expect("MetalRadixTopKSmall");
+    // 102,400 blocks == 409,600 tokens at compression_ratio=4 (exceeds u16::MAX = 65,535).
+    let cols = 102_400u32;
+    let k = 8u32;
+    let winners = [102_399u32, 100_000, 90_123, 70_000, 65_536, 65_535, 1_024, 7];
+    let mut scores_f32 = vec![-10.0f32; cols as usize];
+    for (rank, &idx) in winners.iter().enumerate() {
+        scores_f32[idx as usize] = 100.0 - rank as f32;
+    }
+    let scores_buf = bf16_buf(&ctx, &scores_f32);
+    let mut out_ids = ctx.create_buffer_cpu_gpu(k as usize * 4).unwrap().handoff().unwrap();
+    let mut out_scores = ctx.create_buffer_cpu_gpu(k as usize * 4).unwrap().handoff().unwrap();
+
+    let mut cb = ctx.create_command_buffer(Some("topk_400k_u32_test"), None).unwrap();
+    topk.encode(&scores_buf, &mut out_ids, &mut out_scores, 1, cols, k, true, &mut cb)
+        .expect("topk encode");
+    let p = cb.end_encoding().submit();
+    block_on(p.wait_until_completed()).unwrap();
+
+    let got_ids = read_u32(&out_ids);
+    assert_eq!(got_ids, winners, "u32 block IDs > 65,535 must not wrap/truncate");
+}
