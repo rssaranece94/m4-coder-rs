@@ -507,106 +507,106 @@ impl<B: Backend> LanguageModel<B> {
 
         let mut warmed_regimes = Vec::with_capacity(regimes.len());
         let allocation_pool = context.create_allocation_pool();
-        match self.create_empty_state(Some(warmup_ctx), 0) {
-            Ok(mut state) => {
-                for &batch_size in &regimes {
-                    let tokens = vec![0u32; batch_size as usize];
-                    let Ok(mut token_buf) = context.create_buffer_cpu_gpu(std::mem::size_of_val(tokens.as_slice()))
-                    else {
-                        break;
-                    };
-                    token_buf.copyin(&tokens);
-                    let Ok(token_buf) = token_buf.handoff() else {
-                        break;
-                    };
-                    let Ok(mut cb) = context.create_command_buffer(Some("pipeline prewarm"), Some(allocation_pool.clone()))
-                    else {
-                        break;
-                    };
-                    let topology = BatchTopology::flat(batch_size);
-                    let output_range = Some(std::range::Range::from(0..1u32));
-                    let pass = self.decoder.begin(&token_buf, &topology, output_range, &mut cb);
-                    let res = pass
-                        .and_then(|p| self.decoder.encode_pre_ngram(p, &topology, &mut state.transformer_state, &mut cb))
-                        .and_then(|p| {
-                            self.decoder.finish_with_readout(
-                                p,
+        for &batch_size in &regimes {
+            let mut state = match self.create_empty_state(Some(warmup_ctx), 0) {
+                Ok(state) => state,
+                Err(err) => {
+                    eprintln!("[pipeline-prewarm] failed to create throwaway warmup state: {err}");
+                    break;
+                },
+            };
+            let tokens = vec![0u32; batch_size as usize];
+            let Ok(mut token_buf) = context.create_buffer_cpu_gpu(std::mem::size_of_val(tokens.as_slice())) else {
+                break;
+            };
+            token_buf.copyin(&tokens);
+            let Ok(token_buf) = token_buf.handoff() else {
+                break;
+            };
+            let Ok(mut cb) = context.create_command_buffer(Some("pipeline prewarm"), Some(allocation_pool.clone()))
+            else {
+                break;
+            };
+            let topology = BatchTopology::flat(batch_size);
+            let output_range = Some(std::range::Range::from(0..1u32));
+            let pass = self.decoder.begin(&token_buf, &topology, output_range, &mut cb);
+            let res = pass
+                .and_then(|p| self.decoder.encode_pre_ngram(p, &topology, &mut state.transformer_state, &mut cb))
+                .and_then(|p| {
+                    self.decoder.finish_with_readout(
+                        p,
+                        &topology,
+                        &mut state.transformer_state,
+                        batch_size == 1,
+                        &mut cb,
+                    )
+                });
+            match res {
+                Ok(out) => {
+                    if batch_size == 1
+                        && let Some(logits) = out.logits.as_ref()
+                    {
+                        let greedy = SamplingMethod::Greedy {
+                            temperature: None,
+                            top_k: None,
+                            top_p: None,
+                            min_p: None,
+                            repetition_penalty: None,
+                            suffix_repetition_length: None,
+                            presence_penalty: None,
+                            frequency_penalty: None,
+                        };
+                        let stochastic = SamplingMethod::Stochastic {
+                            temperature: Some(0.7),
+                            top_k: None,
+                            top_p: Some(0.95),
+                            min_p: None,
+                            repetition_penalty: None,
+                            suffix_repetition_length: None,
+                            presence_penalty: None,
+                            frequency_penalty: None,
+                        };
+                        let _ = self.sampling.encode(
+                            logits,
+                            None::<&B::GlobalGpuBuffer>,
+                            None::<&B::GlobalGpuBuffer>,
+                            None::<&B::GlobalGpuBuffer>,
+                            None::<&B::GlobalGpuBuffer>,
+                            &topology,
+                            std::range::Range::from(0..1u32),
+                            &greedy,
+                            &mut cb,
+                        );
+                        let seed_buf = context.create_buffer_cpu_gpu(std::mem::size_of::<u64>()).ok().and_then(
+                            |mut buf| {
+                                buf.copyin(&[0u64]);
+                                buf.handoff().ok()
+                            },
+                        );
+                        if let Some(seed_buf) = seed_buf.as_ref() {
+                            let _ = self.sampling.encode(
+                                logits,
+                                Some(seed_buf),
+                                None::<&B::GlobalGpuBuffer>,
+                                None::<&B::GlobalGpuBuffer>,
+                                None::<&B::GlobalGpuBuffer>,
                                 &topology,
-                                &mut state.transformer_state,
-                                batch_size == 1,
+                                std::range::Range::from(0..1u32),
+                                &stochastic,
                                 &mut cb,
-                            )
-                        });
-                    match res {
-                        Ok(out) => {
-                            if batch_size == 1
-                                && let Some(logits) = out.logits.as_ref()
-                            {
-                                let greedy = SamplingMethod::Greedy {
-                                    temperature: None,
-                                    top_k: None,
-                                    top_p: None,
-                                    min_p: None,
-                                    repetition_penalty: None,
-                                    suffix_repetition_length: None,
-                                    presence_penalty: None,
-                                    frequency_penalty: None,
-                                };
-                                let stochastic = SamplingMethod::Stochastic {
-                                    temperature: Some(0.7),
-                                    top_k: None,
-                                    top_p: Some(0.95),
-                                    min_p: None,
-                                    repetition_penalty: None,
-                                    suffix_repetition_length: None,
-                                    presence_penalty: None,
-                                    frequency_penalty: None,
-                                };
-                                let _ = self.sampling.encode(
-                                    logits,
-                                    None::<&B::GlobalGpuBuffer>,
-                                    None::<&B::GlobalGpuBuffer>,
-                                    None::<&B::GlobalGpuBuffer>,
-                                    None::<&B::GlobalGpuBuffer>,
-                                    &topology,
-                                    std::range::Range::from(0..1u32),
-                                    &greedy,
-                                    &mut cb,
-                                );
-                                let seed_buf = context.create_buffer_cpu_gpu(std::mem::size_of::<u64>()).ok().and_then(
-                                    |mut buf| {
-                                        buf.copyin(&[0u64]);
-                                        buf.handoff().ok()
-                                    },
-                                );
-                                if let Some(seed_buf) = seed_buf.as_ref() {
-                                    let _ = self.sampling.encode(
-                                        logits,
-                                        Some(seed_buf),
-                                        None::<&B::GlobalGpuBuffer>,
-                                        None::<&B::GlobalGpuBuffer>,
-                                        None::<&B::GlobalGpuBuffer>,
-                                        &topology,
-                                        std::range::Range::from(0..1u32),
-                                        &stochastic,
-                                        &mut cb,
-                                    );
-                                }
-                            }
-                            drop(out);
-                            warmed_regimes.push(batch_size);
-                        },
-                        Err(err) => {
-                            eprintln!("[pipeline-prewarm] regime B={batch_size} skipped: {err}");
-                        },
+                            );
+                        }
                     }
-                    // Drop encoding without submitting: pipelines are already compiled into pipeline_cache.
-                    drop(cb);
-                }
-            },
-            Err(err) => {
-                eprintln!("[pipeline-prewarm] failed to create throwaway warmup state: {err}");
-            },
+                    drop(out);
+                    warmed_regimes.push(batch_size);
+                },
+                Err(err) => {
+                    eprintln!("[pipeline-prewarm] regime B={batch_size} skipped: {err}");
+                },
+            }
+            // Drop encoding and throwaway state without submitting: pipelines are already cached.
+            drop(cb);
+            drop(state);
         }
 
         let misses_after = context.pipeline_cache_misses().unwrap_or(0);
