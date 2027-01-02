@@ -227,24 +227,6 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         Ok(true)
     }
 
-    /// Async variant of [`Self::persist_state_to_disk`] that awaits GPU copy completion without
-    /// nesting an executor (safe inside Tokio and `futures::executor::LocalPool`).
-    pub async fn persist_state_to_disk_async(
-        &self,
-        tokens: &[u64],
-        state: &TransformerState<B>,
-        context: &B::Context,
-    ) -> Result<bool, CheckpointError<B>> {
-        let Some((pending, staged, token_len, prefix_hash, prefix)) =
-            self.begin_persist_state_to_disk(tokens, state, context)?
-        else {
-            return Ok(false);
-        };
-        pending.wait_until_completed().await.map_err(CheckpointError::Backend)?;
-        self.finish_persist_state_to_disk(staged, token_len, prefix_hash, prefix);
-        Ok(true)
-    }
-
     #[allow(clippy::type_complexity)]
     fn begin_persist_state_to_disk(
         &self,
