@@ -689,7 +689,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 return Ok(());
             };
             let has_c0 = coordinator.anchor_c0_id().is_some();
-            let last_checkpoint = coordinator.latest_checkpoint_len().unwrap_or(0);
+            let last_checkpoint = coordinator.latest_periodic_checkpoint_len().unwrap_or(0);
             coordinator.policy().classify_checkpoint(
                 has_c0,
                 last_checkpoint,
@@ -712,6 +712,41 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .map_err(|error| LanguageModelStreamError::Checkpoint(error.to_string()))?;
         let pending = command_buffer.end_encoding().submit();
         wait(pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+        Ok(())
+    }
+
+    /// Advances the coordinator's single rolling `Frontier` checkpoint at turn end so the next
+    /// sequential solo turn resumes from this turn's full end instead of freezing at an older
+    /// ancestor checkpoint (`C0` or `PeriodicBoundary`). Safe under high-context caps: replaces
+    /// the previous rolling frontier in O(1) slot memory and never unpins `Anchor C0`.
+    async fn advance_frontier_checkpoint(&mut self) -> Result<(), LanguageModelStreamError<B>> {
+        let state = &self.model_state.transformer_state;
+        if state.has_unaccepted_suffix() {
+            return Ok(());
+        }
+        let current_tokens = state.context_length() as usize;
+        if current_tokens == 0 || current_tokens > self.model_state.tokens.len() {
+            return Ok(());
+        }
+        let should_advance = {
+            let Some(coordinator) = self.prefix_coordinator.as_ref() else {
+                return Ok(());
+            };
+            coordinator.radix_cache().checkpoint_at(&self.model_state.tokens[..current_tokens]).is_none()
+        };
+        if !should_advance {
+            return Ok(());
+        }
+        let tokens = &self.model_state.tokens[..current_tokens];
+        let mut command_buffer = self.start_recording("hybrid_frontier_advance")?;
+        let coordinator = self.prefix_coordinator.as_deref_mut().expect("prefix coordinator remains present");
+        let captured = coordinator
+            .advance_frontier_checkpoint(tokens, state, Some(&mut command_buffer))
+            .map_err(|error| LanguageModelStreamError::Checkpoint(error.to_string()))?;
+        if captured.is_some() {
+            let pending = command_buffer.end_encoding().submit();
+            wait(pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
+        }
         Ok(())
     }
 
@@ -2449,6 +2484,9 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         // if a suffix is still pending). It is an optimisation for later turns, so a failure does not fail the close.
         if let Err(error) = self.submitter.capture_checkpoint_if_due().await {
             eprintln!("[prefix-cache] checkpoint at close skipped: {error}");
+        }
+        if let Err(error) = self.submitter.advance_frontier_checkpoint().await {
+            eprintln!("[prefix-cache] frontier advance at close skipped: {error}");
         }
         if let Some(coordinator) = self.submitter.prefix_coordinator.as_ref()
             && let Err(error) = coordinator.persist_state_to_disk_with_speculator(

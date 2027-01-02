@@ -108,6 +108,7 @@ pub struct HybridPrefixCoordinator<B: Backend> {
     policy: CheckpointPolicy,
     records: HashMap<CheckpointId, HybridCheckpointRecord>,
     anchor_c0_id: Option<CheckpointId>,
+    last_frontier_id: Option<CheckpointId>,
     branch_pending: bool,
     next_checkpoint_id: u64,
     tier2_max_bytes: usize,
@@ -185,6 +186,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             policy,
             records: HashMap::new(),
             anchor_c0_id: None,
+            last_frontier_id: None,
             branch_pending: false,
             next_checkpoint_id: 1,
             tier2_max_bytes,
@@ -779,6 +781,17 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         self.records.values().map(|record| record.token_len as usize).max()
     }
 
+    /// Token length of the most recently captured non-frontier checkpoint (e.g. `C0`,
+    /// `BranchJunction`, or `PeriodicBoundary`). Used by periodic spacing so advancing the
+    /// per-turn `Frontier` checkpoint does not starve the periodic checkpoint cadence.
+    pub fn latest_periodic_checkpoint_len(&self) -> Option<usize> {
+        self.records
+            .iter()
+            .filter(|(id, _)| Some(**id) != self.last_frontier_id)
+            .map(|(_, record)| record.token_len as usize)
+            .max()
+    }
+
     pub fn branch_pending(&self) -> bool {
         self.branch_pending
     }
@@ -829,6 +842,9 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         self.records.remove(&ckpt_id);
         if self.anchor_c0_id == Some(ckpt_id) {
             self.anchor_c0_id = None;
+        }
+        if self.last_frontier_id == Some(ckpt_id) {
+            self.last_frontier_id = None;
         }
         if let Some(manager) = &self.checkpoints {
             manager.remove_deferred(ckpt_id);
@@ -1010,6 +1026,42 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         command_buffer: Option<&mut <B::CommandBuffer as CommandBuffer>::Encoding>,
     ) -> Result<CheckpointId, CheckpointError<B>> {
         self.capture_checkpoint_impl(tokens, state, CheckpointAnchorKind::PinnedAnchorC0, command_buffer, true)
+    }
+
+    /// Captures or advances the single rolling `Frontier` checkpoint to `tokens`, cleanly
+    /// releasing the previous rolling frontier checkpoint so multi-turn solo sessions advance
+    /// `cached_tokens` on every turn with O(1) extra checkpoint slots (even at 400K–512K context).
+    ///
+    /// Returns `Ok(None)` when `tokens` is empty or already has a checkpoint at that exact prefix.
+    pub fn advance_frontier_checkpoint(
+        &mut self,
+        tokens: &[u64],
+        state: &TransformerState<B>,
+        command_buffer: Option<&mut <B::CommandBuffer as CommandBuffer>::Encoding>,
+    ) -> Result<Option<CheckpointId>, CheckpointError<B>> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let token_len = state.context_length();
+        if tokens.len() != token_len as usize {
+            return Err(CheckpointError::TokenLengthMismatch {
+                tokens: tokens.len(),
+                context_length: token_len,
+            });
+        }
+        if self.radix_cache.checkpoint_at(tokens).is_some() {
+            return Ok(None);
+        }
+        let old_frontier = self.last_frontier_id;
+        let new_id = self.capture_checkpoint_impl(tokens, state, CheckpointAnchorKind::Frontier, command_buffer, false)?;
+        self.last_frontier_id = Some(new_id);
+        if let Some(old_id) = old_frontier
+            && old_id != new_id
+        {
+            self.radix_cache.remove_checkpoint(old_id);
+            self.release_checkpoint_resources(old_id);
+        }
+        Ok(Some(new_id))
     }
 
     /// Changes the Tier 2 host byte budget; it is enforced from the next capture or restore.

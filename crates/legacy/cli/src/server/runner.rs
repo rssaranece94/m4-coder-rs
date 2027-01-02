@@ -132,10 +132,6 @@ pub async fn run_server(
     // Also before any model is created. An explicit flag overrides UZU_PROMPT_LOOKUP (tuning stays env-driven).
     let lookup_config = apply_prompt_lookup_flag(prompt_lookup, prompt_lookup_config());
     set_prompt_lookup_config(lookup_config);
-    let lookup_warning = prompt_lookup_warning(&lookup_config, drafter_model.is_some());
-    if let Some(warning) = &lookup_warning {
-        eprintln!("warning: {warning}");
-    }
     let HardeningOptions {
         api_key,
         max_body_mb,
@@ -165,9 +161,6 @@ pub async fn run_server(
     tracing::info!("{}", describe_radix_cache_disk());
     tracing::info!("{}", describe_decode_qos());
     tracing::info!("{}", describe_prompt_restore_point());
-    if let Some(warning) = &lookup_warning {
-        tracing::warn!("{warning}");
-    }
     if tool_call_recovery {
         tracing::info!("tool call recovery enabled");
     }
@@ -381,6 +374,13 @@ pub async fn run_server(
             uzu::engine::bridge::UzuLlmBackend::language_model_for_identifier(&resolved.identifier)
                 .map(|(path, _)| path)
         });
+        let has_embedded_speculator =
+            resolved_primary_path.as_deref().is_some_and(|p| p.join("speculator").exists());
+        if let Some(warning) =
+            prompt_lookup_warning(&lookup_config, resolved_drafter.is_some() || has_embedded_speculator)
+        {
+            tracing::warn!("{warning}");
+        }
         let batch_scheduler = match resolved_primary_path.as_deref() {
             Some(path) => match BatchScheduler::try_start(
                 path,

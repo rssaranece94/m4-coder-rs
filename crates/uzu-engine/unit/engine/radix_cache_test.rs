@@ -2145,3 +2145,85 @@ fn radix_cache_tree_compaction_preserves_matching() {
     assert_eq!(m.nearest_checkpoint_id, Some(CheckpointId(3)));
     assert_eq!(tree.collect_kv_pages(m.matched_node).len(), 96 / 16);
 }
+
+#[uzu_test]
+fn radix_cache_coordinator_multiturn_frontier_advances_every_turn() {
+    coordinator_test("multiturn-frontier", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| TieredCheckpointConfig {
+                hot_gpu_slots: 3,
+                tier2_max_bytes: slot,
+                ..TieredCheckpointConfig::default()
+            });
+
+            // Turn 1 (cold): ends past anchor_c0, captures PinnedAnchorC0.
+            fx.advance(&make_token_stream(1000, 12));
+            let c0_len = fx.tokens.len();
+            let c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("C0");
+            assert_eq!(fx.coordinator.anchor_c0_id(), Some(c0));
+            assert_eq!(fx.coordinator.advance_frontier_checkpoint(&fx.tokens, &fx.state, None).expect("no-op at C0"), None);
+
+            // Turns 2..=5: each turn grows by < 8192 tokens (so periodic policy returns None),
+            // simulating the live Qwen4 session that froze at Turn 1.
+            let mut prev_cached = 0usize;
+            let mut prev_frontier: Option<CheckpointId> = None;
+            for turn in 2..=5u64 {
+                let prev_end = fx.tokens.len();
+                let followup = make_token_stream(2000 + turn, 4);
+                let mut turn_prompt = fx.tokens.clone();
+                turn_prompt.extend_from_slice(&followup);
+
+                let plan = fx
+                    .coordinator
+                    .rewind_or_match(&turn_prompt, &mut fx.state, true, &fx.context)
+                    .expect("rewind_or_match");
+                assert_eq!(plan.restored_checkpoint_len, prev_end, "turn {turn}: expected hit at previous turn end");
+                assert!(
+                    plan.restored_checkpoint_len > prev_cached,
+                    "turn {turn}: cached_tokens did not advance ({} <= {prev_cached})",
+                    plan.restored_checkpoint_len
+                );
+                prev_cached = plan.restored_checkpoint_len;
+
+                // Simulate prefill of followup + decode reply.
+                fx.advance(&followup);
+                fx.advance(&make_token_stream(3000 + turn, 2));
+
+                // Periodic policy stays None because delta << 8192.
+                assert_eq!(
+                    fx.coordinator.policy().classify_checkpoint(
+                        fx.coordinator.anchor_c0_id().is_some(),
+                        fx.coordinator.latest_periodic_checkpoint_len().unwrap_or(0),
+                        fx.tokens.len(),
+                        false,
+                    ),
+                    None,
+                    "turn {turn}: periodic policy should not fire for small deltas"
+                );
+
+                // Rolling frontier advances and cleanly replaces the previous frontier.
+                let new_frontier = fx
+                    .coordinator
+                    .advance_frontier_checkpoint(&fx.tokens, &fx.state, None)
+                    .expect("advance_frontier_checkpoint")
+                    .expect("new frontier captured");
+                if let Some(old_id) = prev_frontier {
+                    assert_ne!(old_id, new_frontier);
+                    assert!(fx.coordinator.record(old_id).is_none(), "turn {turn}: old frontier record leaked");
+                    assert_eq!(
+                        fx.coordinator.checkpoints().unwrap().tier_of(old_id),
+                        None,
+                        "turn {turn}: old frontier slot leaked"
+                    );
+                }
+                prev_frontier = Some(new_frontier);
+
+                // C0 remains pinned; latest_checkpoint_len advances; periodic anchor length stays at C0.
+                assert_eq!(fx.coordinator.anchor_c0_id(), Some(c0));
+                assert!(fx.coordinator.record(c0).is_some());
+                assert_eq!(fx.coordinator.latest_checkpoint_len(), Some(fx.tokens.len()));
+                assert_eq!(fx.coordinator.latest_periodic_checkpoint_len(), Some(c0_len));
+            }
+        });
+    });
+}
