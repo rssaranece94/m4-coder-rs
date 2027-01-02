@@ -75,8 +75,11 @@ args=(
   server
   --model "$model_manifest"
 )
-# Only pass --drafter-model when it is a separate manifest; bundled manifests load `draft.*` directly.
-if [[ -n "$drafter_manifest" && "$drafter_manifest" != "$model_manifest" && -f "$drafter_manifest" ]]; then
+# Only pass --drafter-model when explicitly set or when using a local manifest path (not a Mirai catalog ID
+# like `trymirai/Qwen4-35B-A3B-M`, which bundles its own `speculator/` directory).
+if [[ -n "${M4_CODER_DRAFTER_MANIFEST:-}" && "$M4_CODER_DRAFTER_MANIFEST" != "$model_manifest" && -f "$M4_CODER_DRAFTER_MANIFEST" ]]; then
+  args+=(--drafter-model "$M4_CODER_DRAFTER_MANIFEST")
+elif [[ "$model_manifest" == /* && -n "$drafter_manifest" && "$drafter_manifest" != "$model_manifest" && -f "$drafter_manifest" ]]; then
   args+=(--drafter-model "$drafter_manifest")
 fi
 

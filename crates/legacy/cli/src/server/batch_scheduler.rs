@@ -46,6 +46,7 @@ use uzu_engine::{
             state::LanguageModelState,
             stream::{LanguageModelInput, LanguageModelStreamOptions, SamplingMethod as UzuSamplingMethod},
         },
+        radix_cache::{CheckpointPolicy, HybridPrefixCoordinator, TieredCheckpointConfig},
     },
 };
 
@@ -682,6 +683,29 @@ async fn run_scheduler_loop(
         .create_empty_state(Some(max_ctx), default_seed)
         .expect("create reusable prefill_state");
 
+    // Persistent radix prefix + disk (.radx) coordinator for sequential solo turns.
+    let mut coordinator: Option<HybridPrefixCoordinator<Metal>> = {
+        let mut policy = CheckpointPolicy::default();
+        policy.auto_anchor_c0 = true;
+        let gov_arc = governor.clone().unwrap_or_else(|| Arc::clone(model.engine().governor()));
+        match HybridPrefixCoordinator::from_transformer_state(
+            prefill_state.transformer_state(),
+            policy,
+            TieredCheckpointConfig::default(),
+            gov_arc,
+            model.engine().context().as_ref(),
+        ) {
+            Ok(mut c) => {
+                c.set_disk_model_id(model_id.clone());
+                Some(c)
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "batch_scheduler: failed to init HybridPrefixCoordinator; solo turns will reset");
+                None
+            },
+        }
+    };
+
     let prepare_incoming = |req: BatchRequest| -> Option<PreparedRequest> {
         if req.sender.is_closed() {
             counters.disconnected_aborts.fetch_add(1, Ordering::Relaxed);
@@ -803,20 +827,93 @@ async fn run_scheduler_loop(
             alive
         });
 
-        // 2. Solo DFlash2 (`tree = 4`) fast path when exactly 1 request arrived and nothing else is active/waiting.
+        // 2. Solo DFlash2 (`tree = 4`/`8`) fast path when exactly 1 request arrived and nothing else is active/waiting.
         if active_slots.is_empty() && active_prefill.is_none() && waiting.len() == 1 {
             let _coder_guard = arbiter.as_ref().map(GpuPriorityArbiter::acquire_coder);
             let mut prep = waiting.pop_front().unwrap();
             let prefill_started_at = Instant::now();
-            if let Err(e) = reset_standalone_state(&mut prefill_state, max_ctx, &model, prep.seed) {
+
+            // Evict idle solo cache if MemoryGovernor headroom drops below 8 GiB.
+            if let Some(gov) = governor.as_ref() {
+                let snap = gov.snapshot();
+                if snap.wired_limit_bytes.saturating_sub(snap.effective_used_bytes) < MIN_FREE_HEADROOM_BYTES
+                    && prefill_state.transformer_state().context_length() > 0
+                {
+                    tracing::warn!(
+                        used_gib = snap.effective_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        "evicting idle solo KV cache due to low memory headroom"
+                    );
+                    if let Some(c) = coordinator.as_mut() {
+                        let _ = c.reset_state(prefill_state.transformer_state_mut(), true);
+                    }
+                    let _ = reset_standalone_state(&mut prefill_state, max_ctx, &model, prep.seed);
+                }
+            }
+
+            // Attempt sequential / cold-disk prefix reuse via HybridPrefixCoordinator.
+            let mut cached_tokens = 0usize;
+            if let Some(c) = coordinator.as_mut() {
+                let ctx = model.engine().context().as_ref();
+                let (tstate, spec_state) = prefill_state.transformer_and_speculator_mut();
+                match c.rewind_or_match_with_speculator(&prep.prompt_tokens, tstate, spec_state, true, ctx) {
+                    Ok(plan) => {
+                        let rem = prefill_state.transformer_state().context_length() as usize;
+                        let replay = if plan.restored_checkpoint_len > 0 {
+                            plan.replay_start
+                        } else if plan.matched_tokens >= rem && rem > 0 {
+                            rem
+                        } else {
+                            0
+                        };
+                        if replay > 0 && replay < prep.prompt_tokens.len() {
+                            if plan.matched_tokens > plan.restored_checkpoint_len && plan.restored_checkpoint_len > 0 {
+                                c.mark_branch_pending();
+                            }
+                            if prefill_state.tokens().len() < replay {
+                                prefill_state.set_tokens_prefix(&prep.prompt_tokens[..replay]);
+                            } else {
+                                prefill_state.truncate_tokens(replay);
+                            }
+                            cached_tokens = replay;
+                            tracing::info!(
+                                cached_tokens = replay,
+                                total_prompt_tokens = prep.prompt_tokens.len(),
+                                restore_us = plan.restore_elapsed_us,
+                                "batch_scheduler solo prefix-cache hit"
+                            );
+                        } else {
+                            // Full miss or exact duplicate prompt: reset cleanly so we always have >= 1 token to prefill.
+                            let _ = c.reset_state(prefill_state.transformer_state_mut(), true);
+                            prefill_state.truncate_tokens(0);
+                            if let Some(spec) = prefill_state.speculator_state_mut() {
+                                spec.set_context_length(0);
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(error = %e, "batch_scheduler solo rewind failed; resetting");
+                        if let Err(re) = reset_standalone_state(&mut prefill_state, max_ctx, &model, prep.seed) {
+                            send_error(&prep.req.sender, re);
+                            continue;
+                        }
+                    },
+                }
+                prefill_state.set_sampling_seed(prep.seed);
+            } else if let Err(e) = reset_standalone_state(&mut prefill_state, max_ctx, &model, prep.seed) {
                 send_error(&prep.req.sender, e);
                 continue;
             }
+
             let mut opts: LanguageModelStreamOptions = model.default_stream_options();
             opts.sampling_method = prep.sampling_method.clone();
             opts.max_thinking_tokens = prep.req.config.max_thinking_tokens;
-            let input = [LanguageModelInput::Tokens(&prep.prompt_tokens)];
-            let mut stream = match model.stream(&input, &mut prefill_state, opts) {
+            let suffix_tokens = &prep.prompt_tokens[cached_tokens..];
+            let input = [LanguageModelInput::Tokens(suffix_tokens)];
+            let mut stream = match if let Some(c) = coordinator.as_mut() {
+                model.stream_with_prefix_coordinator(&input, &mut prefill_state, c, opts)
+            } else {
+                model.stream(&input, &mut prefill_state, opts)
+            } {
                 Ok(s) => s,
                 Err(e) => {
                     send_error(&prep.req.sender, format!("solo stream start failed: {e}"));
@@ -872,7 +969,7 @@ async fn run_scheduler_loop(
                     &mut prep.encoding,
                     finish.clone(),
                     prep.prompt_tokens.len(),
-                    0,
+                    cached_tokens,
                     total_output,
                     prep.req.arrived_at,
                     prefill_started_at,
@@ -937,7 +1034,7 @@ async fn run_scheduler_loop(
                             &mut prep.encoding,
                             fin.clone(),
                             prep.prompt_tokens.len(),
-                            0,
+                            cached_tokens,
                             total_output,
                             prep.req.arrived_at,
                             prefill_started_at,
@@ -984,7 +1081,7 @@ async fn run_scheduler_loop(
                                 seed: prep.seed,
                                 token_limit: prep.token_limit,
                                 total_input_tokens: prep.prompt_tokens.len(),
-                                cached_input_tokens: 0,
+                                cached_input_tokens: cached_tokens,
                                 total_output_tokens: total_output,
                                 arrived_at: prep.req.arrived_at,
                                 prefill_started_at,
@@ -1050,6 +1147,32 @@ async fn run_scheduler_loop(
                     }
                     for idx in remove_indices.into_iter().rev() {
                         let s = active_slots.swap_remove(idx);
+                        // Preserve the last completed slot's KV/GDN/NGram state when draining back
+                        // to idle so the very next solo Hermes turn reuses the prefix cleanly.
+                        if active_slots.is_empty() && waiting.is_empty() && active_prefill.is_none() {
+                            let ctx = model.engine().context().as_ref();
+                            if let Err(e) = pool
+                                .export_slot_to_single_async(
+                                    ctx,
+                                    s.slot,
+                                    &page_tables[s.slot as usize],
+                                    &mut prefill_state,
+                                )
+                                .await
+                            {
+                                tracing::warn!(error = %e, "export_slot_to_single on burst drain failed");
+                            } else {
+                                if let Some(spec) = prefill_state.speculator_state_mut() {
+                                    // Clear stale DFlash draft KV after batched N>=2 decode.
+                                    spec.set_context_length(0);
+                                }
+                                tracing::info!(
+                                    slot = s.slot,
+                                    ctx_len = prefill_state.transformer_state().context_length(),
+                                    "exported last batched slot back to retained solo state"
+                                );
+                            }
+                        }
                         pool.release_slot(s.slot, &mut page_tables[s.slot as usize]);
                         drop(s._mem_guard);
                     }
