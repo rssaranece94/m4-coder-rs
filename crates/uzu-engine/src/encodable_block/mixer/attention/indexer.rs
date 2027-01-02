@@ -389,6 +389,74 @@ impl<B: Backend> IndexerCache<B> {
         }
     }
 
+    /// Snapshots full indexer cache state (`unpooled_keys`, `unpooled_rope`, `block_codes`, `block_scales`)
+    /// up to `prefix_len` for persistent disk caching.
+    pub fn snapshot_disk_bytes(
+        &self,
+        prefix_len: u32,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let unpooled_count = (prefix_len % self.compression_ratio) as usize;
+        let block_count = (prefix_len / self.compression_ratio) as usize;
+        let unpooled_key_bytes = unpooled_count * self.head_dim as usize * DataType::BF16.size_in_bytes();
+        let unpooled_rope_bytes = unpooled_count * 3 * size_of::<u32>();
+        let block_code_bytes = block_count * self.head_dim as usize;
+        let block_scale_bytes = block_count * DataType::BF16.size_in_bytes();
+
+        let unpooled_keys = self
+            .unpooled_keys
+            .cpu_bytes()
+            .map(|b| b[..unpooled_key_bytes.min(b.len())].to_vec())
+            .unwrap_or_default();
+        let unpooled_rope = self
+            .unpooled_rope_coordinates
+            .as_ref()
+            .and_then(|buf| buf.cpu_bytes().map(|b| b[..unpooled_rope_bytes.min(b.len())].to_vec()))
+            .unwrap_or_default();
+        let block_codes = self
+            .block_codes
+            .cpu_bytes()
+            .map(|b| b[..block_code_bytes.min(b.len())].to_vec())
+            .unwrap_or_default();
+        let block_scales = self
+            .block_scales
+            .as_ref()
+            .and_then(|buf| buf.cpu_bytes().map(|b| b[..block_scale_bytes.min(b.len())].to_vec()))
+            .unwrap_or_default();
+        (unpooled_keys, unpooled_rope, block_codes, block_scales)
+    }
+
+    /// Restores full indexer cache state from disk bytes.
+    pub fn restore_disk_bytes(
+        &mut self,
+        unpooled_keys: &[u8],
+        unpooled_rope: &[u8],
+        block_codes: &[u8],
+        block_scales: &[u8],
+    ) {
+        if !unpooled_keys.is_empty()
+            && let Some(dst) = self.unpooled_keys.cpu_bytes_mut()
+        {
+            dst[..unpooled_keys.len()].copy_from_slice(unpooled_keys);
+        }
+        if !unpooled_rope.is_empty()
+            && let Some(buf) = &mut self.unpooled_rope_coordinates
+            && let Some(dst) = buf.cpu_bytes_mut()
+        {
+            dst[..unpooled_rope.len()].copy_from_slice(unpooled_rope);
+        }
+        if !block_codes.is_empty()
+            && let Some(dst) = self.block_codes.cpu_bytes_mut()
+        {
+            dst[..block_codes.len()].copy_from_slice(block_codes);
+        }
+        if !block_scales.is_empty()
+            && let Some(buf) = &mut self.block_scales
+            && let Some(dst) = buf.cpu_bytes_mut()
+        {
+            dst[..block_scales.len()].copy_from_slice(block_scales);
+        }
+    }
+
     /// Validates/adjusts indexer state when rewinding without a snapshot.
     pub fn rewind(
         &mut self,

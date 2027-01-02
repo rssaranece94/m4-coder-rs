@@ -174,7 +174,11 @@ impl<B: Backend> SessionControl for UzuChatTokenBackendInstanceState<B> {
                 if mark_branch_pending {
                     self.coordinator.mark_branch_pending();
                 }
-                value.truncate_tokens(replay_start);
+                if value.tokens().len() < replay_start {
+                    value.set_tokens_prefix(&target_tokens[..replay_start]);
+                } else {
+                    value.truncate_tokens(replay_start);
+                }
                 Ok(SessionRewindReport {
                     matched_tokens: plan.matched_tokens,
                     restored_checkpoint_len: plan.restored_checkpoint_len,

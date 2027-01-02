@@ -18,6 +18,7 @@ use uzu_engine::{
     engine::{
         prewarm_config::describe_prewarm_pipelines,
         prompt_lookup_config::{PromptLookupConfig, prompt_lookup_config, set_prompt_lookup_config},
+        radix_cache::disk::describe_radix_cache_disk,
         restore_point_config::describe_prompt_restore_point,
         sidecar_routing::{SidecarRoutingMode, set_sidecar_routing_mode, sidecar_routing_mode},
         spec_depth_config::describe_spec_depth_control,
@@ -160,6 +161,7 @@ pub async fn run_server(
     tracing::info!("{}", lookup_config.describe());
     tracing::info!("{}", describe_spec_depth_control());
     tracing::info!("{}", describe_prewarm_pipelines());
+    tracing::info!("{}", describe_radix_cache_disk());
     tracing::info!("{}", describe_decode_qos());
     tracing::info!("{}", describe_prompt_restore_point());
     if let Some(warning) = &lookup_warning {

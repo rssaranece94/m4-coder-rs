@@ -36,7 +36,7 @@ use crate::{
 use crate::backends::common::{Buffer, Context, GlobalBufferCpuGpu};
 
 mod indexer;
-mod state;
+pub mod state;
 
 use indexer::Indexer;
 #[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]

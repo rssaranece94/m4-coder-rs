@@ -45,6 +45,16 @@ impl<B: Backend> LanguageModelState<B> {
         self.tokens.truncate(len);
     }
 
+    /// Replaces the tracked token history with `prefix` (used when resuming from a disk checkpoint
+    /// on a freshly created session whose in-memory token history is still empty).
+    pub fn set_tokens_prefix(
+        &mut self,
+        prefix: &[u64],
+    ) {
+        self.tokens.clear();
+        self.tokens.extend_from_slice(prefix);
+    }
+
     pub fn set_sampling_seed(
         &mut self,
         sampling_seed: u64,

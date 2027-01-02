@@ -54,6 +54,7 @@ use crate::engine::bridge::{
 pub struct UzuChatTokenBackendInstance<B: Backend> {
     engine: Arc<Engine<B>>,
     model: Arc<LanguageModel<B>>,
+    model_id: String,
     config: ChatConfig,
     stop_token_ids: Vec<i32>,
     grammar_tokenizer_key: TokenizerKey,
@@ -79,6 +80,7 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
         config: ChatConfig,
     ) -> Result<Self, ShojiBackendError> {
         let model_path = PathBuf::from(model_path);
+        let model_id = model_path.display().to_string();
         let drafter_path = crate::engine::bridge::backend::drafter_for_model(&model_path);
         let enable_ane_lfm3 = crate::engine::bridge::backend::ane_lfm3_for_model(&model_path);
         let model = engine
@@ -105,6 +107,7 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
         Ok(Self {
             engine,
             model: Arc::new(model),
+            model_id,
             config,
             stop_token_ids,
             grammar_tokenizer_key,
@@ -143,7 +146,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
             // The live serving path pins C0 only when Nagare supplies the renderer-derived
             // stable-prefix boundary. Do not guess an approximate 512-token anchor if it cannot.
             checkpoint_policy.auto_anchor_c0 = false;
-            let coordinator = HybridPrefixCoordinator::from_transformer_state(
+            let mut coordinator = HybridPrefixCoordinator::from_transformer_state(
                 value.transformer_state(),
                 checkpoint_policy,
                 TieredCheckpointConfig::default(),
@@ -151,6 +154,7 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
                 self.engine.context().as_ref(),
             )
             .map_err(|error| ShojiBackendError::from(error.to_string()))?;
+            coordinator.set_disk_model_id(self.model_id.clone());
             Ok(Box::new(
                 UzuChatTokenBackendInstanceState::new(
                     value,

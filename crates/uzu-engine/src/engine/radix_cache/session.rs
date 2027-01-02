@@ -9,13 +9,18 @@ use crate::{
         Backend, CommandBuffer, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
     },
     encodable_block::{
-        mixer::LayerStateSnapshot, stream_op::ngram_injection::NGramSnapshot, transformer::TransformerState,
+        mixer::{LayerStateSnapshot, attention::AttentionState},
+        stream_op::ngram_injection::NGramSnapshot,
+        transformer::TransformerState,
     },
     engine::{
         governor::MemoryGovernor,
         radix_cache::{
             CheckpointAnchorKind, CheckpointError, CheckpointId, CheckpointLayerSpec, CheckpointPolicy, CheckpointTier,
             TieredCheckpointConfig, TieredCheckpointManager, UnifiedRadixCache,
+            disk::{
+                self, DiskCheckpointHeader, DiskCheckpointWriter, DiskLayerMeta, DiskModelFingerprint, hash_tokens,
+            },
         },
     },
 };
@@ -83,6 +88,8 @@ pub struct HybridPrefixCoordinator<B: Backend> {
     next_checkpoint_id: u64,
     tier2_max_bytes: usize,
     max_radix_nodes: usize,
+    disk_writer: Option<DiskCheckpointWriter>,
+    disk_fingerprint: Option<DiskModelFingerprint>,
 }
 
 impl<B: Backend> HybridPrefixCoordinator<B> {
@@ -110,10 +117,42 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
 
         let tier2_max_bytes = config.tier2_max_bytes;
         let max_radix_nodes = config.max_radix_nodes;
+        let governor_model_id = config.governor_model_id.clone();
         let checkpoints = if layer_specs.is_empty() {
             None
         } else {
             Some(TieredCheckpointManager::new(context.clone_arc(), governor, layer_specs, config)?)
+        };
+
+        let (disk_writer, disk_fingerprint) = if let Some(dir) = disk::radix_cache_dir() {
+            let layer_kinds: Vec<String> = state
+                .states()
+                .iter()
+                .map(|layer_state| {
+                    if let Some(attn) = (layer_state.as_ref() as &dyn std::any::Any).downcast_ref::<AttentionState<B>>()
+                    {
+                        attn.disk_layer_kind()
+                    } else {
+                        let (conv_bytes, ssm_bytes) = layer_state.recurrent_byte_sizes();
+                        if conv_bytes > 0 {
+                            format!("recurrent:{conv_bytes}:{ssm_bytes}")
+                        } else {
+                            "empty".to_string()
+                        }
+                    }
+                })
+                .collect();
+            let kv_layout = std::env::var("UZU_KV_LAYOUT").unwrap_or_else(|_| "int8_wht".to_string());
+            let fp = DiskModelFingerprint {
+                model_id: governor_model_id,
+                kv_layout,
+                num_layers: layer_kinds.len(),
+                layer_kinds,
+            };
+            let writer = DiskCheckpointWriter::new(dir, disk::radix_cache_max_bytes());
+            (Some(writer), Some(fp))
+        } else {
+            (None, None)
         };
 
         Ok(Self {
@@ -126,7 +165,358 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             next_checkpoint_id: 1,
             tier2_max_bytes,
             max_radix_nodes,
+            disk_writer,
+            disk_fingerprint,
         })
+    }
+
+    /// Updates the model identifier stored in persistent disk checkpoint fingerprints.
+    pub fn set_disk_model_id(
+        &mut self,
+        model_id: String,
+    ) {
+        if let Some(fp) = &mut self.disk_fingerprint {
+            fp.model_id = model_id;
+        }
+    }
+
+    /// Flushes any queued background disk checkpoint writes.
+    pub fn flush_disk_writes(&self) {
+        if let Some(writer) = &self.disk_writer {
+            writer.flush();
+        }
+    }
+
+    /// Snapshots active KV + recurrent state to staging buffers and enqueues an atomic async disk write.
+    /// No-op when `UZU_RADIX_CACHE_DIR` is unset, `tokens.len() < 512`, or an unaccepted suffix exists.
+    pub fn persist_state_to_disk(
+        &self,
+        tokens: &[u64],
+        state: &TransformerState<B>,
+        context: &B::Context,
+    ) -> Result<bool, CheckpointError<B>> {
+        use crate::backends::common::GlobalGpuBuffer;
+
+        let (Some(writer), Some(fp)) = (&self.disk_writer, &self.disk_fingerprint) else {
+            return Ok(false);
+        };
+        let token_len = state.context_length();
+        if token_len < 512 || state.has_unaccepted_suffix() || tokens.len() < token_len as usize {
+            return Ok(false);
+        }
+        let prefix = tokens[..token_len as usize].to_vec();
+        let prefix_hash = hash_tokens(&prefix);
+        let target_path = writer.dir().join(format!("{prefix_hash:016x}-{token_len}.radx"));
+        if target_path.exists() {
+            return Ok(false);
+        }
+
+        enum StagedLayer<B: Backend> {
+            Attention(crate::encodable_block::mixer::attention::state::DiskAttentionSnapshot<B>),
+            Recurrent {
+                conv: B::GlobalGpuBuffer,
+                ssm: Option<B::GlobalGpuBuffer>,
+            },
+            Empty,
+        }
+
+        let mut cb = context
+            .create_command_buffer(Some("radix_disk_snapshot"), None)
+            .map_err(CheckpointError::Backend)?;
+        let mut staged = Vec::with_capacity(state.states().len());
+        for layer_state in state.states() {
+            if let Some(attn) = (layer_state.as_ref() as &dyn std::any::Any).downcast_ref::<AttentionState<B>>() {
+                let snap = attn.encode_disk_snapshot(&mut cb).map_err(CheckpointError::Backend)?;
+                staged.push(StagedLayer::Attention(snap));
+            } else {
+                let (conv_bytes, ssm_bytes) = layer_state.recurrent_byte_sizes();
+                if conv_bytes > 0 {
+                    let mut conv = context.create_buffer_gpu(conv_bytes).map_err(CheckpointError::Backend)?;
+                    let mut ssm = (ssm_bytes > 0)
+                        .then(|| context.create_buffer_gpu(ssm_bytes))
+                        .transpose()
+                        .map_err(CheckpointError::Backend)?;
+                    layer_state
+                        .snapshot_to_gpu(&mut conv, ssm.as_mut(), &mut cb)
+                        .map_err(CheckpointError::Backend)?;
+                    staged.push(StagedLayer::Recurrent {
+                        conv,
+                        ssm,
+                    });
+                } else {
+                    staged.push(StagedLayer::Empty);
+                }
+            }
+        }
+        let pending = cb.end_encoding().submit();
+        futures::executor::block_on(pending.wait_until_completed()).map_err(CheckpointError::Backend)?;
+
+        let mut layers_meta = Vec::with_capacity(staged.len());
+        let mut payload = Vec::new();
+        for item in staged {
+            match item {
+                StagedLayer::Attention(s) => {
+                    let push_opt = |payload: &mut Vec<u8>, opt: Option<B::GlobalGpuBuffer>| -> usize {
+                        if let Some(buf) = opt
+                            && let Some(bytes) = buf.cpu_bytes()
+                        {
+                            payload.extend_from_slice(bytes);
+                            bytes.len()
+                        } else {
+                            0
+                        }
+                    };
+                    let k_codes_len = push_opt(&mut payload, s.k_codes);
+                    let v_codes_len = push_opt(&mut payload, s.v_codes);
+                    let k_scales_len = push_opt(&mut payload, s.k_scales);
+                    let v_scales_len = push_opt(&mut payload, s.v_scales);
+                    payload.extend_from_slice(&s.bf16_sinks);
+                    payload.extend_from_slice(&s.k_mean);
+                    payload.extend_from_slice(&s.idx_unpooled_keys);
+                    payload.extend_from_slice(&s.idx_unpooled_rope);
+                    payload.extend_from_slice(&s.idx_block_codes);
+                    payload.extend_from_slice(&s.idx_block_scales);
+                    layers_meta.push(DiskLayerMeta::Attention {
+                        is_paged: s.is_paged,
+                        context_length: s.context_length,
+                        rope_position: s.rope_position,
+                        k_mean_ready: s.k_mean_ready,
+                        paged_tpp: s.paged_tpp,
+                        paged_num_kv_heads: s.paged_num_kv_heads,
+                        paged_end_page: s.paged_end_page,
+                        k_codes_len,
+                        v_codes_len,
+                        k_scales_len,
+                        v_scales_len,
+                        bf16_sinks_len: s.bf16_sinks.len(),
+                        k_mean_len: s.k_mean.len(),
+                        idx_unpooled_keys_len: s.idx_unpooled_keys.len(),
+                        idx_unpooled_rope_len: s.idx_unpooled_rope.len(),
+                        idx_block_codes_len: s.idx_block_codes.len(),
+                        idx_block_scales_len: s.idx_block_scales.len(),
+                    });
+                },
+                StagedLayer::Recurrent {
+                    conv,
+                    ssm,
+                } => {
+                    let conv_bytes = conv.cpu_bytes().unwrap_or(&[]);
+                    payload.extend_from_slice(conv_bytes);
+                    let ssm_len = if let Some(ssm_buf) = ssm.as_ref()
+                        && let Some(bytes) = ssm_buf.cpu_bytes()
+                    {
+                        payload.extend_from_slice(bytes);
+                        bytes.len()
+                    } else {
+                        0
+                    };
+                    layers_meta.push(DiskLayerMeta::Recurrent {
+                        conv_len: conv_bytes.len(),
+                        ssm_len,
+                    });
+                },
+                StagedLayer::Empty => layers_meta.push(DiskLayerMeta::Empty),
+            }
+        }
+
+        let header = DiskCheckpointHeader {
+            fingerprint: fp.clone(),
+            token_len,
+            prefix_hash,
+            tokens: prefix,
+            layers: layers_meta,
+        };
+        writer.enqueue(header, payload);
+        Ok(true)
+    }
+
+    /// Attempts to load a strictly longer exact-prefix checkpoint from `UZU_RADIX_CACHE_DIR`.
+    fn try_load_from_disk(
+        &mut self,
+        target_tokens: &[u64],
+        in_mem_matched: usize,
+        state: &mut TransformerState<B>,
+        context: &B::Context,
+        start: Instant,
+    ) -> Result<Option<PrefixResumePlan>, CheckpointError<B>> {
+        use crate::backends::common::{CpuBuffer, GlobalBufferCpuGpu};
+
+        let (Some(writer), Some(fp)) = (&self.disk_writer, &self.disk_fingerprint) else {
+            return Ok(None);
+        };
+        let Some((path, disk_len)) = disk::find_best_prefix_checkpoint(writer.dir(), fp, target_tokens) else {
+            return Ok(None);
+        };
+        if (disk_len as usize) <= in_mem_matched {
+            return Ok(None);
+        }
+        let (header, payload) = match disk::read_checkpoint(&path, fp) {
+            Ok(data) => data,
+            Err(err) => {
+                eprintln!("[radix-disk] ignoring invalid checkpoint {}: {err}", path.display());
+                return Ok(None);
+            },
+        };
+        if header.layers.len() != state.states().len() {
+            eprintln!(
+                "[radix-disk] ignoring layer-count mismatch in {} ({} != {})",
+                path.display(),
+                header.layers.len(),
+                state.states().len()
+            );
+            return Ok(None);
+        }
+
+        let mut cursor = 0usize;
+        let mut take = |len: usize| -> Option<&[u8]> {
+            let end = cursor.checked_add(len)?;
+            let slice = payload.get(cursor..end)?;
+            cursor = end;
+            Some(slice)
+        };
+
+        let mut cb = context
+            .create_command_buffer(Some("radix_disk_restore"), None)
+            .map_err(CheckpointError::Backend)?;
+        let mut staging_keepalive: Vec<B::GlobalGpuBuffer> = Vec::new();
+        for (layer_state, meta) in state.states_mut().iter_mut().zip(&header.layers) {
+            match meta {
+                DiskLayerMeta::Attention {
+                    context_length,
+                    rope_position,
+                    k_mean_ready,
+                    paged_end_page,
+                    k_codes_len,
+                    v_codes_len,
+                    k_scales_len,
+                    v_scales_len,
+                    bf16_sinks_len,
+                    k_mean_len,
+                    idx_unpooled_keys_len,
+                    idx_unpooled_rope_len,
+                    idx_block_codes_len,
+                    idx_block_scales_len,
+                    ..
+                } => {
+                    let Some(attn) =
+                        (layer_state.as_mut() as &mut dyn std::any::Any).downcast_mut::<AttentionState<B>>()
+                    else {
+                        eprintln!("[radix-disk] layer type mismatch on attention restore");
+                        return Ok(None);
+                    };
+                    let (
+                        Some(kc),
+                        Some(vc),
+                        Some(ks),
+                        Some(vs),
+                        Some(sinks),
+                        Some(kmean),
+                        Some(ik),
+                        Some(ir),
+                        Some(ibc),
+                        Some(ibs),
+                    ) = (
+                        take(*k_codes_len),
+                        take(*v_codes_len),
+                        take(*k_scales_len),
+                        take(*v_scales_len),
+                        take(*bf16_sinks_len),
+                        take(*k_mean_len),
+                        take(*idx_unpooled_keys_len),
+                        take(*idx_unpooled_rope_len),
+                        take(*idx_block_codes_len),
+                        take(*idx_block_scales_len),
+                    )
+                    else {
+                        eprintln!("[radix-disk] truncated payload in {}", path.display());
+                        return Ok(None);
+                    };
+                    attn.encode_disk_restore(
+                        *context_length,
+                        *rope_position,
+                        *k_mean_ready,
+                        *paged_end_page,
+                        kc,
+                        vc,
+                        ks,
+                        vs,
+                        sinks,
+                        kmean,
+                        ik,
+                        ir,
+                        ibc,
+                        ibs,
+                        &mut staging_keepalive,
+                        &mut cb,
+                    )
+                    .map_err(CheckpointError::Backend)?;
+                },
+                DiskLayerMeta::Recurrent {
+                    conv_len,
+                    ssm_len,
+                } => {
+                    let (Some(conv_bytes), Some(ssm_bytes)) = (take(*conv_len), take(*ssm_len)) else {
+                        eprintln!("[radix-disk] truncated recurrent payload in {}", path.display());
+                        return Ok(None);
+                    };
+                    let mut conv_buf = context.create_buffer_cpu_gpu(*conv_len).map_err(CheckpointError::Backend)?;
+                    conv_buf.copyin(conv_bytes);
+                    let conv_buf = conv_buf.handoff().map_err(CheckpointError::Backend)?;
+                    let ssm_buf = if *ssm_len > 0 {
+                        let mut b = context.create_buffer_cpu_gpu(*ssm_len).map_err(CheckpointError::Backend)?;
+                        b.copyin(ssm_bytes);
+                        Some(b.handoff().map_err(CheckpointError::Backend)?)
+                    } else {
+                        None
+                    };
+                    layer_state
+                        .restore_from_gpu(&conv_buf, ssm_buf.as_ref(), false, &mut cb)
+                        .map_err(CheckpointError::Backend)?;
+                    staging_keepalive.push(conv_buf);
+                    if let Some(b) = ssm_buf {
+                        staging_keepalive.push(b);
+                    }
+                },
+                DiskLayerMeta::Empty => {},
+            }
+        }
+        let pending = cb.end_encoding().submit();
+        futures::executor::block_on(pending.wait_until_completed()).map_err(CheckpointError::Backend)?;
+        drop(staging_keepalive);
+
+        state.set_context_length(header.token_len);
+        let ckpt_id = CheckpointId(self.next_checkpoint_id);
+        self.next_checkpoint_id += 1;
+        let _ = self.radix_cache.insert_prefix(
+            &header.tokens,
+            Some(CheckpointAnchorKind::PeriodicBoundary),
+            Some(ckpt_id),
+        );
+        self.records.insert(
+            ckpt_id,
+            HybridCheckpointRecord {
+                checkpoint_id: ckpt_id,
+                token_len: header.token_len,
+                rope_positions: Vec::new(),
+                layer_snapshots: Vec::new(),
+                stream_op_snapshots: Vec::new(),
+            },
+        );
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        eprintln!(
+            "[radix-disk] restored {} tok ({:.1} MiB) from {} in {:.1} ms",
+            header.token_len,
+            payload.len() as f64 / (1024.0 * 1024.0),
+            path.display(),
+            elapsed_us as f64 / 1000.0
+        );
+        Ok(Some(PrefixResumePlan {
+            matched_tokens: header.token_len as usize,
+            restored_checkpoint_len: header.token_len as usize,
+            replay_start: header.token_len as usize,
+            reclaimed_sparse_bytes: 0,
+            restore_elapsed_us: elapsed_us,
+        }))
     }
 
     /// Returns a reference to the underlying [`UnifiedRadixCache`].
@@ -411,6 +801,14 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         context: &B::Context,
     ) -> Result<PrefixResumePlan, CheckpointError<B>> {
         let start = Instant::now();
+        // On a cold restart (or when disk holds a strictly longer exact prefix than RAM),
+        // restore directly from UZU_RADIX_CACHE_DIR before falling back to in-memory ancestors.
+        let initial_match = self.radix_cache.match_prefix(target_tokens);
+        if let Some(plan) =
+            self.try_load_from_disk(target_tokens, initial_match.matched_tokens, state, context, start)?
+        {
+            return Ok(plan);
+        }
         loop {
             let radix_match = self.radix_cache.match_prefix(target_tokens);
 
