@@ -28,9 +28,13 @@
 #   UZU_KV_LAYOUT=int8_wht       KV cache layout (default: int8_wht). Set UZU_KV_LAYOUT=paged (K8V4) to activate 4-stream
 #                                continuous batching (or paged_bf16 for lossless 16-bit KV, paged_nvfp4 for compact KV)
 #   UZU_MAX_CONCURRENT_SEQS=4    concurrent primary streams when a paged KV layout is active (default 4 on paged, 1 else; max 6)
+#   UZU_MAX_CONTEXT_LENGTH=524288  optional context cap (up to 512K) propagated to both solo DFlash2 and BatchScheduler
+#   UZU_MAX_PHYSICAL_BLOCKS=1280 optional override for sparse KV pool blocks (auto-sized >= 1024 at 512K)
 #   UZU_PREFILL_CHUNK_TOKENS=1024  chunked prefill step size interleaved between batched decode ticks (default: 1024)
 #   UZU_RADIX_CACHE_DIR=<dir>    optional NVMe directory for persistent radix + DFlash2 checkpoints (off when unset;
-#                                capped by UZU_RADIX_CACHE_MAX_GB, default 8 GiB)
+#                                capped by UZU_RADIX_CACHE_MAX_GB, default 8 GiB; use 24 for 400K sessions)
+#   UZU_TIER2_CHECKPOINT_MAX_MB=4096  optional Tier-2 host checkpoint RAM budget in MiB (default: 1024)
+#   UZU_HIGH_CTX_CHECKPOINT_INTERVAL=65536  periodic checkpoint spacing above 64K tokens (default: 65536)
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,8 +75,11 @@ args=(
   server
   --model "$model_manifest"
 )
-# Only pass --drafter-model when it is a separate manifest; bundled manifests load `draft.*` directly.
-if [[ -n "$drafter_manifest" && "$drafter_manifest" != "$model_manifest" && -f "$drafter_manifest" ]]; then
+# Only pass --drafter-model when explicitly set or when using a local manifest path (not a Mirai catalog ID
+# like `trymirai/Qwen4-35B-A3B-M`, which bundles its own `speculator/` directory).
+if [[ -n "${M4_CODER_DRAFTER_MANIFEST:-}" && "$M4_CODER_DRAFTER_MANIFEST" != "$model_manifest" && -f "$M4_CODER_DRAFTER_MANIFEST" ]]; then
+  args+=(--drafter-model "$M4_CODER_DRAFTER_MANIFEST")
+elif [[ "$model_manifest" == /* && -n "$drafter_manifest" && "$drafter_manifest" != "$model_manifest" && -f "$drafter_manifest" ]]; then
   args+=(--drafter-model "$drafter_manifest")
 fi
 
@@ -138,6 +145,22 @@ if [[ "${M4_CODER_ENGINE_FLAGS:-1}" != "0" ]]; then
   if [[ -n "${UZU_MAX_CONCURRENT_SEQS:-}" ]]; then
     export UZU_MAX_CONCURRENT_SEQS
     engine_flags+=(UZU_MAX_CONCURRENT_SEQS)
+  fi
+  if [[ -n "${UZU_MAX_CONTEXT_LENGTH:-}" ]]; then
+    export UZU_MAX_CONTEXT_LENGTH
+    engine_flags+=(UZU_MAX_CONTEXT_LENGTH)
+  fi
+  if [[ -n "${UZU_MAX_PHYSICAL_BLOCKS:-}" ]]; then
+    export UZU_MAX_PHYSICAL_BLOCKS
+    engine_flags+=(UZU_MAX_PHYSICAL_BLOCKS)
+  fi
+  if [[ -n "${UZU_TIER2_CHECKPOINT_MAX_MB:-}" ]]; then
+    export UZU_TIER2_CHECKPOINT_MAX_MB
+    engine_flags+=(UZU_TIER2_CHECKPOINT_MAX_MB)
+  fi
+  if [[ -n "${UZU_HIGH_CTX_CHECKPOINT_INTERVAL:-}" ]]; then
+    export UZU_HIGH_CTX_CHECKPOINT_INTERVAL
+    engine_flags+=(UZU_HIGH_CTX_CHECKPOINT_INTERVAL)
   fi
   export UZU_PREFILL_CHUNK_TOKENS="${UZU_PREFILL_CHUNK_TOKENS:-1024}"
   engine_flags+=(UZU_PREFILL_CHUNK_TOKENS)

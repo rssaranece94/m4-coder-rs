@@ -67,6 +67,10 @@ fn radix_tree_hybrid_prefix_match_and_branch_junction() {
     assert_eq!(low_policy.periodic_interval_tokens, MIN_PERIODIC_CHECKPOINT_INTERVAL);
     let high_policy = CheckpointPolicy::with_periodic_interval(65_536);
     assert_eq!(high_policy.periodic_interval_tokens, MAX_PERIODIC_CHECKPOINT_INTERVAL);
+    // Above 64K tokens, periodic capture throttles to high_context_interval_tokens (default 65,536).
+    assert!(!high_policy.should_capture_periodic(65_536, 81_920));
+    assert!(high_policy.should_capture_periodic(65_536, 131_072));
+    assert!(high_policy.should_capture_periodic(0, 16_384));
     let policy = CheckpointPolicy::with_periodic_interval(8_192);
     assert_eq!(policy.classify_checkpoint(false, 0, 512, false), Some(CheckpointAnchorKind::PinnedAnchorC0));
     assert_eq!(policy.classify_checkpoint(true, 512, 8_704, false), Some(CheckpointAnchorKind::PeriodicBoundary));

@@ -30,15 +30,35 @@ pub const MIN_PERIODIC_CHECKPOINT_INTERVAL: usize = 8_192;
 /// Maximum periodic checkpoint interval in tokens (`16384`).
 pub const MAX_PERIODIC_CHECKPOINT_INTERVAL: usize = 16_384;
 
+/// Context length above which periodic checkpoints switch to the wider high-context interval.
+pub const HIGH_CONTEXT_THRESHOLD_TOKENS: usize = 65_536;
+
+/// Default periodic checkpoint interval above [`HIGH_CONTEXT_THRESHOLD_TOKENS`] (`65536`).
+pub const DEFAULT_HIGH_CTX_CHECKPOINT_INTERVAL: usize = 65_536;
+
+/// Environment variable overriding [`DEFAULT_HIGH_CTX_CHECKPOINT_INTERVAL`].
+pub const HIGH_CTX_CHECKPOINT_INTERVAL_ENV: &str = "UZU_HIGH_CTX_CHECKPOINT_INTERVAL";
+
 /// Default token boundary for auto-anchoring `C0` (`512`).
 pub const DEFAULT_ANCHOR_C0_TOKENS: usize = 512;
 
-/// Policy governing automatic `C0` anchoring, periodic checkpoint spacing (`8192..=16384`),
+fn high_ctx_checkpoint_interval_from_env() -> usize {
+    std::env::var(HIGH_CTX_CHECKPOINT_INTERVAL_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v >= MIN_PERIODIC_CHECKPOINT_INTERVAL)
+        .unwrap_or(DEFAULT_HIGH_CTX_CHECKPOINT_INTERVAL)
+}
+
+/// Policy governing automatic `C0` anchoring, periodic checkpoint spacing (`8192..=16384`,
+/// widening to `UZU_HIGH_CTX_CHECKPOINT_INTERVAL` default `65536` above `65536` tokens),
 /// and branch-junction detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointPolicy {
-    /// Token interval between periodic checkpoints, clamped to `8192..=16384`.
+    /// Token interval between periodic checkpoints below 64K, clamped to `8192..=16384`.
     pub periodic_interval_tokens: usize,
+    /// Token interval between periodic checkpoints above [`HIGH_CONTEXT_THRESHOLD_TOKENS`].
+    pub high_context_interval_tokens: usize,
     /// Whether to automatically pin an initial `C0` anchor (`PinnedAnchorC0`).
     pub auto_anchor_c0: bool,
     /// Minimum prefix token length at which `C0` is anchored when `auto_anchor_c0` is enabled.
@@ -51,6 +71,7 @@ impl Default for CheckpointPolicy {
     fn default() -> Self {
         Self {
             periodic_interval_tokens: MIN_PERIODIC_CHECKPOINT_INTERVAL,
+            high_context_interval_tokens: high_ctx_checkpoint_interval_from_env(),
             auto_anchor_c0: true,
             anchor_c0_tokens: DEFAULT_ANCHOR_C0_TOKENS,
             detect_branches: true,
@@ -68,14 +89,20 @@ impl CheckpointPolicy {
         }
     }
 
-    /// Returns `true` when `current_tokens` has advanced by at least `periodic_interval_tokens`
-    /// past `last_checkpoint_tokens`.
+    /// Returns `true` when `current_tokens` has advanced by at least the active periodic interval
+    /// past `last_checkpoint_tokens` (widening above [`HIGH_CONTEXT_THRESHOLD_TOKENS`] to avoid
+    /// multi-GB checkpoint thrashing on 400K–512K sessions).
     pub fn should_capture_periodic(
         &self,
         last_checkpoint_tokens: usize,
         current_tokens: usize,
     ) -> bool {
-        current_tokens.saturating_sub(last_checkpoint_tokens) >= self.periodic_interval_tokens
+        let interval = if current_tokens > HIGH_CONTEXT_THRESHOLD_TOKENS {
+            self.high_context_interval_tokens.max(self.periodic_interval_tokens)
+        } else {
+            self.periodic_interval_tokens
+        };
+        current_tokens.saturating_sub(last_checkpoint_tokens) >= interval
     }
 
     /// Determines the anchor classification for a checkpoint captured at `current_tokens`.

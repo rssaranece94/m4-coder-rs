@@ -323,12 +323,28 @@ pub async fn run_server(
     } else {
         let thinking_support = ThinkingSupport::for_model(&resolved);
         let coder_context_length = model_context_length(&engine, &resolved).await;
+        let requested_ctx = crate::server::batch_scheduler::max_context_length_from_env();
+        let effective_coder_ctx = match (requested_ctx, coder_context_length) {
+            (Some(req), Some(limit)) => Some(req.min(limit)),
+            (Some(req), None) => Some(req),
+            (None, limit) => limit,
+        };
         let chat_config = seed.map_or_else(ChatConfig::default, |seed| {
             ChatConfig::default().with_sampling_seed(SamplingSeed::Custom {
                 seed,
             })
         });
-        let session = engine.chat(resolved.clone(), chat_config.clone()).await.context("Failed to create chat session")?;
+        let coder_chat_config = match requested_ctx {
+            Some(length) => {
+                tracing::info!(max_context_length = length, "UZU_MAX_CONTEXT_LENGTH applied to primary session");
+                chat_config.clone().with_context_length(uzu::types::basic::ContextLength::Custom {
+                    length: effective_coder_ctx.unwrap_or(length) as i64,
+                })
+            },
+            None => chat_config.clone(),
+        };
+        let session =
+            engine.chat(resolved.clone(), coder_chat_config).await.context("Failed to create chat session")?;
         let sidecar = if let Some(sidecar_resolved) = resolved_sidecar {
             let sidecar_thinking = ThinkingSupport::for_model(&sidecar_resolved);
             let sidecar_context_length = model_context_length(&engine, &sidecar_resolved).await;
@@ -388,7 +404,7 @@ pub async fn run_server(
                 thinking_support,
                 prefix_cache,
                 cache_tainted: Arc::default(),
-                context_length: coder_context_length,
+                context_length: effective_coder_ctx,
                 ane_prefill: false,
             },
             sidecar,
