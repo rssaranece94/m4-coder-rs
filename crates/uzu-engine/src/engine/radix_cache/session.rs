@@ -55,6 +55,8 @@ pub struct PrefixResumePlan {
     pub reclaimed_sparse_bytes: usize,
     /// Wall-clock microseconds spent restoring/rewinding state.
     pub restore_elapsed_us: u64,
+    /// `true` when the exact live-state continuation fast path skipped the GPU copy.
+    pub live_fast_path: bool,
 }
 
 /// Telemetry emitted after rewinding a live session to pinned `Anchor C0` for episode compaction.
@@ -109,12 +111,20 @@ pub struct HybridPrefixCoordinator<B: Backend> {
     records: HashMap<CheckpointId, HybridCheckpointRecord>,
     anchor_c0_id: Option<CheckpointId>,
     last_frontier_id: Option<CheckpointId>,
+    /// Checkpoint id that the live `TransformerState` currently matches verbatim.
+    /// Set only immediately after capturing a checkpoint with `!state.has_unaccepted_suffix()`;
+    /// cleared unconditionally on any mutation, rewind, reset, error, abort, or batch export/import.
+    live_state_ckpt_id: Option<CheckpointId>,
+    /// `DFlashState::context_length()` observed when `live_state_ckpt_id` was captured.
+    live_state_spec_ctx_len: Option<u32>,
     branch_pending: bool,
     next_checkpoint_id: u64,
     tier2_max_bytes: usize,
     max_radix_nodes: usize,
     disk_writer: Option<DiskCheckpointWriter>,
     disk_fingerprint: Option<DiskModelFingerprint>,
+    /// Counts actual `find_best_prefix_checkpoint()` directory scans performed.
+    disk_scan_count: usize,
 }
 
 impl<B: Backend> HybridPrefixCoordinator<B> {
@@ -187,12 +197,15 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             records: HashMap::new(),
             anchor_c0_id: None,
             last_frontier_id: None,
+            live_state_ckpt_id: None,
+            live_state_spec_ctx_len: None,
             branch_pending: false,
             next_checkpoint_id: 1,
             tier2_max_bytes,
             max_radix_nodes,
             disk_writer,
             disk_fingerprint,
+            disk_scan_count: 0,
         })
     }
 
@@ -457,6 +470,10 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         let (Some(writer), Some(fp)) = (&self.disk_writer, &self.disk_fingerprint) else {
             return Ok(None);
         };
+        if in_mem_matched >= target_tokens.len() || !writer.has_strictly_longer_than(in_mem_matched) {
+            return Ok(None);
+        }
+        self.disk_scan_count = self.disk_scan_count.wrapping_add(1);
         let Some((path, disk_len)) = disk::find_best_prefix_checkpoint(writer.dir(), fp, target_tokens) else {
             return Ok(None);
         };
@@ -753,6 +770,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             replay_start: header.token_len as usize,
             reclaimed_sparse_bytes: 0,
             restore_elapsed_us: elapsed_us,
+            live_fast_path: false,
         }))
     }
 
@@ -833,6 +851,44 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         evicted
     }
 
+    /// Returns the checkpoint id that the live state is currently verified to match verbatim, if any.
+    pub fn live_state_ckpt_id(&self) -> Option<CheckpointId> {
+        self.live_state_ckpt_id
+    }
+
+    /// Unconditionally invalidates the tracked live-state checkpoint. Call on any prefill/decode
+    /// append, rewind, reset, error, disconnect, abort, or solo <-> batched export/import.
+    pub fn invalidate_live_state(&mut self) {
+        self.live_state_ckpt_id = None;
+        self.live_state_spec_ctx_len = None;
+    }
+
+    /// Records the `DFlashState::context_length()` matching the most recently captured live checkpoint.
+    pub fn set_live_state_speculator_ctx(
+        &mut self,
+        spec_ctx_len: Option<u32>,
+    ) {
+        if self.live_state_ckpt_id.is_some() {
+            self.live_state_spec_ctx_len = spec_ctx_len;
+        }
+    }
+
+    /// Number of times `try_load_from_disk()` actually scanned `UZU_RADIX_CACHE_DIR`.
+    pub fn disk_scan_count(&self) -> usize {
+        self.disk_scan_count
+    }
+
+    /// Attaches a disk checkpoint writer and fingerprint (for tests and custom wiring).
+    #[cfg(test)]
+    pub(crate) fn set_disk_cache_for_test(
+        &mut self,
+        writer: DiskCheckpointWriter,
+        fingerprint: DiskModelFingerprint,
+    ) {
+        self.disk_writer = Some(writer);
+        self.disk_fingerprint = Some(fingerprint);
+    }
+
     /// Drops the record and recurrent checkpoint for `ckpt_id`. A checkpoint that is currently
     /// leased is removed as soon as its lease is released, so nothing leaks.
     fn release_checkpoint_resources(
@@ -845,6 +901,9 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         }
         if self.last_frontier_id == Some(ckpt_id) {
             self.last_frontier_id = None;
+        }
+        if self.live_state_ckpt_id == Some(ckpt_id) {
+            self.invalidate_live_state();
         }
         if let Some(manager) = &self.checkpoints {
             manager.remove_deferred(ckpt_id);
@@ -1012,6 +1071,12 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         if matches!(anchor, CheckpointAnchorKind::BranchJunction) {
             self.branch_pending = false;
         }
+        if !state.has_unaccepted_suffix() {
+            self.live_state_ckpt_id = Some(ckpt_id);
+            self.live_state_spec_ctx_len = None;
+        } else {
+            self.invalidate_live_state();
+        }
         self.next_checkpoint_id = self.next_checkpoint_id.wrapping_add(1);
         self.enforce_cache_limits(Some(ckpt_id));
         Ok(ckpt_id)
@@ -1117,6 +1182,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         context: &B::Context,
     ) -> Result<PrefixResumePlan, CheckpointError<B>> {
         let start = Instant::now();
+        let spec_ctx_len = speculator.as_deref().map(DFlashState::context_length);
         // On a cold restart (or when disk holds a strictly longer exact prefix than RAM),
         // restore directly from UZU_RADIX_CACHE_DIR before falling back to in-memory ancestors.
         let initial_match = self.radix_cache.match_prefix(target_tokens);
@@ -1128,6 +1194,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             context,
             start,
         )? {
+            self.invalidate_live_state();
             return Ok(plan);
         }
         loop {
@@ -1137,6 +1204,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                 // A cache match without a checkpoint is still useful: preserve the live
                 // recurrent state and let the caller replay from the matched prefix.
                 // Clearing to token zero here discarded reusable prefix work.
+                self.invalidate_live_state();
                 let reclaimed_sparse_bytes = if radix_match.matched_tokens == 0 && state.context_length() > 0 {
                     reset_state_to_empty(state, unmap_freed_sparse)?
                 } else {
@@ -1148,8 +1216,29 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                     replay_start: radix_match.matched_tokens,
                     reclaimed_sparse_bytes,
                     restore_elapsed_us: start.elapsed().as_micros() as u64,
+                    live_fast_path: false,
                 });
             };
+
+            let can_use_live_fast_path = self.live_state_ckpt_id == Some(ckpt_id)
+                && self.live_state_spec_ctx_len == spec_ctx_len
+                && !state.has_unaccepted_suffix()
+                && self.records.get(&ckpt_id).is_some_and(|r| state.context_length() == r.token_len);
+            if can_use_live_fast_path {
+                let ckpt_len = self.records[&ckpt_id].token_len as usize;
+                self.enforce_cache_limits(Some(ckpt_id));
+                return Ok(PrefixResumePlan {
+                    matched_tokens: radix_match.matched_tokens,
+                    restored_checkpoint_len: ckpt_len,
+                    replay_start: ckpt_len,
+                    reclaimed_sparse_bytes: 0,
+                    restore_elapsed_us: start.elapsed().as_micros() as u64,
+                    live_fast_path: true,
+                });
+            }
+
+            // Full restore mutates/rewinds `state`; invalidate the tracked live checkpoint id first.
+            self.invalidate_live_state();
 
             match self.restore_checkpoint_internal(
                 ckpt_id,
@@ -1183,6 +1272,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                         replay_start: 0,
                         reclaimed_sparse_bytes: 0,
                         restore_elapsed_us: start.elapsed().as_micros() as u64,
+                        live_fast_path: false,
                     });
                 },
                 Err(err) => return Err(err),
@@ -1457,6 +1547,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             replay_start: ckpt_len,
             reclaimed_sparse_bytes,
             restore_elapsed_us: start.elapsed().as_micros() as u64,
+            live_fast_path: false,
         })
     }
 

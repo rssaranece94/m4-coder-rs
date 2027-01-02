@@ -844,6 +844,7 @@ async fn run_scheduler_loop(
                         "evicting idle solo KV cache due to low memory headroom"
                     );
                     if let Some(c) = coordinator.as_mut() {
+                        c.invalidate_live_state();
                         let _ = c.reset_state(prefill_state.transformer_state_mut(), true);
                     }
                     let _ = reset_standalone_state(&mut prefill_state, max_ctx, &model, prep.seed);
@@ -879,10 +880,12 @@ async fn run_scheduler_loop(
                                 cached_tokens = replay,
                                 total_prompt_tokens = prep.prompt_tokens.len(),
                                 restore_us = plan.restore_elapsed_us,
+                                live_fast_path = plan.live_fast_path,
                                 "batch_scheduler solo prefix-cache hit"
                             );
                         } else {
                             // Full miss or exact duplicate prompt: reset cleanly so we always have >= 1 token to prefill.
+                            c.invalidate_live_state();
                             let _ = c.reset_state(prefill_state.transformer_state_mut(), true);
                             prefill_state.truncate_tokens(0);
                             if let Some(spec) = prefill_state.speculator_state_mut() {
@@ -891,6 +894,7 @@ async fn run_scheduler_loop(
                         }
                     },
                     Err(e) => {
+                        c.invalidate_live_state();
                         tracing::warn!(error = %e, "batch_scheduler solo rewind failed; resetting");
                         if let Err(re) = reset_standalone_state(&mut prefill_state, max_ctx, &model, prep.seed) {
                             send_error(&prep.req.sender, re);
@@ -909,28 +913,32 @@ async fn run_scheduler_loop(
             opts.max_thinking_tokens = prep.req.config.max_thinking_tokens;
             let suffix_tokens = &prep.prompt_tokens[cached_tokens..];
             let input = [LanguageModelInput::Tokens(suffix_tokens)];
-            let mut stream = match if let Some(c) = coordinator.as_mut() {
-                model.stream_with_prefix_coordinator(&input, &mut prefill_state, c, opts)
-            } else {
-                model.stream(&input, &mut prefill_state, opts)
-            } {
-                Ok(s) => s,
-                Err(e) => {
-                    send_error(&prep.req.sender, format!("solo stream start failed: {e}"));
-                    continue;
-                },
-            };
-
-            let mut total_output = 0usize;
-            let mut first_token_at = None;
-            let mut last_token_at;
             let mut promoted = false;
-            update_pool_counters(&pool, &counters, 1, 0);
+            let mut invalidate_after_stream = false;
+            {
+                let mut stream = match if let Some(c) = coordinator.as_mut() {
+                    c.invalidate_live_state();
+                    model.stream_with_prefix_coordinator(&input, &mut prefill_state, c, opts)
+                } else {
+                    model.stream(&input, &mut prefill_state, opts)
+                } {
+                    Ok(s) => s,
+                    Err(e) => {
+                        send_error(&prep.req.sender, format!("solo stream start failed: {e}"));
+                        continue;
+                    },
+                };
 
-            loop {
+                let mut total_output = 0usize;
+                let mut first_token_at = None;
+                let mut last_token_at;
+                update_pool_counters(&pool, &counters, 1, 0);
+
+                loop {
                 if prep.req.sender.is_closed() {
                     counters.disconnected_aborts.fetch_add(1, Ordering::Relaxed);
                     let _ = stream.close().await;
+                    invalidate_after_stream = true;
                     break;
                 }
                 let tok = match stream.generate().await {
@@ -941,6 +949,7 @@ async fn run_scheduler_loop(
                     },
                     Err(e) => {
                         let _ = stream.close().await;
+                        invalidate_after_stream = true;
                         send_error(&prep.req.sender, format!("solo generate failed: {e}"));
                         break;
                     },
@@ -1095,7 +1104,11 @@ async fn run_scheduler_loop(
                     break;
                 }
             }
+            }
             if !promoted {
+                if invalidate_after_stream && let Some(c) = coordinator.as_mut() {
+                    c.invalidate_live_state();
+                }
                 continue;
             }
         }
@@ -1150,6 +1163,9 @@ async fn run_scheduler_loop(
                         // Preserve the last completed slot's KV/GDN/NGram state when draining back
                         // to idle so the very next solo Hermes turn reuses the prefix cleanly.
                         if active_slots.is_empty() && waiting.is_empty() && active_prefill.is_none() {
+                            if let Some(c) = coordinator.as_mut() {
+                                c.invalidate_live_state();
+                            }
                             let ctx = model.engine().context().as_ref();
                             if let Err(e) = pool
                                 .export_slot_to_single_async(
@@ -1348,6 +1364,9 @@ async fn run_scheduler_loop(
                 let (est_pages, cursor_start, target_stop, forked_from_donor, cached_input_tokens) =
                     if let Some((d_slot, shared_pages, d_pts)) = donor_match {
                         // Export donor's exact page-aligned boundary into reusable `prefill_state`.
+                        if let Some(c) = coordinator.as_mut() {
+                            c.invalidate_live_state();
+                        }
                         let ctx = model.engine().context().as_ref();
                         let exp = pool
                             .export_slot_to_single_async(ctx, d_slot, &d_pts, &mut prefill_state)
@@ -1376,6 +1395,9 @@ async fn run_scheduler_loop(
                         )
                     } else {
                         // Cold prefill — check if any other waiter shares >= 1 full page with us!
+                        if let Some(c) = coordinator.as_mut() {
+                            c.invalidate_live_state();
+                        }
                         if let Err(e) = reset_standalone_state(&mut prefill_state, max_ctx, &model, next_prep.seed) {
                             send_error(&next_prep.req.sender, e);
                             continue;

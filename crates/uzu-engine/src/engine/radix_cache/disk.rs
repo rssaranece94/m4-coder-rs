@@ -186,6 +186,16 @@ pub fn write_checkpoint_atomic(
     payload: &[u8],
     max_bytes: u64,
 ) -> Result<PathBuf, DiskCacheError> {
+    write_checkpoint_atomic_with_evictions(dir, header, payload, max_bytes).map(|(path, _)| path)
+}
+
+/// Atomically writes a checkpoint file and enforces LRU byte cap, returning `(path, evicted_paths)`.
+pub fn write_checkpoint_atomic_with_evictions(
+    dir: &Path,
+    header: &DiskCheckpointHeader,
+    payload: &[u8],
+    max_bytes: u64,
+) -> Result<(PathBuf, Vec<PathBuf>), DiskCacheError> {
     fs::create_dir_all(dir)?;
     let header_bytes = serde_json::to_vec(header)?;
     let header_len: u32 = header_bytes
@@ -219,8 +229,8 @@ pub fn write_checkpoint_atomic(
         return Err(result.unwrap_err());
     }
 
-    let _ = evict_lru_to_budget(dir, max_bytes, Some(&final_path));
-    Ok(final_path)
+    let evicted = evict_lru_to_budget_paths(dir, max_bytes, Some(&final_path)).map(|(_, paths)| paths).unwrap_or_default();
+    Ok((final_path, evicted))
 }
 
 /// Reads and strictly validates a checkpoint file against magic, version, checksum, and `expected` fingerprint.
@@ -356,12 +366,13 @@ pub fn find_best_prefix_checkpoint(
     best
 }
 
-/// Evicts oldest `.radx` files until total directory usage is `<= max_bytes`.
-pub fn evict_lru_to_budget(
+/// Evicts oldest `.radx` files until total directory usage is `<= max_bytes`, returning the
+/// removed paths so callers can keep an in-memory index in sync.
+pub fn evict_lru_to_budget_paths(
     dir: &Path,
     max_bytes: u64,
     protect: Option<&Path>,
-) -> io::Result<u64> {
+) -> io::Result<(u64, Vec<PathBuf>)> {
     let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total: u64 = 0;
     for entry in fs::read_dir(dir)?.flatten() {
@@ -381,10 +392,11 @@ pub fn evict_lru_to_budget(
         files.push((path, len, mtime));
     }
     if total <= max_bytes {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     files.sort_by_key(|(_, _, mtime)| *mtime);
     let mut freed = 0u64;
+    let mut evicted = Vec::new();
     for (path, len, _) in files {
         if total <= max_bytes {
             break;
@@ -395,9 +407,85 @@ pub fn evict_lru_to_budget(
         if fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(len);
             freed = freed.saturating_add(len);
+            evicted.push(path);
         }
     }
-    Ok(freed)
+    Ok((freed, evicted))
+}
+
+/// Evicts oldest `.radx` files until total directory usage is `<= max_bytes`.
+pub fn evict_lru_to_budget(
+    dir: &Path,
+    max_bytes: u64,
+    protect: Option<&Path>,
+) -> io::Result<u64> {
+    evict_lru_to_budget_paths(dir, max_bytes, protect).map(|(freed, _)| freed)
+}
+
+/// Parses the `token_len` encoded in a `<16-hex-hash>-<token_len>.radx` filename.
+fn parse_radx_token_len(path: &Path) -> Option<u32> {
+    if path.extension().and_then(|e| e.to_str()) != Some(FILE_EXT) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    if stem.starts_with(".tmp-") {
+        return None;
+    }
+    let (_, len_str) = stem.rsplit_once('-')?;
+    len_str.parse::<u32>().ok()
+}
+
+#[derive(Default)]
+struct DiskIndex {
+    /// Known `.radx` files mapped to their `token_len` (populated once from filenames at startup
+    /// and updated in-place on save/eviction so hot turns never call `fs::read_dir`).
+    files: std::collections::HashMap<PathBuf, u32>,
+    max_token_len: u32,
+}
+
+impl DiskIndex {
+    fn from_dir(dir: &Path) -> Self {
+        let mut idx = Self::default();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(len) = parse_radx_token_len(&path) {
+                    idx.files.insert(path, len);
+                    idx.max_token_len = idx.max_token_len.max(len);
+                }
+            }
+        }
+        idx
+    }
+
+    fn record_save(
+        &mut self,
+        path: PathBuf,
+        token_len: u32,
+    ) {
+        self.files.insert(path, token_len);
+        self.max_token_len = self.max_token_len.max(token_len);
+    }
+
+    fn record_evictions(
+        &mut self,
+        evicted: &[PathBuf],
+    ) {
+        if evicted.is_empty() {
+            return;
+        }
+        let mut recompute = false;
+        for path in evicted {
+            if let Some(removed_len) = self.files.remove(path)
+                && removed_len == self.max_token_len
+            {
+                recompute = true;
+            }
+        }
+        if recompute {
+            self.max_token_len = self.files.values().copied().max().unwrap_or(0);
+        }
+    }
 }
 
 enum DiskWriteJob {
@@ -412,6 +500,7 @@ enum DiskWriteJob {
 pub struct DiskCheckpointWriter {
     dir: PathBuf,
     max_bytes: u64,
+    index: std::sync::Arc<parking_lot::Mutex<DiskIndex>>,
     tx: mpsc::Sender<DiskWriteJob>,
     handle: Option<JoinHandle<()>>,
 }
@@ -421,6 +510,8 @@ impl DiskCheckpointWriter {
         dir: PathBuf,
         max_bytes: u64,
     ) -> Self {
+        let index = std::sync::Arc::new(parking_lot::Mutex::new(DiskIndex::from_dir(&dir)));
+        let worker_index = std::sync::Arc::clone(&index);
         let (tx, rx) = mpsc::channel::<DiskWriteJob>();
         let worker_dir = dir.clone();
         let handle = thread::Builder::new()
@@ -433,13 +524,19 @@ impl DiskCheckpointWriter {
                             payload,
                         } => {
                             let bytes = payload.len();
-                            match write_checkpoint_atomic(&worker_dir, &header, &payload, max_bytes) {
-                                Ok(path) => eprintln!(
-                                    "[radix-disk] saved {} tok ({:.1} MiB) -> {}",
-                                    header.token_len,
-                                    bytes as f64 / (1024.0 * 1024.0),
-                                    path.display()
-                                ),
+                            match write_checkpoint_atomic_with_evictions(&worker_dir, &header, &payload, max_bytes) {
+                                Ok((path, evicted)) => {
+                                    let mut idx = worker_index.lock();
+                                    idx.record_save(path.clone(), header.token_len);
+                                    idx.record_evictions(&evicted);
+                                    drop(idx);
+                                    eprintln!(
+                                        "[radix-disk] saved {} tok ({:.1} MiB) -> {}",
+                                        header.token_len,
+                                        bytes as f64 / (1024.0 * 1024.0),
+                                        path.display()
+                                    );
+                                },
                                 Err(err) => eprintln!("[radix-disk] save failed: {err}"),
                             }
                         },
@@ -453,9 +550,28 @@ impl DiskCheckpointWriter {
         Self {
             dir,
             max_bytes,
+            index,
             tx,
             handle: Some(handle),
         }
+    }
+
+    /// Returns `true` if at least one known `.radx` file has `token_len > min_len`.
+    /// Uses only the in-memory index (zero filesystem calls).
+    pub fn has_strictly_longer_than(
+        &self,
+        min_len: usize,
+    ) -> bool {
+        (self.index.lock().max_token_len as usize) > min_len
+    }
+
+    /// Records a known saved checkpoint in the in-memory index (e.g. for synchronous tests).
+    pub fn record_known_checkpoint(
+        &self,
+        path: PathBuf,
+        token_len: u32,
+    ) {
+        self.index.lock().record_save(path, token_len);
     }
 
     pub fn dir(&self) -> &Path {

@@ -655,6 +655,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             .filter(|&arms| arms >= 2)
             .map(DepthController::new);
 
+        let mut prefix_coordinator = prefix_coordinator;
+        if let Some(coordinator) = prefix_coordinator.as_deref_mut() {
+            // Stream is about to prefill/decode into `model_state`, so any previously matched
+            // live-state checkpoint is no longer valid until a new capture completes at close.
+            coordinator.invalidate_live_state();
+        }
         Ok(StreamEnqueuer {
             model,
             model_state,
@@ -706,10 +712,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
         let tokens = &self.model_state.tokens[..current_tokens];
         let mut command_buffer = self.start_recording("hybrid_checkpoint_capture")?;
+        let spec_ctx_len = self.model_state.speculator_state.as_ref().map(|s| s.context_length());
         let coordinator = self.prefix_coordinator.as_deref_mut().expect("prefix coordinator remains present");
         coordinator
             .capture_checkpoint(tokens, state, anchor, Some(&mut command_buffer))
             .map_err(|error| LanguageModelStreamError::Checkpoint(error.to_string()))?;
+        coordinator.set_live_state_speculator_ctx(spec_ctx_len);
         let pending = command_buffer.end_encoding().submit();
         wait(pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
         Ok(())
@@ -739,11 +747,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         }
         let tokens = &self.model_state.tokens[..current_tokens];
         let mut command_buffer = self.start_recording("hybrid_frontier_advance")?;
+        let spec_ctx_len = self.model_state.speculator_state.as_ref().map(|s| s.context_length());
         let coordinator = self.prefix_coordinator.as_deref_mut().expect("prefix coordinator remains present");
         let captured = coordinator
             .advance_frontier_checkpoint(tokens, state, Some(&mut command_buffer))
             .map_err(|error| LanguageModelStreamError::Checkpoint(error.to_string()))?;
         if captured.is_some() {
+            coordinator.set_live_state_speculator_ctx(spec_ctx_len);
             let pending = command_buffer.end_encoding().submit();
             wait(pending, self.options.timestamps.as_ref()).await.map_err(LanguageModelStreamError::Backend)?;
         }
@@ -2361,6 +2371,9 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
     /// Returns `Some(extra_token)` only if a pre-queued job (e.g. immediately after prefill) had
     /// to accept one row to clear its pending suffix; the caller should emit that token too.
     pub async fn close_for_promotion(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
+        if let Some(coordinator) = self.submitter.prefix_coordinator.as_deref_mut() {
+            coordinator.invalidate_live_state();
+        }
         let mut extra_token = None;
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             if !last_resolved.batch_dim.full_accept() {

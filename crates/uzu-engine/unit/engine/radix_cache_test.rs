@@ -2227,3 +2227,153 @@ fn radix_cache_coordinator_multiturn_frontier_advances_every_turn() {
         });
     });
 }
+
+#[uzu_test]
+fn radix_cache_live_state_fast_path_and_invalidation() {
+    coordinator_test("live-fast-path", |config, weights| {
+        for_each_backend!(|B| {
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(4, 4 * slot));
+
+            // Turn 1: capture C0; live_state_ckpt_id tracks it immediately.
+            fx.advance(&make_token_stream(4000, 10));
+            let c0 = fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("C0");
+            assert_eq!(fx.coordinator.live_state_ckpt_id(), Some(c0));
+
+            // (a) Turn 2 sequential continuation hits the zero-copy live-state fast path.
+            let followup = make_token_stream(4001, 4);
+            let mut turn2_prompt = fx.tokens.clone();
+            turn2_prompt.extend_from_slice(&followup);
+            let plan = fx
+                .coordinator
+                .rewind_or_match(&turn2_prompt, &mut fx.state, true, &fx.context)
+                .expect("turn 2 match");
+            assert!(plan.live_fast_path, "sequential continuation should use live fast path");
+            assert_eq!(plan.restored_checkpoint_len, fx.tokens.len());
+
+            // Advance and capture rolling frontier; fast path tracks the new frontier id.
+            fx.advance(&followup);
+            let f1 = fx
+                .coordinator
+                .advance_frontier_checkpoint(&fx.tokens, &fx.state, None)
+                .expect("frontier")
+                .expect("frontier id");
+            assert_eq!(fx.coordinator.live_state_ckpt_id(), Some(f1));
+
+            let mut turn3_prompt = fx.tokens.clone();
+            turn3_prompt.extend_from_slice(&make_token_stream(4002, 3));
+            let plan3 = fx
+                .coordinator
+                .rewind_or_match(&turn3_prompt, &mut fx.state, true, &fx.context)
+                .expect("turn 3 match");
+            assert!(plan3.live_fast_path, "frontier continuation should use live fast path");
+            assert_eq!(plan3.restored_checkpoint_len, fx.tokens.len());
+
+            // (b) Explicit invalidation (rewind/reset/export/import/abort) forces full Tier 1 restore.
+            fx.coordinator.invalidate_live_state();
+            assert_eq!(fx.coordinator.live_state_ckpt_id(), None);
+            let plan_after_inv = fx
+                .coordinator
+                .rewind_or_match(&turn3_prompt, &mut fx.state, true, &fx.context)
+                .expect("post-invalidation match");
+            assert!(!plan_after_inv.live_fast_path, "invalidated live state must take full Tier 1 restore");
+            assert_eq!(plan_after_inv.restored_checkpoint_len, fx.tokens.len());
+
+            // Capturing again restores fast-path eligibility, and a divergent prompt (rewind) clears it.
+            let f2_tokens = {
+                let mut t = fx.tokens.clone();
+                t.extend_from_slice(&make_token_stream(4003, 2));
+                t
+            };
+            fx.advance(&make_token_stream(4003, 2));
+            let f2 = fx
+                .coordinator
+                .advance_frontier_checkpoint(&f2_tokens, &fx.state, None)
+                .expect("frontier 2")
+                .expect("frontier 2 id");
+            assert_eq!(fx.coordinator.live_state_ckpt_id(), Some(f2));
+
+            // Diverge right after C0 -> must NOT take fast path (restores C0 via full restore) and clears live id.
+            let mut diverged = fx.tokens[..10].to_vec();
+            diverged.extend_from_slice(&make_token_stream(9999, 5));
+            let plan_div = fx
+                .coordinator
+                .rewind_or_match(&diverged, &mut fx.state, true, &fx.context)
+                .expect("diverged match");
+            assert!(!plan_div.live_fast_path, "rewind to ancestor C0 must not use live fast path");
+            assert_eq!(plan_div.restored_checkpoint_len, 10);
+            assert_eq!(fx.coordinator.live_state_ckpt_id(), None);
+        });
+    });
+}
+
+#[uzu_test]
+fn radix_cache_disk_index_skips_scan_when_ram_beats_disk() {
+    use crate::engine::radix_cache::disk::{DiskCheckpointHeader, DiskCheckpointWriter, DiskModelFingerprint, hash_tokens, write_checkpoint_atomic};
+
+    coordinator_test("disk-index-skip", |config, weights| {
+        for_each_backend!(|B| {
+            let dir = std::env::temp_dir().join(format!("uzu-radix-idx-skip-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp disk cache dir");
+
+            let fp = DiskModelFingerprint {
+                model_id: "test-model".into(),
+                kv_layout: "paged".into(),
+                num_layers: 1,
+                layer_kinds: vec!["empty".into()],
+            };
+
+            let mut fx = CoordFixture::<B>::new(config, weights, |slot| big_cfg(4, 4 * slot));
+            fx.advance(&make_token_stream(5000, 12));
+            fx.capture(CheckpointAnchorKind::PinnedAnchorC0).expect("C0");
+
+            // Write a .radx file shorter than/equal to the in-memory checkpoint (len=12).
+            let short_tokens = fx.tokens[..12].to_vec();
+            let short_header = DiskCheckpointHeader {
+                fingerprint: fp.clone(),
+                token_len: 12,
+                prefix_hash: hash_tokens(&short_tokens),
+                tokens: short_tokens,
+                layers: vec![],
+                stream_ops: vec![],
+                speculator: None,
+            };
+            let _ = write_checkpoint_atomic(&dir, &short_header, &[], 1024 * 1024).expect("write short radx");
+
+            let writer = DiskCheckpointWriter::new(dir.clone(), 1024 * 1024);
+            fx.coordinator.set_disk_cache_for_test(writer, fp.clone());
+
+            // Growing prompt matches 12 tokens in RAM; disk max is 12 -> must skip directory scan completely.
+            let mut prompt = fx.tokens.clone();
+            prompt.extend_from_slice(&make_token_stream(5001, 4));
+            let plan = fx.coordinator.rewind_or_match(&prompt, &mut fx.state, true, &fx.context).expect("ram hit");
+            assert_eq!(plan.restored_checkpoint_len, 12);
+            assert_eq!(fx.coordinator.disk_scan_count(), 0, "disk scan should be skipped when RAM >= disk max");
+
+            // Now add a strictly longer .radx file (len=16) and register it in the writer's index.
+            let long_header = DiskCheckpointHeader {
+                fingerprint: fp.clone(),
+                token_len: 16,
+                prefix_hash: hash_tokens(&prompt),
+                tokens: prompt.clone(),
+                layers: vec![],
+                stream_ops: vec![],
+                speculator: None,
+            };
+            let long_path = write_checkpoint_atomic(&dir, &long_header, &[], 1024 * 1024).expect("write long radx");
+            // Re-attach a fresh writer initialized from the directory so the index sees len=16.
+            let writer2 = DiskCheckpointWriter::new(dir.clone(), 1024 * 1024);
+            assert!(writer2.has_strictly_longer_than(12));
+            assert!(!writer2.has_strictly_longer_than(16));
+            fx.coordinator.set_disk_cache_for_test(writer2, fp);
+
+            let mut longer_prompt = prompt.clone();
+            longer_prompt.extend_from_slice(&make_token_stream(5002, 2));
+            let _ = fx.coordinator.rewind_or_match(&longer_prompt, &mut fx.state, true, &fx.context);
+            assert_eq!(fx.coordinator.disk_scan_count(), 1, "disk scan must run when a longer .radx exists");
+
+            let _ = std::fs::remove_file(long_path);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    });
+}
