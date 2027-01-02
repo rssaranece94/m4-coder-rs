@@ -19,7 +19,8 @@ use crate::{
             CheckpointAnchorKind, CheckpointError, CheckpointId, CheckpointLayerSpec, CheckpointPolicy, CheckpointTier,
             TieredCheckpointConfig, TieredCheckpointManager, UnifiedRadixCache,
             disk::{
-                self, DiskCheckpointHeader, DiskCheckpointWriter, DiskLayerMeta, DiskModelFingerprint, hash_tokens,
+                self, DiskCheckpointHeader, DiskCheckpointWriter, DiskLayerMeta, DiskModelFingerprint, DiskNGramMeta,
+                hash_tokens,
             },
         },
     },
@@ -217,13 +218,13 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         state: &TransformerState<B>,
         context: &B::Context,
     ) -> Result<bool, CheckpointError<B>> {
-        let Some((pending, staged, token_len, prefix_hash, prefix)) =
+        let Some((pending, staged, stream_ops, token_len, prefix_hash, prefix)) =
             self.begin_persist_state_to_disk(tokens, state, context)?
         else {
             return Ok(false);
         };
         wait_pending_sync(pending)?;
-        self.finish_persist_state_to_disk(staged, token_len, prefix_hash, prefix);
+        self.finish_persist_state_to_disk(staged, stream_ops, token_len, prefix_hash, prefix);
         Ok(true)
     }
 
@@ -237,6 +238,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         Option<(
             <<B as Backend>::CommandBuffer as CommandBuffer>::Pending,
             Vec<DiskStagedLayer<B>>,
+            Vec<Option<DiskNGramMeta>>,
             u32,
             u64,
             Vec<u64>,
@@ -285,13 +287,25 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                 }
             }
         }
+        let stream_ops: Vec<Option<DiskNGramMeta>> = state
+            .stream_ops()
+            .iter()
+            .map(|op| {
+                op.snapshot_cpu().ok().flatten().map(|s| DiskNGramMeta {
+                    history: s.history,
+                    conv_bytes: s.conv_bytes,
+                    is_empty: s.is_empty,
+                })
+            })
+            .collect();
         let pending = cb.end_encoding().submit();
-        Ok(Some((pending, staged, token_len, prefix_hash, prefix)))
+        Ok(Some((pending, staged, stream_ops, token_len, prefix_hash, prefix)))
     }
 
     fn finish_persist_state_to_disk(
         &self,
         staged: Vec<DiskStagedLayer<B>>,
+        stream_ops: Vec<Option<DiskNGramMeta>>,
         token_len: u32,
         prefix_hash: u64,
         prefix: Vec<u64>,
@@ -375,6 +389,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             prefix_hash,
             tokens: prefix,
             layers: layers_meta,
+            stream_ops,
         };
         writer.enqueue(header, payload);
     }
@@ -533,6 +548,16 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         wait_pending_sync(pending)?;
         drop(staging_keepalive);
 
+        if header.stream_ops.len() == state.stream_ops().len() {
+            for (op_state, op_meta) in state.stream_ops_mut().iter_mut().zip(&header.stream_ops) {
+                let snap = op_meta.as_ref().map(|m| NGramSnapshot {
+                    history: m.history.clone(),
+                    conv_bytes: m.conv_bytes.clone(),
+                    is_empty: m.is_empty,
+                });
+                let _ = op_state.restore_cpu(snap.as_ref());
+            }
+        }
         state.set_context_length(header.token_len);
         let ckpt_id = CheckpointId(self.next_checkpoint_id);
         self.next_checkpoint_id += 1;

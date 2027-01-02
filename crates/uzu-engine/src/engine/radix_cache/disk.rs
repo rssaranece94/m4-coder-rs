@@ -99,12 +99,21 @@ pub enum DiskLayerMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskNGramMeta {
+    pub history: Vec<u32>,
+    pub conv_bytes: Vec<u8>,
+    pub is_empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskCheckpointHeader {
     pub fingerprint: DiskModelFingerprint,
     pub token_len: u32,
     pub prefix_hash: u64,
     pub tokens: Vec<u64>,
     pub layers: Vec<DiskLayerMeta>,
+    #[serde(default)]
+    pub stream_ops: Vec<Option<DiskNGramMeta>>,
 }
 
 /// Compute a collision-resistant 64-bit hash over an exact token sequence.
@@ -512,6 +521,7 @@ mod tests {
                 conv_len: 4,
                 ssm_len: 4,
             }],
+            stream_ops: vec![],
         };
         let payload = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
         let path = write_checkpoint_atomic(&dir, &header, &payload, 1024 * 1024).expect("write");
@@ -535,6 +545,7 @@ mod tests {
             prefix_hash: hash_tokens(&tokens),
             tokens,
             layers: vec![],
+            stream_ops: vec![],
         };
         let path = write_checkpoint_atomic(&dir, &header, &[9, 8, 7, 6], 1024 * 1024).expect("write");
 
