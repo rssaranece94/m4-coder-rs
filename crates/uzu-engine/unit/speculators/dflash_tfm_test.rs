@@ -1,8 +1,9 @@
 use uzu_engine_macros::uzu_test;
 
 use super::{
-    DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape, validate_candidate_selector_bounds,
-    validate_candidate_selector_vocab, validate_shape_bounds, validate_shape_components, validate_tree_shape,
+    DFlashTfmTreeConstructionMethod, DFlashTfmTreeShape, SamplingMethod, draft_noise_scale,
+    validate_candidate_selector_bounds, validate_candidate_selector_vocab, validate_shape_bounds,
+    validate_shape_components, validate_tree_shape,
 };
 
 fn weaver_shape(construction_method: &str) -> DFlashTfmTreeShape {
@@ -191,4 +192,23 @@ fn depth_budget_ladder_m4_cap_spaces_arms_evenly() {
     assert_eq!(depth_budget_ladder_capped(&argmax_shape(16), 16, None, Some(6)), vec![2, 4, 6]);
     assert_eq!(depth_budget_ladder_capped(&argmax_shape(16), 16, None, Some(0)), vec![4, 8, 16]);
     assert_eq!(depth_budget_ladder_capped(&argmax_shape(16), 16, None, None), vec![4, 8, 16]);
+}
+
+/// The draft sees the noise of the target's sampler: scaled by the temperature, 1 if there is none, and no noise for a
+/// greedy target.
+#[uzu_test]
+fn draft_noise_follows_the_target_sampler() {
+    let stochastic = |temperature| SamplingMethod::Stochastic {
+        temperature,
+        top_k: None,
+        top_p: None,
+        min_p: None,
+        repetition_penalty: None,
+        suffix_repetition_length: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+    };
+    assert_eq!(draft_noise_scale(&SamplingMethod::GREEDY), 0.0);
+    assert_eq!(draft_noise_scale(&stochastic(Some(0.6))), 0.6);
+    assert_eq!(draft_noise_scale(&stochastic(None)), 1.0);
 }

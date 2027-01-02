@@ -246,6 +246,24 @@ fn default_prune_sigma() -> Option<f32> {
     Some(1.5)
 }
 
+/// The target samples argmax(l / T + G) = argmax(l + T G): the draft sees the noise scaled by T, 1 if there is none,
+/// and no noise for a greedy target.
+fn draft_noise_scale(sampling_method: &SamplingMethod) -> f32 {
+    match sampling_method {
+        SamplingMethod::Greedy {
+            ..
+        } => 0.0,
+        SamplingMethod::Stochastic {
+            temperature: Some(temperature),
+            ..
+        } => *temperature,
+        SamplingMethod::Stochastic {
+            temperature: None,
+            ..
+        } => 1.0,
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 pub struct DFlashTfmTreeShape {
     pub tree_budget: u32,
@@ -832,14 +850,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                         None => (None, *prune_sigma),
                     },
                 };
-                // The target samples argmax(l / T + G) = argmax(l + T G): the tree sees the noise scaled by T.
-                let noise_scale = match sampling_method {
-                    SamplingMethod::Stochastic {
-                        temperature: Some(temperature),
-                        ..
-                    } => *temperature,
-                    _ => 1.0,
-                };
+                let noise_scale = draft_noise_scale(sampling_method);
                 let weaver_shape = WeaverTreeShape {
                     tree_budget: shape.tree_budget,
                     max_depth: shape.max_tree_depth,
