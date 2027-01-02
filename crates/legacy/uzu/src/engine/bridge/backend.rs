@@ -240,6 +240,22 @@ impl UzuLlmBackend {
             })
     }
 
+    /// Resolves a live `Arc<LanguageModel<Metal>>` and its local directory path from a catalog
+    /// identifier (e.g. `trymirai/Qwen4-35B-A3B-M` -> `.../trymirai--Qwen4-35B-A3B-M`).
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub fn language_model_for_identifier(
+        identifier: &str,
+    ) -> Option<(PathBuf, Arc<uzu_engine::engine::language_model::LanguageModel<uzu_engine::backends::Metal>>)> {
+        let map = LOADED_METAL_MODELS.get()?;
+        let guard = map.lock();
+        let dir_name = identifier.replace('/', "--");
+        guard.iter().find_map(|(path, weak)| {
+            let matches = path.to_string_lossy() == identifier
+                || path.file_name().is_some_and(|name| name == dir_name.as_str());
+            matches.then(|| weak.upgrade().map(|m| (path.clone(), m))).flatten()
+        })
+    }
+
     /// Associates a standalone speculative drafter path/manifest with `model_path`.
     pub fn set_drafter_model(
         model_path: impl AsRef<Path>,

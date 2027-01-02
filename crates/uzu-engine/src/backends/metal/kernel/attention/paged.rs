@@ -276,6 +276,7 @@ pub struct PagedAttentionMetal {
     prepare_trie: PagedKVPrepareV2Metal,
     prepare_kv_only: PagedKVPrepareV2Metal,
     prepare_mrope_grid: Option<PagedKVPrepareV2Metal>,
+    prepare_mrope_grid_trie: Option<PagedKVPrepareV2Metal>,
     k_mean_linear: Option<PagedKMeanComputeMetal>,
     k_mean_mrope_grid: Option<PagedKMeanComputeMetal>,
     kv_update: PagedKVCacheUpdateV2Metal,
@@ -319,8 +320,15 @@ impl PagedAttentionMetal {
     ) -> Result<Self, MetalError> {
         let kv_mode = metal_kv_mode(config.layout.format)?;
         let head_dim = config.layout.head_dim;
-        let (prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid, k_mean_linear, k_mean_mrope_grid) =
-            Self::compile_prepare_kernels(context, config, spec)?;
+        let (
+            prepare_linear,
+            prepare_trie,
+            prepare_kv_only,
+            prepare_mrope_grid,
+            prepare_mrope_grid_trie,
+            k_mean_linear,
+            k_mean_mrope_grid,
+        ) = Self::compile_prepare_kernels(context, config, spec)?;
         let kv_update = PagedKVCacheUpdateV2Metal::new(context, config.layout)?;
 
         let make_decode = |q_per_sg: u32, is_sparse: bool, is_trie: bool, is_split: bool| {
@@ -415,6 +423,7 @@ impl PagedAttentionMetal {
             prepare_trie,
             prepare_kv_only,
             prepare_mrope_grid,
+            prepare_mrope_grid_trie,
             k_mean_linear,
             k_mean_mrope_grid,
             kv_update,
@@ -439,6 +448,7 @@ impl PagedAttentionMetal {
             PagedKVPrepareV2Metal,
             PagedKVPrepareV2Metal,
             PagedKVPrepareV2Metal,
+            Option<PagedKVPrepareV2Metal>,
             Option<PagedKVPrepareV2Metal>,
             Option<PagedKMeanComputeMetal>,
             Option<PagedKMeanComputeMetal>,
@@ -515,6 +525,25 @@ impl PagedAttentionMetal {
                 )
             })
             .transpose()?;
+        let prepare_mrope_grid_trie = is_mrope
+            .then(|| {
+                PagedKVPrepareV2Metal::new(
+                    context,
+                    config,
+                    spec.rope_kind,
+                    true,
+                    true,
+                    false,
+                    spec.has_query_norm_scales,
+                    spec.has_key_norm_scales,
+                    spec.has_value_norm_scales,
+                    true,
+                    true,
+                    spec.has_bf16_sinks,
+                    spec.has_k_mean,
+                )
+            })
+            .transpose()?;
         let k_mean_linear = spec
             .has_k_mean
             .then(|| PagedKMeanComputeMetal::new(context, config, linear_rope_kind, spec.has_key_norm_scales, false))
@@ -522,7 +551,15 @@ impl PagedAttentionMetal {
         let k_mean_mrope_grid = (spec.has_k_mean && is_mrope)
             .then(|| PagedKMeanComputeMetal::new(context, config, spec.rope_kind, spec.has_key_norm_scales, true))
             .transpose()?;
-        Ok((prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid, k_mean_linear, k_mean_mrope_grid))
+        Ok((
+            prepare_linear,
+            prepare_trie,
+            prepare_kv_only,
+            prepare_mrope_grid,
+            prepare_mrope_grid_trie,
+            k_mean_linear,
+            k_mean_mrope_grid,
+        ))
     }
 
     /// Re-specializes the cached prepare pipelines once at model load time with the layer's exact
@@ -543,13 +580,21 @@ impl PagedAttentionMetal {
         if spec == self.spec {
             return Ok(());
         }
-        let (prepare_linear, prepare_trie, prepare_kv_only, prepare_mrope_grid, k_mean_linear, k_mean_mrope_grid) =
-            Self::compile_prepare_kernels(context, self.config, spec)?;
+        let (
+            prepare_linear,
+            prepare_trie,
+            prepare_kv_only,
+            prepare_mrope_grid,
+            prepare_mrope_grid_trie,
+            k_mean_linear,
+            k_mean_mrope_grid,
+        ) = Self::compile_prepare_kernels(context, self.config, spec)?;
         self.spec = spec;
         self.prepare_linear = prepare_linear;
         self.prepare_trie = prepare_trie;
         self.prepare_kv_only = prepare_kv_only;
         self.prepare_mrope_grid = prepare_mrope_grid;
+        self.prepare_mrope_grid_trie = prepare_mrope_grid_trie;
         self.k_mean_linear = k_mean_linear;
         self.k_mean_mrope_grid = k_mean_mrope_grid;
         Ok(())
@@ -646,9 +691,15 @@ impl PagedAttentionMetal {
         let kernel = if !has_queries {
             &self.prepare_kv_only
         } else if rope_grid.is_some() {
-            self.prepare_mrope_grid
-                .as_ref()
-                .expect("prepare_mrope_grid requested without mRoPE RoPEKind")
+            if trie.is_some() {
+                self.prepare_mrope_grid_trie
+                    .as_ref()
+                    .expect("prepare_mrope_grid_trie requested without mRoPE RoPEKind")
+            } else {
+                self.prepare_mrope_grid
+                    .as_ref()
+                    .expect("prepare_mrope_grid requested without mRoPE RoPEKind")
+            }
         } else if trie.is_some() {
             &self.prepare_trie
         } else {

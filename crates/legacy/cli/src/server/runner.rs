@@ -361,9 +361,13 @@ pub async fn run_server(
         }
         let governor = engine.shared_governor().await;
         let arbiter = governor.as_ref().map(|gov| gov.arbiter().clone());
-        let batch_scheduler = match resolved.filesystem_path() {
+        let resolved_primary_path = resolved.filesystem_path().map(PathBuf::from).or_else(|| {
+            uzu::engine::bridge::UzuLlmBackend::language_model_for_identifier(&resolved.identifier)
+                .map(|(path, _)| path)
+        });
+        let batch_scheduler = match resolved_primary_path.as_deref() {
             Some(path) => match BatchScheduler::try_start(
-                std::path::Path::new(&path),
+                path,
                 &resolved,
                 governor.clone(),
                 arbiter.clone(),

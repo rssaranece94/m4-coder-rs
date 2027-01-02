@@ -65,7 +65,7 @@ def get_free_mem_pct() -> str:
 def get_phys_gib(pid: int) -> float:
     try:
         out = subprocess.check_output(["footprint", str(pid)], text=True, stderr=subprocess.DEVNULL)
-        m = re.search(r"phys_footprint:\s*([0-9.]+)\s*(GiB|MiB|KB|B)", out)
+        m = re.search(r"(?:phys_footprint|Physical footprint):\s*([0-9.]+)\s*(GiB|MiB|KB|B)", out)
         if m:
             val = float(m.group(1))
             unit = m.group(2)
