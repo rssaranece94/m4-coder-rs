@@ -2,7 +2,7 @@ use uzu_engine_macros::uzu_test;
 
 use super::{
     DEFAULT_M4_SPEC_MAX_TOKENS, describe_spec_depth_control, parse_m4_spec_max_tokens, parse_spec_depth_control,
-    parse_spec_depth_control_for, set_spec_depth_control, spec_depth_control_enabled,
+    parse_spec_depth_control_for_budget, set_spec_depth_control, spec_depth_control_enabled,
 };
 
 #[uzu_test]
@@ -14,17 +14,22 @@ fn parser_defaults_off_and_silent() {
 }
 
 #[uzu_test]
-fn non_mxu_defaults_on_and_explicit_zero_disables() {
-    for raw in [None, Some(""), Some("  ")] {
-        let (enabled, warnings) = parse_spec_depth_control_for(raw, false);
-        assert!(enabled && warnings.is_empty(), "{raw:?}");
-    }
-    let (enabled, warnings) = parse_spec_depth_control_for(Some("0"), false);
-    assert!(!enabled && warnings.is_empty());
-    let (enabled, warnings) = parse_spec_depth_control_for(Some("false"), false);
-    assert!(!enabled && warnings.is_empty());
-    let (enabled, warnings) = parse_spec_depth_control_for(Some("1"), true);
-    assert!(enabled && warnings.is_empty());
+fn non_mxu_auto_gates_on_tree_budget_vs_cap() {
+    let cap = Some(DEFAULT_M4_SPEC_MAX_TOKENS);
+    // Qwen4 bundled DFlash2 (tree_budget = 4 <= 8) defaults OFF to avoid EWMA thrashing.
+    assert_eq!(parse_spec_depth_control_for_budget(None, false, 4, cap), (false, vec![]));
+    assert_eq!(parse_spec_depth_control_for_budget(None, false, 8, cap), (false, vec![]));
+    // Oversized trees (tree_budget = 16 > 8) default ON on !supports_mxu.
+    assert_eq!(parse_spec_depth_control_for_budget(None, false, 16, cap), (true, vec![]));
+    // Uncapped M4 (cap = None) stays OFF by default even for large trees.
+    assert_eq!(parse_spec_depth_control_for_budget(None, false, 16, None), (false, vec![]));
+    // MXU stays OFF by default even for large trees.
+    assert_eq!(parse_spec_depth_control_for_budget(None, true, 16, None), (false, vec![]));
+    // Explicit env overrides win in both directions.
+    assert_eq!(parse_spec_depth_control_for_budget(Some("1"), false, 4, cap), (true, vec![]));
+    assert_eq!(parse_spec_depth_control_for_budget(Some("0"), false, 16, cap), (false, vec![]));
+    assert_eq!(parse_spec_depth_control_for_budget(Some("false"), false, 16, cap), (false, vec![]));
+    assert_eq!(parse_spec_depth_control_for_budget(Some("1"), true, 4, None), (true, vec![]));
 }
 
 #[uzu_test]

@@ -3,9 +3,11 @@
 //! When on and a DFlash speculator is loaded, each decode pass picks between plain decode and the configured
 //! DFlash tree at reduced or full budget, by expected tokens per second.
 //!
-//! On non-MXU GPUs (`!supports_mxu`, Apple M1-M4 ~25 FLOPs/byte ridge), depth control defaults ON and the top
-//! speculative arm is capped at `UZU_M4_SPEC_MAX_TOKENS` (default `8`; `0` = uncapped) unless
-//! `UZU_SPEC_DEPTH_CONTROL=0` is explicitly set. On MXU GPUs (`supports_mxu == true`), it stays OFF by default.
+//! On non-MXU GPUs (`!supports_mxu`, Apple M1-M4 ~25 FLOPs/byte ridge), depth control defaults ON only
+//! when the speculator's native `tree_budget` exceeds `UZU_M4_SPEC_MAX_TOKENS` (default `8`; `0` = uncapped).
+//! Checkpoints already at or below that cap (e.g. Qwen4's `tree_budget = 4`) default OFF to avoid EWMA
+//! switching thrash while still honoring explicit `UZU_SPEC_DEPTH_CONTROL=1|0`. On MXU GPUs (`supports_mxu == true`),
+//! it stays OFF by default.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -17,13 +19,16 @@ pub const SPEC_DEPTH_CONTROL_ENV: &str = "UZU_SPEC_DEPTH_CONTROL";
 pub const M4_SPEC_MAX_TOKENS_ENV: &str = "UZU_M4_SPEC_MAX_TOKENS";
 pub const DEFAULT_M4_SPEC_MAX_TOKENS: u32 = 8;
 
-/// Pure parser over the raw `UZU_SPEC_DEPTH_CONTROL` value with explicit MXU capability.
-/// Unset/blank defaults to `!supports_mxu`; invalid values fall back to the default with one warning.
-pub fn parse_spec_depth_control_for(
+/// Pure parser over raw `UZU_SPEC_DEPTH_CONTROL` with explicit MXU capability and native speculator budget.
+/// When unset/blank: OFF on MXU; on `!supports_mxu`, ON only when `m4_max_tokens` is `Some(cap)` and
+/// `native_tree_budget > cap`.
+pub fn parse_spec_depth_control_for_budget(
     raw: Option<&str>,
     supports_mxu: bool,
+    native_tree_budget: u32,
+    m4_max_tokens: Option<u32>,
 ) -> (bool, Vec<String>) {
-    let default = !supports_mxu;
+    let default = !supports_mxu && m4_max_tokens.is_some_and(|cap| native_tree_budget > cap);
     let mut warnings = Vec::new();
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return (default, warnings);
@@ -39,6 +44,15 @@ pub fn parse_spec_depth_control_for(
         default
     };
     (enabled, warnings)
+}
+
+/// Pure parser over the raw `UZU_SPEC_DEPTH_CONTROL` value with explicit MXU capability (without a known budget,
+/// assumes default OFF unless explicitly enabled).
+pub fn parse_spec_depth_control_for(
+    raw: Option<&str>,
+    supports_mxu: bool,
+) -> (bool, Vec<String>) {
+    parse_spec_depth_control_for_budget(raw, supports_mxu, 0, (!supports_mxu).then_some(DEFAULT_M4_SPEC_MAX_TOKENS))
 }
 
 /// Pure parser preserving the historical MXU (`supports_mxu = true`, default OFF) contract.
@@ -102,17 +116,22 @@ pub fn set_spec_depth_control(enabled: bool) {
     );
 }
 
-/// Effective switch for a backend with the given `supports_mxu` capability.
-/// Explicit `set_spec_depth_control` or `UZU_SPEC_DEPTH_CONTROL` always wins; unset defaults to `!supports_mxu`.
-pub fn spec_depth_control_enabled_for(supports_mxu: bool) -> bool {
+/// Effective switch for a backend with the given `supports_mxu` capability and speculator `native_tree_budget`.
+/// Explicit `set_spec_depth_control` or `UZU_SPEC_DEPTH_CONTROL` always wins; unset defaults ON on `!supports_mxu`
+/// only when `native_tree_budget` exceeds the effective `UZU_M4_SPEC_MAX_TOKENS` cap.
+pub fn spec_depth_control_enabled_for_budget(
+    supports_mxu: bool,
+    native_tree_budget: u32,
+) -> bool {
     match STATE.load(Ordering::SeqCst) {
         ON => return true,
         OFF => return false,
         _ => {},
     }
+    let m4_cap = m4_spec_max_tokens_for(supports_mxu);
     let raw = std::env::var(SPEC_DEPTH_CONTROL_ENV).ok();
     let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let (enabled, warnings) = parse_spec_depth_control_for(trimmed, supports_mxu);
+    let (enabled, warnings) = parse_spec_depth_control_for_budget(trimmed, supports_mxu, native_tree_budget, m4_cap);
     if trimmed.is_none() {
         return enabled;
     }
@@ -133,15 +152,20 @@ pub fn spec_depth_control_enabled_for(supports_mxu: bool) -> bool {
     }
 }
 
+/// Effective switch for a backend with the given `supports_mxu` capability (no tree budget known).
+pub fn spec_depth_control_enabled_for(supports_mxu: bool) -> bool {
+    spec_depth_control_enabled_for_budget(supports_mxu, 0)
+}
+
 /// Effective switch using the historical MXU default (OFF when unset).
 pub fn spec_depth_control_enabled() -> bool {
-    spec_depth_control_enabled_for(true)
+    spec_depth_control_enabled_for_budget(true, 0)
 }
 
 /// One-line description for startup logs.
 pub fn describe_spec_depth_control() -> String {
     format!(
-        "speculative depth control: {} ({SPEC_DEPTH_CONTROL_ENV}; non-MXU default=on, {M4_SPEC_MAX_TOKENS_ENV}={DEFAULT_M4_SPEC_MAX_TOKENS})",
+        "speculative depth control: {} ({SPEC_DEPTH_CONTROL_ENV}; non-MXU default=auto when tree_budget>{DEFAULT_M4_SPEC_MAX_TOKENS}, {M4_SPEC_MAX_TOKENS_ENV}={DEFAULT_M4_SPEC_MAX_TOKENS})",
         if spec_depth_control_enabled() {
             "on"
         } else {

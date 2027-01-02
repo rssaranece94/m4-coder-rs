@@ -553,6 +553,11 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             .map_err(DFlashTreeError::DFlash)
     }
 
+    /// The speculator's configured native tree budget before any M4 roofline cap.
+    pub fn native_tree_budget(&self) -> u32 {
+        self.shape.tree_budget
+    }
+
     /// Number of arms for the adaptive depth controller: arm 0 is plain decode, arms `1..` are the tree at the
     /// budgets of the ladder (the last arm is the configured full shape).
     pub fn depth_arm_count(&self) -> usize {

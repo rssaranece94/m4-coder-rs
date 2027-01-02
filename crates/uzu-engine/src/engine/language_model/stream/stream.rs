@@ -38,7 +38,7 @@ use crate::{
         },
         radix_cache::{CheckpointAnchorKind, HybridPrefixCoordinator},
         restore_point_config::{prompt_restore_boundary, prompt_restore_point_enabled},
-        spec_depth_config::spec_depth_control_enabled_for,
+        spec_depth_config::spec_depth_control_enabled_for_budget,
     },
     speculators::{
         depth_controller::{DepthController, DepthStats},
@@ -645,7 +645,12 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let depth_controller = model
             .speculator
             .as_ref()
-            .filter(|_| spec_depth_control_enabled_for(model.engine.context.supports_mxu()))
+            .filter(|speculator| {
+                spec_depth_control_enabled_for_budget(
+                    model.engine.context.supports_mxu(),
+                    speculator.native_tree_budget(),
+                )
+            })
             .map(|speculator| speculator.depth_arm_count())
             .filter(|&arms| arms >= 2)
             .map(DepthController::new);
