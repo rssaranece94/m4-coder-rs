@@ -387,6 +387,7 @@ async fn test_chat_state() -> (ChatState, ScriptedCounters, ScriptedCounters) {
                 ane_prefill: false,
             }),
             arbiter: None,
+            batch_scheduler: None,
             governor: None,
             tool_filter_cache: Arc::new(std::sync::Mutex::new(ToolOutputFilterCache::default())),
             episode_summary_cache: Arc::new(std::sync::Mutex::new(EpisodeSummaryCache::default())),

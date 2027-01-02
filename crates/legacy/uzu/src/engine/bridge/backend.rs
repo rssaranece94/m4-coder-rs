@@ -39,6 +39,21 @@ static ANE_LFM3_OVERRIDES: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::n
 /// Models whose load actually produced an ANE LFM3 prefill binding (requires the `ane` feature, macOS and a
 /// successful ANE compile), keyed by model path.
 static ANE_LFM3_BINDINGS: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+#[cfg(all(feature = "metal", target_os = "macos"))]
+static LOADED_METAL_MODELS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<uzu_engine::engine::language_model::LanguageModel<uzu_engine::backends::Metal>>>>> = OnceLock::new();
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn record_loaded_metal_model(
+    model_path: &Path,
+    model: &Arc<uzu_engine::engine::language_model::LanguageModel<uzu_engine::backends::Metal>>,
+) {
+    let map = LOADED_METAL_MODELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    if let Ok(canon) = model_path.canonicalize() {
+        guard.insert(canon, Arc::downgrade(model));
+    }
+    guard.insert(model_path.to_path_buf(), Arc::downgrade(model));
+}
 
 /// Records whether the loaded model at `model_path` has an ANE LFM3 prefill binding.
 pub(crate) fn record_ane_lfm3_binding(
@@ -192,6 +207,10 @@ impl UzuLlmBackend {
     pub fn shutdown_shared_engines() -> usize {
         // Take the entries out so engines drop after the lock is released (drop may be slow / re-enter).
         let drained = SHARED_ENGINES.get().map(|map| std::mem::take(&mut *map.lock())).unwrap_or_default();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(map) = LOADED_METAL_MODELS.get() {
+            map.lock().clear();
+        }
         let cleared = drained.len();
         drop(drained);
         tracing::info!(engines = cleared, "shared engines released");
@@ -201,6 +220,24 @@ impl UzuLlmBackend {
     /// Returns the active [`MemoryGovernor`] shared across co-resident backend instances.
     pub async fn shared_governor() -> Result<Arc<uzu_engine::engine::governor::MemoryGovernor>, BackendError> {
         select_backend(SharedGovernorSelection, BackendError::from("Unable to open any backend")).await
+    }
+
+    /// Returns a live `Arc<LanguageModel<Metal>>` for a previously loaded model path, if still alive.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub fn language_model_for_path(
+        model_path: &Path,
+    ) -> Option<Arc<uzu_engine::engine::language_model::LanguageModel<uzu_engine::backends::Metal>>> {
+        let map = LOADED_METAL_MODELS.get()?;
+        let guard = map.lock();
+        guard
+            .get(model_path)
+            .and_then(std::sync::Weak::upgrade)
+            .or_else(|| {
+                model_path
+                    .canonicalize()
+                    .ok()
+                    .and_then(|canon| guard.get(&canon).and_then(std::sync::Weak::upgrade))
+            })
     }
 
     /// Associates a standalone speculative drafter path/manifest with `model_path`.

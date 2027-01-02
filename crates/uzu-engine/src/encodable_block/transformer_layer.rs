@@ -114,6 +114,26 @@ impl<B: Backend> StreamOpStates<B> {
         Ok(())
     }
 
+    pub(crate) fn ngram_state_ref(
+        &self,
+        is_prologue: bool,
+        op_idx: usize,
+    ) -> Option<&crate::encodable_block::stream_op::ngram_injection::NGramInjectionState<B>> {
+        let slice = if is_prologue { &self.prologue } else { &self.epilogue };
+        let StreamOpState::NGramInjection(state) = slice.get(op_idx)?.as_ref()?;
+        Some(state)
+    }
+
+    pub(crate) fn ngram_state_mut(
+        &mut self,
+        is_prologue: bool,
+        op_idx: usize,
+    ) -> Option<&mut crate::encodable_block::stream_op::ngram_injection::NGramInjectionState<B>> {
+        let slice = if is_prologue { &mut self.prologue } else { &mut self.epilogue };
+        let StreamOpState::NGramInjection(state) = slice.get_mut(op_idx)?.as_mut()?;
+        Some(state)
+    }
+
     /// Captures a CPU-side snapshot of the layer's stateful stream ops (at most one [`NGramInjectionState`]).
     pub fn snapshot_cpu(&self) -> Result<Option<NGramSnapshot>, B::Error> {
         let mut snapshot = None;

@@ -517,25 +517,20 @@ impl BatchedPoolState<Metal> {
             }
         }
 
-        // 3. NGramInjection conv state + history.
+        // 3. NGramInjection conv state + history (direct GPU blit when non-empty).
         for ng in &mut self.ngram_layers {
             let ops = &tstate.stream_ops()[ng.layer_idx];
-            let src_ng = if ng.is_prologue {
-                ops.snapshot_cpu().map_err(|e| format!("ngram snap: {e:?}"))?
-            } else {
-                ops.snapshot_cpu().map_err(|e| format!("ngram snap: {e:?}"))?
-            };
             let dst_off = s * ng.conv_slot_bytes;
-            if let Some(snap) = src_ng {
-                ng.histories[s] = snap.history;
-                if snap.is_empty || snap.conv_bytes.is_empty() {
+            if let Some(src_ng) = ops.ngram_state_ref(ng.is_prologue, ng.op_idx) {
+                assert!(!src_ng.has_unaccepted_suffix(), "cannot import NGram state with unaccepted suffix");
+                ng.histories[s] = src_ng.history.clone();
+                if src_ng.is_empty || ctx_len == 0 {
                     command_buffer.encode_fill(ng.conv_pool.subrange_mut(dst_off..dst_off + ng.conv_slot_bytes), 0);
                 } else {
-                    let stage = command_buffer
-                        .allocate_constant_from_slice(&snap.conv_bytes)
-                        .map_err(|e| format!("ngram stage: {e:?}"))?;
-                    command_buffer.encode_copy(&stage, ng.conv_pool.subrange_mut(dst_off..dst_off + ng.conv_slot_bytes));
-                    drop(stage);
+                    command_buffer.encode_copy(
+                        &src_ng.conv_state,
+                        ng.conv_pool.subrange_mut(dst_off..dst_off + ng.conv_slot_bytes),
+                    );
                 }
             } else {
                 ng.histories[s].clear();
@@ -601,8 +596,118 @@ impl BatchedPoolState<Metal> {
                 &mut dst_dn.ssm_state,
             );
         }
+        // Export NGramInjection conv state + history so single <-> batched transfer is lossless.
+        for ng in &self.ngram_layers {
+            let ops = &mut tstate.stream_ops_mut()[ng.layer_idx];
+            let dst_ng = ops
+                .ngram_state_mut(ng.is_prologue, ng.op_idx)
+                .ok_or_else(|| format!("missing NGramInjectionState at layer {} op {}", ng.layer_idx, ng.op_idx))?;
+            let src_off = s * ng.conv_slot_bytes;
+            if ctx_len == 0 {
+                command_buffer.encode_fill(&mut dst_ng.conv_state, 0);
+            } else {
+                command_buffer.encode_copy(
+                    ng.conv_pool.subrange(src_off..src_off + ng.conv_slot_bytes),
+                    &mut dst_ng.conv_state,
+                );
+            }
+            dst_ng.clear_pending_for_import();
+            dst_ng.history = ng.histories[s].clone();
+            dst_ng.is_empty = ctx_len == 0;
+        }
         tstate.set_context_length(ctx_len);
         lm_state.set_tokens_prefix(&self.tokens[s]);
+        Ok(())
+    }
+
+    /// Forks a page-aligned prefix (`n_shared_pages * tokens_per_page` tokens) from `src_slot`
+    /// into `dst_slot`: KV pages are shared **zero-copy** via [`KvPagePool::fork_prefix`], while
+    /// Indexer, DeltaNet, and NGram states are GPU-blitted into `dst_slot`.
+    pub fn fork_slot_from_slot(
+        &mut self,
+        src_slot: u32,
+        src_page_tables: &[Vec<u32>],
+        dst_slot: u32,
+        dst_page_tables: &mut [Vec<u32>],
+        n_shared_pages: usize,
+        command_buffer: &mut <<Metal as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), String> {
+        let src = src_slot as usize;
+        let dst = dst_slot as usize;
+        assert_ne!(src, dst, "cannot fork slot into itself");
+        let tpp = self.tokens_per_page();
+        let prefix_len = (n_shared_pages as u32)
+            .checked_mul(tpp)
+            .ok_or_else(|| "shared prefix length overflow".to_string())?;
+        if self.context_lengths[src] != prefix_len {
+            return Err(format!(
+                "fork_slot_from_slot requires donor ctx_len ({}) == exact page boundary ({prefix_len})",
+                self.context_lengths[src]
+            ));
+        }
+        assert_eq!(dst_page_tables.len(), self.attention_layers.len(), "page_tables layer count mismatch");
+
+        for (li, attn) in self.attention_layers.iter_mut().enumerate() {
+            attn.pool.release_page_table(&mut dst_page_tables[li]);
+            dst_page_tables[li] = attn
+                .pool
+                .fork_prefix(&src_page_tables[li], n_shared_pages)
+                .map_err(|e| format!("fork_prefix layer {li}: {e}"))?;
+            if let Some(caches) = &mut attn.indexers {
+                let (src_idx, dst_idx) = if src < dst {
+                    let (left, right) = caches.split_at_mut(dst);
+                    (&left[src], &mut right[0])
+                } else {
+                    let (left, right) = caches.split_at_mut(src);
+                    (&right[0], &mut left[dst])
+                };
+                Self::blit_indexer_cache(src_idx, dst_idx, prefix_len, command_buffer);
+            }
+        }
+        for dn in &mut self.deltanet_layers {
+            if prefix_len == 0 {
+                let conv_dst = dst * dn.conv_slot_bytes;
+                let ssm_dst = dst * dn.ssm_slot_bytes;
+                command_buffer.encode_fill(dn.conv_pool.subrange_mut(conv_dst..conv_dst + dn.conv_slot_bytes), 0);
+                command_buffer.encode_fill(dn.ssm_pool.subrange_mut(ssm_dst..ssm_dst + dn.ssm_slot_bytes), 0);
+            } else {
+                // Separate copy via temporary range is unnecessary since src != dst disjoint slices.
+                let conv_src = src * dn.conv_slot_bytes;
+                let conv_dst = dst * dn.conv_slot_bytes;
+                let ssm_src = src * dn.ssm_slot_bytes;
+                let ssm_dst = dst * dn.ssm_slot_bytes;
+                let conv_len = dn.conv_slot_bytes;
+                let ssm_len = dn.ssm_slot_bytes;
+                let mut conv_tmp = command_buffer
+                    .allocate_scratch_for_shape(&[conv_len as u32], DataType::U8)
+                    .map_err(|e| format!("conv fork scratch: {e:?}"))?;
+                command_buffer.encode_copy(dn.conv_pool.subrange(conv_src..conv_src + conv_len), &mut conv_tmp);
+                command_buffer.encode_copy(&conv_tmp, dn.conv_pool.subrange_mut(conv_dst..conv_dst + conv_len));
+                let mut ssm_tmp = command_buffer
+                    .allocate_scratch_for_shape(&[ssm_len as u32], DataType::U8)
+                    .map_err(|e| format!("ssm fork scratch: {e:?}"))?;
+                command_buffer.encode_copy(dn.ssm_pool.subrange(ssm_src..ssm_src + ssm_len), &mut ssm_tmp);
+                command_buffer.encode_copy(&ssm_tmp, dn.ssm_pool.subrange_mut(ssm_dst..ssm_dst + ssm_len));
+            }
+        }
+        for ng in &mut self.ngram_layers {
+            ng.histories[dst] = ng.histories[src].clone();
+            let src_off = src * ng.conv_slot_bytes;
+            let dst_off = dst * ng.conv_slot_bytes;
+            let len = ng.conv_slot_bytes;
+            if prefix_len == 0 {
+                command_buffer.encode_fill(ng.conv_pool.subrange_mut(dst_off..dst_off + len), 0);
+            } else {
+                let mut tmp = command_buffer
+                    .allocate_scratch_for_shape(&[len as u32], DataType::U8)
+                    .map_err(|e| format!("ngram fork scratch: {e:?}"))?;
+                command_buffer.encode_copy(ng.conv_pool.subrange(src_off..src_off + len), &mut tmp);
+                command_buffer.encode_copy(&tmp, ng.conv_pool.subrange_mut(dst_off..dst_off + len));
+            }
+        }
+        self.context_lengths[dst] = prefix_len;
+        self.tokens[dst] = self.tokens[src][..prefix_len as usize].to_vec();
+        self.active[dst] = true;
         Ok(())
     }
 
@@ -638,7 +743,7 @@ impl BatchedPoolState<Metal> {
         }
     }
 
-    /// Returns the `tokens_per_page` of attention layer 0 (512 for Qwen4 K8V4 `head_dim = 256`).
+    /// Returns the dynamic `tokens_per_page` of attention layer 0 (e.g. `672` for Qwen4 K8V4 `head_dim = 256`).
     pub fn tokens_per_page(&self) -> u32 {
         self.attention_layers
             .first()
@@ -648,10 +753,237 @@ impl BatchedPoolState<Metal> {
     pub fn num_attention_layers(&self) -> usize {
         self.attention_layers.len()
     }
+
+    /// Returns the number of currently active slots in the pool.
+    pub fn active_slot_count(&self) -> usize {
+        self.active.iter().filter(|&&a| a).count()
+    }
+
+    /// Estimated physical GPU memory (bytes) per additional KV block across all attention layers.
+    pub fn bytes_per_block_all_layers(&self) -> usize {
+        self.attention_layers
+            .iter()
+            .map(|a| a.num_kv_heads as usize * SPARSE_PAGE_BYTES)
+            .sum()
+    }
+
+    /// Estimated fixed per-slot recurrent/indexer overhead (bytes) across all DeltaNet/NGram/Indexer layers.
+    pub fn fixed_slot_bytes(&self) -> usize {
+        let dn: usize = self.deltanet_layers.iter().map(|d| d.conv_slot_bytes + d.ssm_slot_bytes).sum();
+        let ng: usize = self.ngram_layers.iter().map(|n| n.conv_slot_bytes).sum();
+        let idx: usize = self
+            .attention_layers
+            .iter()
+            .filter_map(|a| a.indexers.as_ref().and_then(|c| c.first()))
+            .map(|c| c.block_codes.size() + c.block_scales.as_ref().map_or(0, |b| b.size()))
+            .sum();
+        dn + ng + idx
+    }
+
+    /// Convenience wrapper that creates a Metal command buffer, calls
+    /// [`Self::import_slot_from_prefill`], submits, and awaits completion.
+    pub async fn import_slot_from_prefill_async(
+        &mut self,
+        context: &<Metal as Backend>::Context,
+        slot: u32,
+        lm_state: &LanguageModelState<Metal>,
+        shared_prefix: Option<(&[Vec<u32>], usize)>,
+        dst_page_tables: &mut [Vec<u32>],
+    ) -> Result<(), String> {
+        let mut cb = context
+            .create_command_buffer(Some("import_batched_slot"), None)
+            .map_err(|e| format!("create cb: {e:?}"))?;
+        let res = self.import_slot_from_prefill(slot, lm_state, shared_prefix, dst_page_tables, &mut cb);
+        let pending = cb.end_encoding().submit();
+        pending.wait_until_completed().await.map_err(|e| format!("import wait: {e:?}"))?;
+        res
+    }
+
+    /// Convenience wrapper that creates a Metal command buffer, calls
+    /// [`Self::export_slot_to_single`], submits, and awaits completion.
+    pub async fn export_slot_to_single_async(
+        &self,
+        context: &<Metal as Backend>::Context,
+        slot: u32,
+        page_tables: &[Vec<u32>],
+        lm_state: &mut LanguageModelState<Metal>,
+    ) -> Result<(), String> {
+        let mut cb = context
+            .create_command_buffer(Some("export_batched_slot"), None)
+            .map_err(|e| format!("create cb: {e:?}"))?;
+        let res = self.export_slot_to_single(slot, page_tables, lm_state, &mut cb);
+        let pending = cb.end_encoding().submit();
+        pending.wait_until_completed().await.map_err(|e| format!("export wait: {e:?}"))?;
+        res
+    }
+
+    /// Returns the maximum number of physical blocks configured on layer 0's `KvPagePool`.
+    pub fn max_physical_blocks(&self) -> u32 {
+        self.config.max_physical_blocks
+    }
 }
 
 #[cfg(feature = "metal")]
 impl LanguageModel<Metal> {
+    /// Returns `true` when every attention layer in this model uses a paged KV layout.
+    pub fn has_paged_kv(&self) -> bool {
+        let transformer = self.decoder().transformer();
+        let layers = transformer.layers();
+        let mut saw_attn = false;
+        for step in transformer.schedule().cache_steps.iter() {
+            let StepState::Owned(_) = step.state else { continue };
+            let layer = &layers[step.layer.0 as usize];
+            if let Some(attn) = (layer.mixer.as_ref() as &dyn Any).downcast_ref::<Attention<Metal>>() {
+                saw_attn = true;
+                if attn.kernel.paged_kv_layout().is_none() {
+                    return false;
+                }
+            }
+        }
+        saw_attn
+    }
+
+    /// Prefills a single chunk of `tokens` into standalone `model_state` (for chunked prefill
+    /// interleaving in the continuous batching scheduler). Splits internally into sub-chunks of
+    /// `<= min(prefill_chunk_capacity, 512)` so no single `MTL4CommandBuffer` approaches the
+    /// macOS GPU timeout watchdog (`MTL4CommandQueueErrorTimeout`). When `sample` is `true`,
+    /// also runs readout + sampling on the final token and returns `Ok(Some(token_id))`.
+    pub fn prefill_chunk_state(
+        &self,
+        model_state: &mut LanguageModelState<Metal>,
+        tokens: &[u64],
+        sample: bool,
+        sampling_method: &SamplingMethod,
+        seed: u64,
+    ) -> Result<Option<u32>, String> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let max_sub = (self.decoder().transformer().prefill_chunk_capacity() as usize).clamp(1, 512);
+        let mut last = None;
+        let num_subs = tokens.len().div_ceil(max_sub);
+        for (i, sub) in tokens.chunks(max_sub).enumerate() {
+            let is_last = i + 1 == num_subs;
+            last = self.prefill_subchunk_state(model_state, sub, sample && is_last, sampling_method, seed)?;
+        }
+        Ok(last)
+    }
+
+    fn prefill_subchunk_state(
+        &self,
+        model_state: &mut LanguageModelState<Metal>,
+        tokens: &[u64],
+        sample: bool,
+        sampling_method: &SamplingMethod,
+        seed: u64,
+    ) -> Result<Option<u32>, String> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let context = self.engine().context().as_ref();
+        let decoder = self.decoder();
+        let row_count = tokens.len() as u32;
+        let tokens_u32: Box<[u32]> = tokens.iter().map(|&id| id as u32).collect();
+        let prefill_end = model_state.transformer_state().context_length() + row_count;
+        let batch_dim = BatchTopology::flat(row_count);
+        let output_range = sample.then(|| (row_count - 1..row_count).into());
+
+        let mut cb = context
+            .create_command_buffer(Some("chunked_prefill"), None)
+            .map_err(|e| format!("create chunked_prefill cb: {e:?}"))?;
+        let mut token_ids = cb
+            .allocate_constant_from_slice(&tokens_u32)
+            .map_err(|e| format!("chunked_prefill tokens: {e:?}"))?;
+        let mut pass = decoder
+            .begin(&token_ids, &batch_dim, output_range, &mut cb)
+            .map_err(|e| format!("chunked_prefill begin: {e:?}"))?;
+
+        if decoder.has_pre_ngram_steps() {
+            pass = decoder
+                .encode_pre_ngram(pass, &batch_dim, model_state.transformer_state_mut(), &mut cb)
+                .map_err(|e| format!("chunked_prefill pre_ngram: {e:?}"))?;
+            let next = context
+                .create_command_buffer(Some("chunked_prefill (n-gram layers)"), None)
+                .map_err(|e| format!("create chunked_prefill ngram cb: {e:?}"))?;
+            drop(token_ids);
+            let pending = std::mem::replace(&mut cb, next).end_encoding().submit();
+            futures::executor::block_on(pending.wait_until_completed())
+                .map_err(|e| format!("chunked_prefill pre_ngram wait: {e:?}"))?;
+            token_ids = cb
+                .allocate_constant_from_slice(&tokens_u32)
+                .map_err(|e| format!("chunked_prefill tokens 2: {e:?}"))?;
+        }
+
+        let ngram_read = decoder
+            .has_ngram_embeddings()
+            .then(|| decoder.start_ngram_read(model_state.transformer_state_mut(), &tokens_u32, None, None));
+
+        let output = decoder
+            .finish_with_readout(pass, &batch_dim, model_state.transformer_state_mut(), false, &mut cb)
+            .map_err(|e| format!("chunked_prefill finish: {e:?}"))?;
+
+        if let Some(read) = ngram_read {
+            decoder
+                .finish_ngram_read(model_state.transformer_state_mut(), read)
+                .map_err(|e| format!("chunked_prefill ngram read: {e:?}"))?;
+        }
+
+        let rows: Box<[u32]> = (0..row_count).collect();
+        model_state
+            .transformer_state_mut()
+            .encode_accept(&batch_dim, &rows, &mut cb)
+            .map_err(|e| format!("chunked_prefill accept: {e:?}"))?;
+        model_state.extend_tokens(tokens);
+
+        let sampled_host = if sample {
+            let logits = output.logits.as_ref().ok_or("chunked_prefill missing logits")?;
+            let one_tok = BatchTopology::flat(1);
+            let is_stochastic = matches!(sampling_method, SamplingMethod::Stochastic { .. });
+            let seed_buf = if is_stochastic {
+                let s = PRng::new(seed).derive(prefill_end as u64);
+                Some(cb.allocate_constant_from_slice(&[s]).map_err(|e| format!("{e:?}"))?)
+            } else {
+                None
+            };
+            let sampled = self
+                .sampling()
+                .encode(
+                    logits,
+                    seed_buf.as_ref(),
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    None::<&<Metal as Backend>::GlobalGpuBuffer>,
+                    &one_tok,
+                    std::range::Range::from(0..1),
+                    sampling_method,
+                    &mut cb,
+                )
+                .map_err(|e| format!("chunked_prefill sample: {e:?}"))?;
+            let mut host = context
+                .create_buffer_cpu_gpu(size_of::<u32>())
+                .map_err(|e| format!("{e:?}"))?
+                .handoff()
+                .map_err(|e| format!("{e:?}"))?;
+            cb.encode_copy(&sampled, &mut host);
+            drop(seed_buf);
+            Some(host)
+        } else {
+            None
+        };
+
+        drop(token_ids);
+        let pending = cb.end_encoding().submit();
+        futures::executor::block_on(pending.wait_until_completed())
+            .map_err(|e| format!("chunked_prefill wait: {e:?}"))?;
+
+        if let Some(host) = sampled_host {
+            let raw = host.cpu_bytes().ok_or("sampled token not cpu-accessible")?;
+            let tok = bytemuck::cast_slice::<u8, u32>(raw)[0];
+            Ok(Some(tok))
+        } else {
+            Ok(None)
+        }
+    }
     /// Executes one batched 1-token-per-sequence decode forward pass across `requests` (`N = 2..=MAX_SLOTS`),
     /// sharing one weight read across all active streams.
     ///

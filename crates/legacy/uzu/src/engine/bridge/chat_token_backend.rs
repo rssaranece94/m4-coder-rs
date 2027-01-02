@@ -104,9 +104,20 @@ impl<B: Backend> UzuChatTokenBackendInstance<B> {
         };
         let max_context_length = get_max_context_length(&model, config.context_length.clone());
 
+        let model = Arc::new(model);
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            let any_model: &dyn Any = &model;
+            if let Some(metal_model) = any_model
+                .downcast_ref::<Arc<uzu_engine::engine::language_model::LanguageModel<uzu_engine::backends::Metal>>>()
+            {
+                crate::engine::bridge::backend::record_loaded_metal_model(&model_path, metal_model);
+            }
+        }
+
         Ok(Self {
             engine,
-            model: Arc::new(model),
+            model,
             model_id,
             config,
             stop_token_ids,

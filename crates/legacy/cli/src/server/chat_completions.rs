@@ -39,6 +39,7 @@ use crate::{
     common::thinking::ThinkingSupport,
     server::{
         ServerState,
+        batch_scheduler::BatchScheduler,
         chat_tool_calls::{
             OaiTool, OaiToolCall, ToolCallStreamer, ToolParameterTypes, backfill_tool_result_names, choose_tools,
             coerce_tool_call, insert_tools_message, oai_tool_call, parse_parameter_text, reply_tool_calls,
@@ -108,6 +109,7 @@ impl Default for ChatOptions {
 pub struct ChatState {
     pub coder: ChatModelSession,
     pub sidecar: Option<ChatModelSession>,
+    pub batch_scheduler: Option<BatchScheduler>,
     pub arbiter: Option<GpuPriorityArbiter>,
     pub governor: Option<Arc<MemoryGovernor>>,
     pub tool_filter_cache: Arc<std::sync::Mutex<ToolOutputFilterCache>>,
@@ -1588,16 +1590,39 @@ fn send_response(
     let _ = sender.send(serde_json::to_vec(response).unwrap_or_default());
 }
 
-/// Cancels the turn and waits for it to wind down before the caller releases
-/// the session lock: a request arriving right after a cancellation must not
-/// catch the session mid-cleanup, where it rejects operations.
-async fn cancel_and_drain(stream: &ChatSessionStream) {
-    stream.cancel_token().cancel();
-    while stream.next().await.is_some() {}
+/// Unified chunk stream backed either by a legacy `ChatSessionStream` (solo/sidecar/grammar/images)
+/// or by the Phase 3C-2 `BatchScheduler`. Dropping `Scheduled` immediately closes the channel so
+/// the scheduler reclaims the slot, `KvPagePool` refcounts, and `MemoryGovernor` reservation.
+enum ChatStreamSource {
+    Session(ChatSessionStream),
+    Scheduled(Option<mpsc::UnboundedReceiver<ChatSessionStreamChunk>>),
+}
+
+impl ChatStreamSource {
+    async fn next(&mut self) -> Option<ChatSessionStreamChunk> {
+        match self {
+            Self::Session(stream) => stream.next().await,
+            Self::Scheduled(Some(rx)) => rx.recv().await,
+            Self::Scheduled(None) => None,
+        }
+    }
+
+    async fn cancel_and_drain(&mut self) {
+        match self {
+            Self::Session(stream) => {
+                stream.cancel_token().cancel();
+                while stream.next().await.is_some() {}
+            },
+            Self::Scheduled(rx) => {
+                drop(rx.take());
+            },
+        }
+    }
 }
 
 async fn run_blocking(
     session: Arc<Mutex<ChatSession>>,
+    scheduled: Option<BatchScheduler>,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
     id: String,
@@ -1623,58 +1648,79 @@ async fn run_blocking(
     // keeps forcing that write while the request queues and generates.
     let mut keepalive = tokio::time::interval(keepalive_period());
 
-    // Each model session has its own mutex. Let the independent sidecar lane run
-    // alongside the primary model; Metal command buffers use separate per-stream
-    // allocations and can be submitted concurrently to the shared context queue.
-    let (_coder_guard, _sidecar_guard) = match arbiter.as_ref() {
-        Some(arb) if is_sidecar => (None, Some(arb.acquire_sidecar_concurrent())),
-        Some(arb) => (Some(arb.acquire_coder()), None),
-        None => (None, None),
-    };
-
-    // Requests serialize on the single session, so a client can disconnect
-    // while still queued; generating for it would block everyone behind it.
-    let mut lock = std::pin::pin!(session.lock());
-    let session = loop {
-        tokio::select! {
-            session = &mut lock => break session,
-            () = sender.closed() => {
-                log.fail("client disconnected");
-                return;
-            },
-            _ = keepalive.tick() => {
-                let _ = sender.send(b"\n".to_vec());
-            },
-        }
-    };
     // From the full list: on a prefix-cache hit `input` holds only the new messages, and the
     // tools message is not among them.
     let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
-    let input = match prepare_input(&session, messages, cache_gate.use_prefix_cache(prefix_cache)).await {
-        Ok(input) => input,
-        Err(error) => {
-            log.fail(&error.to_string());
-            early.fail(
-                &sender,
-                Status::InternalServerError,
-                oai_error_body(Status::InternalServerError, "backend_error", &error.to_string()),
-            );
+    let mut stop = stop.map(StopState::new);
+    let (_session_guard, mut stream) = if let Some(scheduler) = scheduled {
+        if sender.is_closed() {
+            log.fail("client disconnected");
             return;
-        },
+        }
+        match scheduler.submit(messages, config) {
+            Ok(rx) => (None, ChatStreamSource::Scheduled(Some(rx))),
+            Err(error) => {
+                log.fail(&error);
+                early.fail(
+                    &sender,
+                    Status::InternalServerError,
+                    oai_error_body(Status::InternalServerError, "backend_error", &error),
+                );
+                return;
+            },
+        }
+    } else {
+        // Each model session has its own mutex. Let the independent sidecar lane run
+        // alongside the primary model; Metal command buffers use separate per-stream
+        // allocations and can be submitted concurrently to the shared context queue.
+        let (_coder_guard, _sidecar_guard) = match arbiter.as_ref() {
+            Some(arb) if is_sidecar => (None, Some(arb.acquire_sidecar_concurrent())),
+            Some(arb) => (Some(arb.acquire_coder()), None),
+            None => (None, None),
+        };
+
+        // Requests serialize on the single session, so a client can disconnect
+        // while still queued; generating for it would block everyone behind it.
+        let mut lock = std::pin::pin!(session.lock());
+        let session = loop {
+            tokio::select! {
+                session = &mut lock => break session,
+                () = sender.closed() => {
+                    log.fail("client disconnected");
+                    return;
+                },
+                _ = keepalive.tick() => {
+                    let _ = sender.send(b"\n".to_vec());
+                },
+            }
+        };
+        let input = match prepare_input(&session, messages, cache_gate.use_prefix_cache(prefix_cache)).await {
+            Ok(input) => input,
+            Err(error) => {
+                log.fail(&error.to_string());
+                early.fail(
+                    &sender,
+                    Status::InternalServerError,
+                    oai_error_body(Status::InternalServerError, "backend_error", &error.to_string()),
+                );
+                return;
+            },
+        };
+
+        let s = session.reply_with_stream(input, config).await;
+        (Some((session, _coder_guard, _sidecar_guard)), ChatStreamSource::Session(s))
     };
 
     // Drive the reply through its stream instead of ChatSession::reply, which
     // cannot be cancelled: racing each chunk against the channel closing
     // notices a disconnect mid-generation. Cancelling stops the backend at the
     // next token boundary and lets the session run its cancelled-turn cleanup.
-    let mut stop = stop.map(StopState::new);
-    let stream = session.reply_with_stream(input, config).await;
     let mut final_replies = Vec::new();
     loop {
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
             () = sender.closed() => {
-                cancel_and_drain(&stream).await;
+                stream.cancel_and_drain().await;
                 log.fail("client disconnected");
                 return;
             },
@@ -1703,7 +1749,7 @@ async fn run_blocking(
                     }
                     if stop.is_stopped() {
                         // Generation is over as far as the client is concerned: stop the backend.
-                        cancel_and_drain(&stream).await;
+                        stream.cancel_and_drain().await;
                         break;
                     }
                 }
@@ -1721,6 +1767,7 @@ async fn run_blocking(
             },
         }
     }
+    drop(_session_guard);
 
     let Some(reply) = final_replies.last() else {
         log.fail("no response generated");
@@ -1824,6 +1871,7 @@ async fn run_blocking(
 
 async fn run_stream(
     session: Arc<Mutex<ChatSession>>,
+    scheduled: Option<BatchScheduler>,
     messages: Vec<ChatMessage>,
     config: ChatReplyConfig,
     id: String,
@@ -1840,45 +1888,64 @@ async fn run_stream(
     log: RequestLog,
     _queue_slot: Option<QueueSlot>,
 ) {
-    // Keep model lanes independent. Same-model calls serialize on `session`; the
-    // shared Metal context synchronizes its own queue and sparse-cache operations.
-    let (_coder_guard, _sidecar_guard) = match arbiter.as_ref() {
-        Some(arb) if is_sidecar => (None, Some(arb.acquire_sidecar_concurrent())),
-        Some(arb) => (Some(arb.acquire_coder()), None),
-        None => (None, None),
-    };
-
-    // Same as the blocking path: don't start generating for a client that
-    // disconnected while queued on the session.
-    // While queued, a periodic SSE comment (ignored by clients) keeps proxies and client read
-    // timeouts from dropping the idle connection, and makes Rocket notice a vanished client.
     let period = keepalive_period();
     let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    let mut lock = std::pin::pin!(session.lock());
-    let session = loop {
-        tokio::select! {
-            session = &mut lock => break session,
-            () = sender.closed() => {
-                log.fail("client disconnected");
+    let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
+    let (_session_guard, mut stream) = if let Some(scheduler) = scheduled {
+        if sender.is_closed() {
+            log.fail("client disconnected");
+            return;
+        }
+        match scheduler.submit(messages, config) {
+            Ok(rx) => (None, ChatStreamSource::Scheduled(Some(rx))),
+            Err(error) => {
+                log.fail(&error);
+                let body = oai_error_body(Status::InternalServerError, "backend_error", &error);
+                let _ = sender.send(Event::data(serde_json::to_string(&body).unwrap_or_default()));
+                let _ = sender.send(Event::data("[DONE]"));
                 return;
             },
-            _ = keepalive.tick() => {
-                let _ = sender.send(Event::comment(" keep-alive"));
-            },
         }
-    };
-    let has_tools = messages.iter().any(|message| !message.tool_namespaces().is_empty());
-    let input = match prepare_input(&session, messages, cache_gate.use_prefix_cache(prefix_cache)).await {
-        Ok(input) => input,
-        Err(error) => {
-            log.fail(&error.to_string());
-            // The SSE response is already committed as 200, so the error travels
-            // as an OpenAI-style error event, the way OpenAI reports mid-stream.
-            let body = oai_error_body(Status::InternalServerError, "backend_error", &error.to_string());
-            let _ = sender.send(Event::data(serde_json::to_string(&body).unwrap_or_default()));
-            let _ = sender.send(Event::data("[DONE]"));
-            return;
-        },
+    } else {
+        // Keep model lanes independent. Same-model calls serialize on `session`; the
+        // shared Metal context synchronizes its own queue and sparse-cache operations.
+        let (_coder_guard, _sidecar_guard) = match arbiter.as_ref() {
+            Some(arb) if is_sidecar => (None, Some(arb.acquire_sidecar_concurrent())),
+            Some(arb) => (Some(arb.acquire_coder()), None),
+            None => (None, None),
+        };
+
+        // Same as the blocking path: don't start generating for a client that
+        // disconnected while queued on the session.
+        // While queued, a periodic SSE comment (ignored by clients) keeps proxies and client read
+        // timeouts from dropping the idle connection, and makes Rocket notice a vanished client.
+        let mut lock = std::pin::pin!(session.lock());
+        let session = loop {
+            tokio::select! {
+                session = &mut lock => break session,
+                () = sender.closed() => {
+                    log.fail("client disconnected");
+                    return;
+                },
+                _ = keepalive.tick() => {
+                    let _ = sender.send(Event::comment(" keep-alive"));
+                },
+            }
+        };
+        let input = match prepare_input(&session, messages, cache_gate.use_prefix_cache(prefix_cache)).await {
+            Ok(input) => input,
+            Err(error) => {
+                log.fail(&error.to_string());
+                // The SSE response is already committed as 200, so the error travels
+                // as an OpenAI-style error event, the way OpenAI reports mid-stream.
+                let body = oai_error_body(Status::InternalServerError, "backend_error", &error.to_string());
+                let _ = sender.send(Event::data(serde_json::to_string(&body).unwrap_or_default()));
+                let _ = sender.send(Event::data("[DONE]"));
+                return;
+            },
+        };
+        let s = session.reply_with_stream(input, config).await;
+        (Some((session, _coder_guard, _sidecar_guard)), ChatStreamSource::Session(s))
     };
 
     let _ = sender.send(Event::data(chunk_json(
@@ -1895,7 +1962,6 @@ async fn run_stream(
 
     let mut stop = stop.map(StopState::new);
     let mut stopped = false;
-    let stream = session.reply_with_stream(input, config).await;
     let mut emitted = 0usize;
     let mut emitted_reasoning = 0usize;
     let mut emitted_tool_calls = 0usize;
@@ -1916,9 +1982,13 @@ async fn run_stream(
         let chunk = tokio::select! {
             chunk = stream.next() => chunk,
             () = sender.closed() => {
-                cancel_and_drain(&stream).await;
+                stream.cancel_and_drain().await;
                 log.fail("client disconnected");
                 return;
+            },
+            _ = keepalive.tick(), if matches!(stream, ChatStreamSource::Scheduled(_)) => {
+                let _ = sender.send(Event::comment(" keep-alive"));
+                continue;
             },
         };
         let Some(chunk) = chunk else {
@@ -1950,7 +2020,7 @@ async fn run_stream(
                         None,
                     )));
                     if sent.is_err() {
-                        cancel_and_drain(&stream).await;
+                        stream.cancel_and_drain().await;
                         log.fail("client disconnected");
                         return;
                     }
@@ -1985,7 +2055,7 @@ async fn run_stream(
                             None,
                         )));
                         if sent.is_err() {
-                            cancel_and_drain(&stream).await;
+                            stream.cancel_and_drain().await;
                             log.fail("client disconnected");
                             return;
                         }
@@ -1996,7 +2066,7 @@ async fn run_stream(
                     // part of the answer. Cancel the backend now instead of generating on.
                     stopped = true;
                     final_stats = Some(reply.stats.clone());
-                    cancel_and_drain(&stream).await;
+                    stream.cancel_and_drain().await;
                     break;
                 }
 
@@ -2025,7 +2095,7 @@ async fn run_stream(
                                     .unwrap_or_default(),
                             ));
                             let _ = sender.send(Event::data("[DONE]"));
-                            cancel_and_drain(&stream).await;
+                            stream.cancel_and_drain().await;
                             log.fail(&message);
                             return;
                         },
@@ -2043,7 +2113,7 @@ async fn run_stream(
                             None,
                         )));
                         if sent.is_err() {
-                            cancel_and_drain(&stream).await;
+                            stream.cancel_and_drain().await;
                             log.fail("client disconnected");
                             return;
                         }
@@ -2072,7 +2142,7 @@ async fn run_stream(
                                     .unwrap_or_default(),
                                 ));
                                 let _ = sender.send(Event::data("[DONE]"));
-                                cancel_and_drain(&stream).await;
+                                stream.cancel_and_drain().await;
                                 log.fail(&message);
                                 return;
                             },
@@ -2091,7 +2161,7 @@ async fn run_stream(
                         None,
                     )));
                     if sent.is_err() {
-                        cancel_and_drain(&stream).await;
+                        stream.cancel_and_drain().await;
                         log.fail("client disconnected");
                         return;
                     }
@@ -2175,7 +2245,7 @@ async fn run_stream(
                 None,
             )));
             if sent.is_err() {
-                cancel_and_drain(&stream).await;
+                stream.cancel_and_drain().await;
                 log.fail("client disconnected");
                 return;
             }
@@ -2195,7 +2265,7 @@ async fn run_stream(
                     None,
                 )));
                 if sent.is_err() {
-                    cancel_and_drain(&stream).await;
+                    stream.cancel_and_drain().await;
                     log.fail("client disconnected");
                     return;
                 }
@@ -2451,6 +2521,9 @@ pub async fn handle_chat_completions(
         ToolRecovery::new(&active, parameter_types.clone())
     });
 
+    let scheduled = (!route.is_sidecar && !cache_bypass.0 && BatchScheduler::supports_request(&messages, &config))
+        .then(|| chat.batch_scheduler.clone())
+        .flatten();
     let id = request_info.id.as_str().to_owned();
     if is_stream {
         let session = Arc::clone(&target.session);
@@ -2458,6 +2531,7 @@ pub async fn handle_chat_completions(
         tokio::spawn(
             run_stream(
                 session,
+                scheduled,
                 messages,
                 config,
                 id,
@@ -2488,6 +2562,7 @@ pub async fn handle_chat_completions(
         tokio::spawn(
             run_blocking(
                 session,
+                scheduled,
                 messages,
                 config,
                 id,

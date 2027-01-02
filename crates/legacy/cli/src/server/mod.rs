@@ -4,6 +4,7 @@ mod log;
 mod request_info;
 
 pub mod auth;
+pub mod batch_scheduler;
 pub mod chat_completions;
 pub mod chat_tool_calls;
 pub mod compactor;

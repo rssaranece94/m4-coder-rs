@@ -31,6 +31,7 @@ use crate::{
     server::{
         ChatState, DecisionState, ServerState,
         auth::{self, ApiKeyFairing},
+        batch_scheduler::BatchScheduler,
         chat_completions::{
             CODER_DEEP_MODEL, CODER_DEFAULT_MODEL, CODER_FAST_MODEL, ChatModelSession, ChatOptions,
             DEFAULT_MAX_BODY_MB, SIDECAR_MODEL_ALIAS,
@@ -327,7 +328,7 @@ pub async fn run_server(
                 seed,
             })
         });
-        let session = engine.chat(resolved, chat_config.clone()).await.context("Failed to create chat session")?;
+        let session = engine.chat(resolved.clone(), chat_config.clone()).await.context("Failed to create chat session")?;
         let sidecar = if let Some(sidecar_resolved) = resolved_sidecar {
             let sidecar_thinking = ThinkingSupport::for_model(&sidecar_resolved);
             let sidecar_context_length = model_context_length(&engine, &sidecar_resolved).await;
@@ -360,6 +361,22 @@ pub async fn run_server(
         }
         let governor = engine.shared_governor().await;
         let arbiter = governor.as_ref().map(|gov| gov.arbiter().clone());
+        let batch_scheduler = match resolved.filesystem_path() {
+            Some(path) => match BatchScheduler::try_start(
+                std::path::Path::new(&path),
+                &resolved,
+                governor.clone(),
+                arbiter.clone(),
+                seed.unwrap_or(0) as u64,
+            ) {
+                Ok(scheduler) => scheduler,
+                Err(error) => {
+                    tracing::warn!(error = %error, "batch_scheduler unavailable; falling back to single-session mutex");
+                    None
+                },
+            },
+            None => None,
+        };
         let state = ChatState {
             coder: ChatModelSession {
                 model_name: model_name.clone(),
@@ -371,6 +388,7 @@ pub async fn run_server(
                 ane_prefill: false,
             },
             sidecar,
+            batch_scheduler,
             arbiter,
             governor,
             tool_filter_cache: Arc::new(std::sync::Mutex::new(ToolOutputFilterCache::default())),

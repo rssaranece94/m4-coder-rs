@@ -125,6 +125,14 @@ if [[ "${M4_CODER_ENGINE_FLAGS:-1}" != "0" ]]; then
     export UZU_RADIX_CACHE_MAX_GB="${UZU_RADIX_CACHE_MAX_GB:-8}"
     engine_flags+=(UZU_RADIX_CACHE_DIR UZU_RADIX_CACHE_MAX_GB)
   fi
+  if [[ -n "${UZU_MAX_CONCURRENT_SEQS:-}" ]]; then
+    export UZU_MAX_CONCURRENT_SEQS
+    engine_flags+=(UZU_MAX_CONCURRENT_SEQS)
+  fi
+  if [[ -n "${UZU_PREFILL_CHUNK_TOKENS:-}" ]]; then
+    export UZU_PREFILL_CHUNK_TOKENS
+    engine_flags+=(UZU_PREFILL_CHUNK_TOKENS)
+  fi
   if [[ "$enable_ane" == "1" ]]; then
     export UZU_ANE_PREFILL_MAX_TOKENS="${UZU_ANE_PREFILL_MAX_TOKENS:-8192}"
     engine_flags+=(UZU_ANE_PREFILL_MAX_TOKENS)

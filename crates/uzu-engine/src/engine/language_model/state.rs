@@ -58,6 +58,13 @@ impl<B: Backend> LanguageModelState<B> {
         self.tokens.extend_from_slice(prefix);
     }
 
+    pub(crate) fn extend_tokens(
+        &mut self,
+        tokens: &[u64],
+    ) {
+        self.tokens.extend_from_slice(tokens);
+    }
+
     pub fn set_sampling_seed(
         &mut self,
         sampling_seed: u64,

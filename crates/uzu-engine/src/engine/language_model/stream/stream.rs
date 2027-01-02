@@ -2318,6 +2318,89 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
         result
     }
 
+    /// Cleanly drains any in-flight speculative pass while leaving the last emitted token
+    /// un-encoded (`tokens.len() == context_length + 1`, `has_unaccepted_suffix() == false`) so
+    /// the caller can promote this `LanguageModelState` directly into `BatchedPoolState` via
+    /// `import_slot_from_prefill` and feed `tokens.last()` to `step_batched_decode`.
+    ///
+    /// Returns `Some(extra_token)` only if a pre-queued job (e.g. immediately after prefill) had
+    /// to accept one row to clear its pending suffix; the caller should emit that token too.
+    pub async fn close_for_promotion(&mut self) -> Result<Option<u64>, LanguageModelStreamError<B>> {
+        let mut extra_token = None;
+        if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
+            if !last_resolved.batch_dim.full_accept() {
+                assert!(emitted_len > 0, "cannot promote speculative batch with 0 emitted tokens");
+                let accept_pending = self.submitter.encode_accept(&mut last_resolved, emitted_len, true)?;
+                if let Some(pending) = accept_pending {
+                    wait(pending, self.submitter.options.timestamps.as_ref())
+                        .await
+                        .map_err(LanguageModelStreamError::Backend)?;
+                }
+                drop(last_resolved);
+                if let Some(job) = self.job.take() {
+                    let mut next_resolved = self.submitter.resolve_take(job).await?;
+                    if !next_resolved.batch_dim.full_accept() {
+                        let accept_pending = self.submitter.encode_accept(&mut next_resolved, 1, true)?;
+                        if let Some(pending) = accept_pending {
+                            wait(pending, self.submitter.options.timestamps.as_ref())
+                                .await
+                                .map_err(LanguageModelStreamError::Backend)?;
+                        }
+                    }
+                    let tok = next_resolved.output_tokens[0];
+                    self.submitter.model_state.tokens.push(tok);
+                    self.submitter.metrics.num_tokens_accepted += 1;
+                    self.submitter.metrics.num_tokens_returned += 1;
+                    extra_token = Some(tok);
+                }
+            } else {
+                // Prefill job already accepted its prompt rows. If `emitted_len == 0`, push its token.
+                if emitted_len == 0 && !last_resolved.output_tokens.is_empty() {
+                    let tok = last_resolved.output_tokens[0];
+                    self.submitter.model_state.tokens.push(tok);
+                    self.submitter.metrics.num_tokens_accepted += 1;
+                    self.submitter.metrics.num_tokens_returned += 1;
+                    extra_token = Some(tok);
+                }
+                if let Some(job) = self.job.take() {
+                    let mut next_resolved = self.submitter.resolve_take(job).await?;
+                    if !next_resolved.batch_dim.full_accept() {
+                        let accept_pending = self.submitter.encode_accept(&mut next_resolved, 1, true)?;
+                        if let Some(pending) = accept_pending {
+                            wait(pending, self.submitter.options.timestamps.as_ref())
+                                .await
+                                .map_err(LanguageModelStreamError::Backend)?;
+                        }
+                    }
+                    let tok = next_resolved.output_tokens[0];
+                    self.submitter.model_state.tokens.push(tok);
+                    self.submitter.metrics.num_tokens_accepted += 1;
+                    self.submitter.metrics.num_tokens_returned += 1;
+                    extra_token = Some(tok);
+                }
+                drop(last_resolved);
+            }
+        } else if let Some(job) = self.job.take() {
+            let mut resolved = self.submitter.resolve_take(job).await?;
+            if !resolved.batch_dim.full_accept() {
+                let accept_pending = self.submitter.encode_accept(&mut resolved, 1, true)?;
+                if let Some(pending) = accept_pending {
+                    wait(pending, self.submitter.options.timestamps.as_ref())
+                        .await
+                        .map_err(LanguageModelStreamError::Backend)?;
+                }
+            }
+            if !resolved.output_tokens.is_empty() {
+                let tok = resolved.output_tokens[0];
+                self.submitter.model_state.tokens.push(tok);
+                self.submitter.metrics.num_tokens_accepted += 1;
+                self.submitter.metrics.num_tokens_returned += 1;
+                extra_token = Some(tok);
+            }
+        }
+        Ok(extra_token)
+    }
+
     async fn close_inner(&mut self) -> Result<(), LanguageModelStreamError<B>> {
         if let Some((mut last_resolved, emitted_len)) = self.emitting.take() {
             let output_len = last_resolved.output_tokens.len();

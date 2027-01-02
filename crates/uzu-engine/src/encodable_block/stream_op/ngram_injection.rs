@@ -109,6 +109,13 @@ impl<B: Backend> NGramInjectionState<B> {
         Ok(())
     }
 
+    pub(crate) fn clear_pending_for_import(&mut self) {
+        self.pending_tokens.clear();
+        self.pending_rows = None;
+        self.row_buffers.clear();
+        self.suffix_status = None;
+    }
+
     /// True while anything [`Self::snapshot_cpu`] refuses is pending: an unaccepted suffix, or rows filled for a
     /// pass whose tokens are not accepted yet.
     pub fn has_unaccepted_suffix(&self) -> bool {
