@@ -421,6 +421,16 @@ impl PagedKVPrepareCpu {
                                     unsafe { *base_ptr.add(code_off + c).cast::<i8>() = q };
                                 }
                             },
+                            KVQuantFormat::Bf16 => {
+                                let (code_off, base_ptr) = if is_key {
+                                    (layout.k_page_offset(kv_head, abs_tok), k_pages_ptr.unwrap().as_ptr())
+                                } else {
+                                    (layout.v_page_offset(kv_head, abs_tok), v_pages_ptr.unwrap().as_ptr())
+                                };
+                                for (c, &v) in values.iter().enumerate() {
+                                    unsafe { *base_ptr.add(code_off + c * 2).cast::<bf16>() = bf16::from_f32(v) };
+                                }
+                            },
                             KVQuantFormat::Nvfp4Wht => {
                                 unimplemented!("Nvfp4Wht CPU reference is implemented alongside the unified v2 kernels");
                             },
@@ -573,6 +583,11 @@ impl PagedAttentionCpu {
                             }
                         }
                     },
+                    KVQuantFormat::Bf16 => {
+                        for c in 0..dim {
+                            out[c] = (*base.add(code_off + c * 2).cast::<bf16>()).to_f32();
+                        }
+                    },
                     KVQuantFormat::Nvfp4Wht => {
                         unimplemented!("Nvfp4Wht CPU reference is implemented alongside the unified v2 kernels");
                     },
@@ -601,6 +616,11 @@ impl PagedAttentionCpu {
                                 acc[g * 16 + 2 * b] += prob * e2m1_to_f32(byte & 0xF) * s;
                                 acc[g * 16 + 2 * b + 1] += prob * e2m1_to_f32(byte >> 4) * s;
                             }
+                        }
+                    },
+                    KVQuantFormat::Bf16 => {
+                        for c in 0..dim {
+                            acc[c] += prob * (*base.add(code_off + c * 2).cast::<bf16>()).to_f32();
                         }
                     },
                     KVQuantFormat::Nvfp4Wht => {

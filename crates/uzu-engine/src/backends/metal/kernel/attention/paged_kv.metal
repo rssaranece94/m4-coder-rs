@@ -278,7 +278,23 @@ METAL_FUNC void load_k_vec_sg(
     return;
   }
 
-  if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+  if constexpr (KV_MODE == 5) {
+    const device bfloat* codes_bf =
+        reinterpret_cast<const device bfloat*>(k_codes_base + size_t(tip) * size_t(meta.k_code_bytes_tok)) + ch;
+    const bfloat4 v0 = *reinterpret_cast<const device bfloat4*>(codes_bf);
+    out[0] = float(v0[0]);
+    out[1] = float(v0[1]);
+    out[2] = float(v0[2]);
+    out[3] = float(v0[3]);
+    if constexpr (ELEMS == 8) {
+      const bfloat4 v1 = *reinterpret_cast<const device bfloat4*>(codes_bf + 4u);
+      out[4] = float(v1[0]);
+      out[5] = float(v1[1]);
+      out[6] = float(v1[2]);
+      out[7] = float(v1[3]);
+    }
+    out_scale = 1.0f;
+  } else if constexpr (KV_MODE == 0 || KV_MODE == 4) {
     const device uchar* codes = k_codes_base + size_t(tip) * size_t(meta.k_code_bytes_tok) + (ch >> 1u);
     const device uchar* scales = k_scales_base + size_t(tip) * size_t(meta.k_scale_bytes_tok);
     const float s = float(uzu::e4m3_to_half(scales[ch >> 4u]));
@@ -349,7 +365,22 @@ METAL_FUNC void load_v_vec_sg(
     return;
   }
 
-  if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+  if constexpr (KV_MODE == 5) {
+    const device bfloat* codes_bf =
+        reinterpret_cast<const device bfloat*>(v_codes_base + size_t(tip) * size_t(meta.v_code_bytes_tok)) + ch;
+    const bfloat4 v0 = *reinterpret_cast<const device bfloat4*>(codes_bf);
+    out[0] = float(v0[0]);
+    out[1] = float(v0[1]);
+    out[2] = float(v0[2]);
+    out[3] = float(v0[3]);
+    if constexpr (ELEMS == 8) {
+      const bfloat4 v1 = *reinterpret_cast<const device bfloat4*>(codes_bf + 4u);
+      out[4] = float(v1[0]);
+      out[5] = float(v1[1]);
+      out[6] = float(v1[2]);
+      out[7] = float(v1[3]);
+    }
+  } else if constexpr (KV_MODE == 0 || KV_MODE == 4) {
     const device uchar* codes = v_codes_base + size_t(tip) * size_t(meta.v_code_bytes_tok) + (ch >> 1u);
     const device uchar* scales = v_scales_base + size_t(tip) * size_t(meta.v_scale_bytes_tok);
     const float s = float(uzu::e4m3_to_half(scales[ch >> 4u]));
@@ -532,7 +563,14 @@ METAL_FUNC void stage_paged_tile(
     const size_t pbase = (head_page_base + size_t(page)) * PAGE_BYTES;
     const device uchar* codes = kv_pages + pbase + code_off + size_t(tip) * code_bt;
 
-    if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+    if constexpr (KV_MODE == 5) {
+      const device bfloat* codes_bf = reinterpret_cast<const device bfloat*>(codes) + ch;
+      METAL_PRAGMA_UNROLL
+      for (uint j = 0; j < 4; ++j) {
+        const bfloat4 bv = *reinterpret_cast<const device bfloat4*>(codes_bf + j * 4u);
+        dst4[j] = half4(float4(bv));
+      }
+    } else if constexpr (KV_MODE == 0 || KV_MODE == 4) {
       const uchar s_byte = kv_pages[pbase + scale_off + size_t(tip) * scale_bt + ch_grp];
       const half s_h = uzu::e4m3_to_half(s_byte);
       const uint2 packed = IS_VALUE ? v_raw[i].xy : *reinterpret_cast<const device uint2*>(codes + ch_grp * 8u);
@@ -711,7 +749,7 @@ KERNEL(PagedKVCacheUpdateV2)(
 template <typename ElementT, uint HEAD_DIM, uint KV_MODE>
 VARIANTS(ElementT, bfloat, float)
 VARIANTS(HEAD_DIM, 128, 256)
-VARIANTS(KV_MODE, 0, 1, 2, 3, 4)
+VARIANTS(KV_MODE, 0, 1, 2, 3, 4, 5)
 KERNEL(PagedKVPrepareV2)(
     const device ElementT* qkvg,
     device bfloat* q_out OPTIONAL(has_queries),
@@ -875,7 +913,7 @@ KERNEL(PagedKVPrepareV2)(
     }
   }
 
-  if constexpr (KV_MODE != 0) {
+  if constexpr (KV_MODE != 0 && KV_MODE != 5) {
     METAL_PRAGMA_UNROLL
     for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
       values[v] *= uzu::kv_layout::rotation_sign(uint(v) * METAL_SIMD_SIZE + lane_index);
@@ -921,7 +959,16 @@ KERNEL(PagedKVPrepareV2)(
   const uint32_t tok_in_page = abs_tok % meta.tokens_per_page;
   const size_t page_base = (size_t(kv_head) * size_t(meta.max_pages_per_head) + page_idx) * PAGE_BYTES;
 
-  if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+  if constexpr (KV_MODE == 5) {
+    device bfloat* dst = reinterpret_cast<device bfloat*>(
+        kv_pages + page_base + (is_key ? size_t(meta.k_code_off) + size_t(tok_in_page) * size_t(meta.k_code_bytes_tok)
+                                       : size_t(meta.v_code_off) + size_t(tok_in_page) * size_t(meta.v_code_bytes_tok))
+    ) + uint(lane_index) * VALUES_PER_LANE;
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      dst[v] = bfloat(values[v]);
+    }
+  } else if constexpr (KV_MODE == 0 || KV_MODE == 4) {
     device uchar* dst_codes =
         kv_pages + page_base + (is_key ? size_t(meta.k_code_off) + size_t(tok_in_page) * size_t(meta.k_code_bytes_tok)
                                        : size_t(meta.v_code_off) + size_t(tok_in_page) * size_t(meta.v_code_bytes_tok));
@@ -1042,7 +1089,7 @@ KERNEL(PagedKVPrepareV2)(
 //   - Parallel per-simdgroup inverse WHT in epilogue (simdgroup_barrier only!)
 template <uint HEAD_DIM, uint KV_MODE, uint Q_PER_SG>
 VARIANTS(HEAD_DIM, 128, 256)
-VARIANTS(KV_MODE, 0, 1, 2, 3, 4)
+VARIANTS(KV_MODE, 0, 1, 2, 3, 4, 5)
 VARIANTS(Q_PER_SG, 1, 2)
 KERNEL(PagedAttentionDecodeV2)(
     const device bfloat* q_prepared,
@@ -1271,7 +1318,33 @@ KERNEL(PagedAttentionDecodeV2)(
     const size_t ks_bt = size_t(meta.k_scale_bytes_tok);
 
     float4 scores[Q_PER_SG] = {};
-    if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+    if constexpr (KV_MODE == 5) {
+      METAL_PRAGMA_UNROLL
+      for (uint f = 0; f < HEAD_DIM / 16u; ++f) {
+        const uint ch_f = f * 16u + ch_grp * 4u;
+        float4 qv[Q_PER_SG];
+        METAL_PRAGMA_UNROLL
+        for (uint r = 0; r < Q_PER_SG; ++r) {
+          if (active_r[r]) {
+            const size_t qb = (size_t(q_head_r[r]) * suffix_length + q_tok_r[r]) * HEAD_DIM + ch_f;
+            qv[r] = float4(*reinterpret_cast<const device bfloat4*>(q_prepared + qb)) * log2_scale;
+          } else {
+            qv[r] = float4(0.0f);
+          }
+        }
+        METAL_PRAGMA_UNROLL
+        for (uint i = 0; i < KEYS_PER_LANE; ++i) {
+          const uint tip_i = tip_base + key_row + i * KEY_ROWS;
+          const device bfloat* kb =
+              reinterpret_cast<const device bfloat*>(k_codes_base + size_t(tip_i) * kc_bt) + ch_f;
+          const float4 kv = float4(*reinterpret_cast<const device bfloat4*>(kb));
+          METAL_PRAGMA_UNROLL
+          for (uint r = 0; r < Q_PER_SG; ++r) {
+            scores[r][i] += dot(qv[r], kv);
+          }
+        }
+      }
+    } else if constexpr (KV_MODE == 0 || KV_MODE == 4) {
       METAL_PRAGMA_UNROLL
       for (uint f = 0; f < HEAD_DIM / 16u; ++f) {
         const uint ch_f = f * 16u + ch_grp * 4u;
@@ -1557,7 +1630,7 @@ KERNEL(PagedAttentionDecodeV2)(
       vals[e] = o_reg[r][e] * inv_denom;
     }
 
-    if constexpr (KV_MODE != 0) {
+    if constexpr (KV_MODE != 0 && KV_MODE != 5) {
       METAL_PRAGMA_UNROLL
       for (uint e = 0; e < ELEMS; ++e) {
         tg_wht[sg_id][ch + e] = vals[e];
@@ -1600,7 +1673,7 @@ KERNEL(PagedAttentionDecodeV2)(
 // across 32-64 query rows with causal early-exit and parallel 8-simdgroup inverse WHT epilogue.
 template <uint HEAD_DIM, uint KV_MODE>
 VARIANTS(HEAD_DIM, 128, 256)
-VARIANTS(KV_MODE, 0, 1, 2, 3, 4)
+VARIANTS(KV_MODE, 0, 1, 2, 3, 4, 5)
 KERNEL(PagedAttentionPrefillV2)(
     const device bfloat* q_prepared,
     const device uchar* kv_pages,
@@ -1724,7 +1797,7 @@ KERNEL(PagedAttentionPrefillV2)(
         const size_t pbase = (head_page_base + size_t(page)) * PAGE_BYTES;
         chunk_toks[tid] = abs_tok;
         chunk_page_tip[tid] = (page << 16u) | tip;
-        if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+        if constexpr (KV_MODE == 0 || KV_MODE == 4 || KV_MODE == 5) {
           chunk_k_scales[tid] = 1.0f;
           chunk_v_scales[tid] = 1.0f;
           chunk_v_zeros[tid] = 0.0f;
@@ -1764,7 +1837,7 @@ KERNEL(PagedAttentionPrefillV2)(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Overlap V DRAM loads behind Q@K^T MMA (mirrors matrix_simd.h).
-    if constexpr (KV_MODE != 2) {
+    if constexpr (KV_MODE != 2 && KV_MODE != 5) {
       preload_paged_v_chunks<HEAD_DIM, KV_MODE>(
           kv_pages, kv_head, meta, has_bf16_sinks, chunk_toks + chunk_off, chunk_page_tip + chunk_off, tid, v_raw
       );
@@ -1800,7 +1873,7 @@ KERNEL(PagedAttentionPrefillV2)(
         chunk_v_scales + chunk_off, chunk_v_zeros + chunk_off, v_raw, kv_tile, tid
     );
 
-    if constexpr (KV_MODE != 0 && KV_MODE != 4) {
+    if constexpr (KV_MODE != 0 && KV_MODE != 4 && KV_MODE != 5) {
       scores.map_coords(lane, [&](short, short col, float score) {
         return score * chunk_k_scales[chunk_off + col];
       });
@@ -1942,13 +2015,13 @@ KERNEL(PagedAttentionPrefillV2)(
     for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
       rotated[v] = float(tile_values[row * HEAD_DIM + uint(v) * METAL_SIMD_SIZE + lane]) * inv_denom;
     }
-    if constexpr (KV_MODE != 0) {
+    if constexpr (KV_MODE != 0 && KV_MODE != 5) {
       hadamard::simdgroup_transform<VALUES_PER_LANE, METAL_SIMD_SIZE>(lane, rotated);
     }
     METAL_PRAGMA_UNROLL
     for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
       const uint channel = uint(v) * METAL_SIMD_SIZE + lane;
-      float out_v = (KV_MODE != 0) ? (rotated[v] * uzu::kv_layout::rotation_sign(channel)) : rotated[v];
+      float out_v = (KV_MODE != 0 && KV_MODE != 5) ? (rotated[v] * uzu::kv_layout::rotation_sign(channel)) : rotated[v];
       if (has_gate) {
         const uint gate_ch = per_head_gate ? qh : (qh * HEAD_DIM + channel);
         const size_t gate_off = size_t(qt) * gate_row_stride + gate_ch;
@@ -1966,7 +2039,7 @@ KERNEL(PagedAttentionPrefillV2)(
 // and parallel 4-simdgroup inverse WHT epilogue.
 template <uint HEAD_DIM, uint KV_MODE>
 VARIANTS(HEAD_DIM, 128, 256)
-VARIANTS(KV_MODE, 0, 1, 2, 3, 4)
+VARIANTS(KV_MODE, 0, 1, 2, 3, 4, 5)
 KERNEL(PagedAttentionSparsePrefillV2)(
     const device bfloat* q_prepared,
     const device uchar* kv_pages,
@@ -2099,7 +2172,7 @@ KERNEL(PagedAttentionSparsePrefillV2)(
         const uint tip = abs_tok % tpp;
         const size_t pbase = (head_page_base + size_t(page)) * PAGE_BYTES;
         chunk_page_tip[tid] = (page << 16u) | tip;
-        if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+        if constexpr (KV_MODE == 0 || KV_MODE == 4 || KV_MODE == 5) {
           chunk_k_scales[tid] = 1.0f;
           chunk_v_scales[tid] = 1.0f;
           chunk_v_zeros[tid] = 0.0f;
@@ -2133,7 +2206,7 @@ KERNEL(PagedAttentionSparsePrefillV2)(
     );
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if constexpr (KV_MODE != 2) {
+    if constexpr (KV_MODE != 2 && KV_MODE != 5) {
       preload_paged_v_chunks<HEAD_DIM, KV_MODE, 128u, BK>(
           kv_pages, kv_head, meta, has_bf16_sinks, chunk_toks, chunk_page_tip, tid, v_raw
       );
@@ -2167,7 +2240,7 @@ KERNEL(PagedAttentionSparsePrefillV2)(
     );
 
     if (slice_active) {
-      if constexpr (KV_MODE != 0 && KV_MODE != 4) {
+      if constexpr (KV_MODE != 0 && KV_MODE != 4 && KV_MODE != 5) {
         scores.map_coords(lane, [&](short, short col, float score) {
           return score * chunk_k_scales[col];
         });
@@ -2275,13 +2348,13 @@ KERNEL(PagedAttentionSparsePrefillV2)(
     for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
       rotated[v] = float(tile_values[qh_local * HEAD_DIM + uint(v) * METAL_SIMD_SIZE + lane]) * inv_denom;
     }
-    if constexpr (KV_MODE != 0) {
+    if constexpr (KV_MODE != 0 && KV_MODE != 5) {
       hadamard::simdgroup_transform<VALUES_PER_LANE, METAL_SIMD_SIZE>(lane, rotated);
     }
     METAL_PRAGMA_UNROLL
     for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
       const uint channel = uint(v) * METAL_SIMD_SIZE + lane;
-      float out_v = (KV_MODE != 0) ? (rotated[v] * uzu::kv_layout::rotation_sign(channel)) : rotated[v];
+      float out_v = (KV_MODE != 0 && KV_MODE != 5) ? (rotated[v] * uzu::kv_layout::rotation_sign(channel)) : rotated[v];
       if (has_gate) {
         const uint gate_ch = per_head_gate ? qh : (qh * HEAD_DIM + channel);
         const size_t gate_off = size_t(q_tok) * gate_row_stride + gate_ch;
@@ -2297,7 +2370,7 @@ KERNEL(PagedAttentionSparsePrefillV2)(
 // and writes final BF16 output.
 template <uint HEAD_DIM, uint KV_MODE>
 VARIANTS(HEAD_DIM, 128, 256)
-VARIANTS(KV_MODE, 0, 1, 2, 3, 4)
+VARIANTS(KV_MODE, 0, 1, 2, 3, 4, 5)
 KERNEL(PagedSplitKCombineV2)(
     const device bfloat* partial_out,
     const device float* partial_maxs,
@@ -2366,7 +2439,7 @@ KERNEL(PagedSplitKCombineV2)(
     acc[v] *= inv_denom;
   }
 
-  if constexpr (KV_MODE != 0) {
+  if constexpr (KV_MODE != 0 && KV_MODE != 5) {
     METAL_PRAGMA_UNROLL
     for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
       tg_scratch[uint(lane_index) * VALUES_PER_LANE + v] = acc[v];

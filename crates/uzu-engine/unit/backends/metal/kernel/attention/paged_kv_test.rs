@@ -218,6 +218,11 @@ fn dequant_paged_ref_from_gpu(
                     }
                 }
             },
+            KVQuantFormat::Bf16 => {
+                for d in 0..head_dim {
+                    out[d] = bf16::from_le_bytes([codes[d * 2], codes[d * 2 + 1]]).to_f32();
+                }
+            },
             KVQuantFormat::Int8Wht => {
                 let s = bf16::from_le_bytes([scales[0], scales[1]]).to_f32();
                 for d in 0..head_dim {
@@ -1245,4 +1250,40 @@ fn real_weights_paged_v2_prefill_and_needles() {
             reply.replace('\n', "\\n"),
         );
     });
+}
+
+#[uzu_test]
+fn paged_bf16_matches_fp32_ref() {
+    let metal = block_on(<Metal as Backend>::Context::new()).expect("metal context");
+    for &(head_dim, num_kv, num_q, prefix, suffix, splits) in &[
+        (128u32, 2u32, 8u32, 64u32, 1u32, 1u32),
+        (128, 2, 8, 96, 1, 2),
+        (128, 2, 8, 64, 64, 1),
+        (256, 2, 16, 64, 1, 1),
+        (256, 2, 16, 96, 1, 2),
+        (256, 2, 16, 64, 64, 1),
+    ] {
+        let (gpu, fp32_ref, _) = run_paged_v2_case(
+            &metal,
+            KVQuantFormat::Bf16,
+            head_dim,
+            num_kv,
+            num_q,
+            prefix,
+            suffix,
+            None,
+            None,
+            false,
+            false,
+            false,
+            splits,
+            0xBF16_2027,
+        );
+        let max_err = gpu.iter().zip(&fp32_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let cos = cosine_sim_f32(&gpu, &fp32_ref);
+        assert!(
+            max_err < 1e-2 && cos > 0.9999,
+            "paged_bf16 D={head_dim} p={prefix} s={suffix} splits={splits}: max_err={max_err:.6} cos={cos:.6}"
+        );
+    }
 }

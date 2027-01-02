@@ -104,9 +104,15 @@ impl AttentionMetalKernel {
                     "paged KV is supported for head dimensions 128 and 256, got {dim}"
                 ))),
             },
+            "paged_bf16" => match config.head_dim {
+                128 | 256 => Ok(Some(KVQuantFormat::Bf16)),
+                dim => Err(MetalError::CannotCreateFunction(format!(
+                    "paged KV is supported for head dimensions 128 and 256, got {dim}"
+                ))),
+            },
             "int8_wht" => Ok(None),
             value => Err(MetalError::CannotCreateFunction(format!(
-                "UZU_KV_LAYOUT must be auto, paged, paged_nvfp4, paged_nvfp4_all, or int8_wht, got {value:?}"
+                "UZU_KV_LAYOUT must be auto, paged, paged_nvfp4, paged_nvfp4_all, paged_bf16, or int8_wht, got {value:?}"
             ))),
         }
     }
