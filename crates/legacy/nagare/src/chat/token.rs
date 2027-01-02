@@ -296,7 +296,8 @@ impl Session {
             self.cached_image_ids = image_hashes;
             return Ok(replay_start);
         }
-        if cached_images_match
+        if !cached.is_empty()
+            && cached_images_match
             && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
         {
             self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
@@ -308,15 +309,15 @@ impl Session {
 
         let rendered_ids = self.build_tokens_input(messages)?;
         let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
-        if cached_images_match && rendered_ids.starts_with(&cached_ids) {
+        if !cached_ids.is_empty() && cached_images_match && rendered_ids.starts_with(&cached_ids) {
             self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
             self.input.anchor_c0_tokens = self.stable_prefix_boundary(messages, &rendered_ids)?;
             self.cached_image_ids = image_hashes;
             return Ok(cached_ids.len());
         }
 
-        // The cache diverged from the rendered prompt. Before throwing it all away, let the backend
-        // restore its longest checkpointed prefix (the pinned system/tools prefix) and prefill the rest.
+        // The cache diverged from the rendered prompt (or session is cold after a restart and may hit
+        // the persistent disk radix cache). Let the backend restore its longest checkpointed prefix first.
         if cached_images_match && image_hashes.is_empty() {
             let target = rendered_ids.clone();
             match self.rewind_backend(target).await {
@@ -324,15 +325,23 @@ impl Session {
                     if (report.restored_checkpoint_len > 0 || report.replay_start > 0)
                         && report.replay_start < rendered_ids.len() =>
                 {
-                    let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
-                    let rendered_text = self.encoding.state().text();
-                    tracing::warn!(
-                        "Reprefill: rendered text changed; reusing {} of {} rendered tokens via checkpoint rewind instead of discarding all {} cached tokens ({})",
-                        report.replay_start,
-                        rendered_ids.len(),
-                        cached_ids.len(),
-                        describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
-                    );
+                    if cached_ids.is_empty() {
+                        tracing::info!(
+                            "Disk radix cache hit: reusing {} of {} rendered tokens",
+                            report.replay_start,
+                            rendered_ids.len(),
+                        );
+                    } else {
+                        let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
+                        let rendered_text = self.encoding.state().text();
+                        tracing::warn!(
+                            "Reprefill: rendered text changed; reusing {} of {} rendered tokens via checkpoint rewind instead of discarding all {} cached tokens ({})",
+                            report.replay_start,
+                            rendered_ids.len(),
+                            cached_ids.len(),
+                            describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
+                        );
+                    }
                     self.image_extra_tokens = 0;
                     self.rewind_replay_start = None;
                     self.input = Self::attach_images(pad, suffix_images, rendered_ids[report.replay_start..].to_vec())?;
