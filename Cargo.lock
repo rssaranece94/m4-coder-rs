@@ -1377,6 +1377,8 @@ dependencies = [
  "jiff",
  "jsonschema",
  "nagare",
+ "objc2",
+ "objc2-foundation",
  "ratatui",
  "rocket",
  "serde",
