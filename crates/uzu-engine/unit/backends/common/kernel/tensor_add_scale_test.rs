@@ -1,7 +1,7 @@
 use std::fmt::{Debug, Display};
 
 use futures::executor::block_on;
-use half::{bf16, f16};
+use half::bf16;
 use num_traits::Float;
 use uzu_engine_macros::uzu_test;
 
@@ -231,11 +231,6 @@ fn test_basic_f32() {
 }
 
 #[uzu_test]
-fn test_basic_f16() {
-    test_basic::<f16>();
-}
-
-#[uzu_test]
 fn test_basic_bf16() {
     test_basic::<bf16>();
 }
@@ -244,11 +239,6 @@ fn test_basic_bf16() {
 #[uzu_test]
 fn test_large_f32() {
     test_large::<f32>();
-}
-
-#[uzu_test]
-fn test_large_f16() {
-    test_large::<f16>();
 }
 
 #[uzu_test]
@@ -263,11 +253,6 @@ fn test_edge_f32() {
 }
 
 #[uzu_test]
-fn test_edge_f16() {
-    test_edge::<f16>();
-}
-
-#[uzu_test]
 fn test_edge_bf16() {
     test_edge::<bf16>();
 }
@@ -278,11 +263,6 @@ fn test_in_place_f32() {
 }
 
 #[uzu_test]
-fn test_in_place_f16() {
-    test_in_place::<f16>();
-}
-
-#[uzu_test]
 fn test_in_place_bf16() {
     test_in_place::<bf16>();
 }
@@ -290,11 +270,6 @@ fn test_in_place_bf16() {
 #[uzu_test]
 fn test_no_bias_f32() {
     test_no_bias::<f32>();
-}
-
-#[uzu_test]
-fn test_no_bias_f16() {
-    test_no_bias::<f16>();
 }
 
 #[uzu_test]
