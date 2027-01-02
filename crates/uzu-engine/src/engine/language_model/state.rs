@@ -70,6 +70,18 @@ impl<B: Backend> LanguageModelState<B> {
         &mut self.transformer_state
     }
 
+    pub fn speculator_state(&self) -> Option<&DFlashState<B>> {
+        self.speculator_state.as_ref()
+    }
+
+    pub fn speculator_state_mut(&mut self) -> Option<&mut DFlashState<B>> {
+        self.speculator_state.as_mut()
+    }
+
+    pub fn transformer_and_speculator_mut(&mut self) -> (&mut TransformerState<B>, Option<&mut DFlashState<B>>) {
+        (&mut self.transformer_state, self.speculator_state.as_mut())
+    }
+
     /// Captures a CPU-side snapshot of tokens, PRNG seed, transformer state, and optional speculator state.
     pub fn snapshot_cpu(&self) -> Result<LanguageModelSnapshot, B::Error> {
         let transformer = self.transformer_state.snapshot_cpu()?;

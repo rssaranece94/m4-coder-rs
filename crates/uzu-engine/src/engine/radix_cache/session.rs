@@ -9,6 +9,7 @@ use crate::{
         Backend, CommandBuffer, CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context,
     },
     encodable_block::{
+        dflash::DFlashState,
         mixer::{LayerStateSnapshot, attention::AttentionState},
         stream_op::ngram_injection::NGramSnapshot,
         transformer::TransformerState,
@@ -20,7 +21,7 @@ use crate::{
             TieredCheckpointConfig, TieredCheckpointManager, UnifiedRadixCache,
             disk::{
                 self, DiskCheckpointHeader, DiskCheckpointWriter, DiskLayerMeta, DiskModelFingerprint, DiskNGramMeta,
-                hash_tokens,
+                DiskSpeculatorMeta, hash_tokens,
             },
         },
     },
@@ -218,13 +219,24 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         state: &TransformerState<B>,
         context: &B::Context,
     ) -> Result<bool, CheckpointError<B>> {
-        let Some((pending, staged, stream_ops, token_len, prefix_hash, prefix)) =
-            self.begin_persist_state_to_disk(tokens, state, context)?
+        self.persist_state_to_disk_with_speculator(tokens, state, None, context)
+    }
+
+    /// Same as [`Self::persist_state_to_disk`], also persisting optional `DFlashState` draft KV buffers.
+    pub fn persist_state_to_disk_with_speculator(
+        &self,
+        tokens: &[u64],
+        state: &TransformerState<B>,
+        speculator: Option<&DFlashState<B>>,
+        context: &B::Context,
+    ) -> Result<bool, CheckpointError<B>> {
+        let Some((pending, staged, spec_staged, stream_ops, token_len, prefix_hash, prefix)) =
+            self.begin_persist_state_to_disk(tokens, state, speculator, context)?
         else {
             return Ok(false);
         };
         wait_pending_sync(pending)?;
-        self.finish_persist_state_to_disk(staged, stream_ops, token_len, prefix_hash, prefix);
+        self.finish_persist_state_to_disk(staged, spec_staged, stream_ops, token_len, prefix_hash, prefix);
         Ok(true)
     }
 
@@ -233,11 +245,13 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         &self,
         tokens: &[u64],
         state: &TransformerState<B>,
+        speculator: Option<&DFlashState<B>>,
         context: &B::Context,
     ) -> Result<
         Option<(
             <<B as Backend>::CommandBuffer as CommandBuffer>::Pending,
             Vec<DiskStagedLayer<B>>,
+            Option<(u32, Vec<String>, Vec<DiskStagedLayer<B>>)>,
             Vec<Option<DiskNGramMeta>>,
             u32,
             u64,
@@ -287,6 +301,23 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                 }
             }
         }
+        let spec_staged = if let Some(spec) = speculator {
+            let mut spec_kinds = Vec::with_capacity(spec.layer_states().len());
+            let mut spec_layers = Vec::with_capacity(spec.layer_states().len());
+            for layer_state in spec.layer_states() {
+                if let Some(attn) = (layer_state.as_ref() as &dyn std::any::Any).downcast_ref::<AttentionState<B>>() {
+                    spec_kinds.push(attn.disk_layer_kind());
+                    let snap = attn.encode_disk_snapshot(&mut cb).map_err(CheckpointError::Backend)?;
+                    spec_layers.push(DiskStagedLayer::Attention(snap));
+                } else {
+                    spec_kinds.push("empty".to_string());
+                    spec_layers.push(DiskStagedLayer::Empty);
+                }
+            }
+            Some((spec.context_length(), spec_kinds, spec_layers))
+        } else {
+            None
+        };
         let stream_ops: Vec<Option<DiskNGramMeta>> = state
             .stream_ops()
             .iter()
@@ -299,24 +330,16 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             })
             .collect();
         let pending = cb.end_encoding().submit();
-        Ok(Some((pending, staged, stream_ops, token_len, prefix_hash, prefix)))
+        Ok(Some((pending, staged, spec_staged, stream_ops, token_len, prefix_hash, prefix)))
     }
 
-    fn finish_persist_state_to_disk(
-        &self,
+    fn serialize_staged_layers(
         staged: Vec<DiskStagedLayer<B>>,
-        stream_ops: Vec<Option<DiskNGramMeta>>,
-        token_len: u32,
-        prefix_hash: u64,
-        prefix: Vec<u64>,
-    ) {
+        payload: &mut Vec<u8>,
+    ) -> Vec<DiskLayerMeta> {
         use crate::backends::common::GlobalGpuBuffer;
 
-        let (Some(writer), Some(fp)) = (&self.disk_writer, &self.disk_fingerprint) else {
-            return;
-        };
         let mut layers_meta = Vec::with_capacity(staged.len());
-        let mut payload = Vec::new();
         for item in staged {
             match item {
                 DiskStagedLayer::Attention(s) => {
@@ -330,10 +353,10 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                             0
                         }
                     };
-                    let k_codes_len = push_opt(&mut payload, s.k_codes);
-                    let v_codes_len = push_opt(&mut payload, s.v_codes);
-                    let k_scales_len = push_opt(&mut payload, s.k_scales);
-                    let v_scales_len = push_opt(&mut payload, s.v_scales);
+                    let k_codes_len = push_opt(payload, s.k_codes);
+                    let v_codes_len = push_opt(payload, s.v_codes);
+                    let k_scales_len = push_opt(payload, s.k_scales);
+                    let v_scales_len = push_opt(payload, s.v_scales);
                     payload.extend_from_slice(&s.bf16_sinks);
                     payload.extend_from_slice(&s.k_mean);
                     payload.extend_from_slice(&s.idx_unpooled_keys);
@@ -382,6 +405,28 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                 DiskStagedLayer::Empty => layers_meta.push(DiskLayerMeta::Empty),
             }
         }
+        layers_meta
+    }
+
+    fn finish_persist_state_to_disk(
+        &self,
+        staged: Vec<DiskStagedLayer<B>>,
+        spec_staged: Option<(u32, Vec<String>, Vec<DiskStagedLayer<B>>)>,
+        stream_ops: Vec<Option<DiskNGramMeta>>,
+        token_len: u32,
+        prefix_hash: u64,
+        prefix: Vec<u64>,
+    ) {
+        let (Some(writer), Some(fp)) = (&self.disk_writer, &self.disk_fingerprint) else {
+            return;
+        };
+        let mut payload = Vec::new();
+        let layers_meta = Self::serialize_staged_layers(staged, &mut payload);
+        let speculator_meta = spec_staged.map(|(context_length, layer_kinds, spec_layers)| DiskSpeculatorMeta {
+            context_length,
+            layer_kinds,
+            layers: Self::serialize_staged_layers(spec_layers, &mut payload),
+        });
 
         let header = DiskCheckpointHeader {
             fingerprint: fp.clone(),
@@ -390,6 +435,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             tokens: prefix,
             layers: layers_meta,
             stream_ops,
+            speculator: speculator_meta,
         };
         writer.enqueue(header, payload);
     }
@@ -400,6 +446,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         target_tokens: &[u64],
         in_mem_matched: usize,
         state: &mut TransformerState<B>,
+        mut speculator: Option<&mut DFlashState<B>>,
         context: &B::Context,
         start: Instant,
     ) -> Result<Option<PrefixResumePlan>, CheckpointError<B>> {
@@ -544,6 +591,119 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                 DiskLayerMeta::Empty => {},
             }
         }
+        let mut restored_spec_ctx: Option<u32> = None;
+        if let Some(spec_state) = speculator.as_deref_mut() {
+            let mut reset_spec = true;
+            if let Some(spec_meta) = &header.speculator {
+                let count_ok = spec_meta.layers.len() == spec_state.layer_states().len();
+                let kinds_ok = spec_meta.layer_kinds.is_empty()
+                    || (spec_meta.layer_kinds.len() == spec_state.layer_states().len()
+                        && spec_meta.layer_kinds.iter().zip(spec_state.layer_states()).all(|(expected, ls)| {
+                            (ls.as_ref() as &dyn std::any::Any)
+                                .downcast_ref::<AttentionState<B>>()
+                                .map(AttentionState::disk_layer_kind)
+                                .as_deref()
+                                == Some(expected.as_str())
+                        }));
+                if count_ok && kinds_ok {
+                    let mut spec_ok = true;
+                    for (layer_state, meta) in spec_state.layer_states_mut().iter_mut().zip(&spec_meta.layers) {
+                        if let DiskLayerMeta::Attention {
+                            context_length,
+                            rope_position,
+                            k_mean_ready,
+                            paged_end_page,
+                            k_codes_len,
+                            v_codes_len,
+                            k_scales_len,
+                            v_scales_len,
+                            bf16_sinks_len,
+                            k_mean_len,
+                            idx_unpooled_keys_len,
+                            idx_unpooled_rope_len,
+                            idx_block_codes_len,
+                            idx_block_scales_len,
+                            ..
+                        } = meta
+                        {
+                            let Some(attn) =
+                                (layer_state.as_mut() as &mut dyn std::any::Any).downcast_mut::<AttentionState<B>>()
+                            else {
+                                spec_ok = false;
+                                break;
+                            };
+                            let (
+                                Some(kc),
+                                Some(vc),
+                                Some(ks),
+                                Some(vs),
+                                Some(sinks),
+                                Some(kmean),
+                                Some(ik),
+                                Some(ir),
+                                Some(ibc),
+                                Some(ibs),
+                            ) = (
+                                take(*k_codes_len),
+                                take(*v_codes_len),
+                                take(*k_scales_len),
+                                take(*v_scales_len),
+                                take(*bf16_sinks_len),
+                                take(*k_mean_len),
+                                take(*idx_unpooled_keys_len),
+                                take(*idx_unpooled_rope_len),
+                                take(*idx_block_codes_len),
+                                take(*idx_block_scales_len),
+                            )
+                            else {
+                                eprintln!(
+                                    "[radix-disk] truncated speculator payload in {}; using empty draft state",
+                                    path.display()
+                                );
+                                spec_ok = false;
+                                break;
+                            };
+                            attn.encode_disk_restore(
+                                *context_length,
+                                *rope_position,
+                                *k_mean_ready,
+                                *paged_end_page,
+                                kc,
+                                vc,
+                                ks,
+                                vs,
+                                sinks,
+                                kmean,
+                                ik,
+                                ir,
+                                ibc,
+                                ibs,
+                                &mut staging_keepalive,
+                                &mut cb,
+                            )
+                            .map_err(CheckpointError::Backend)?;
+                        }
+                    }
+                    if spec_ok {
+                        restored_spec_ctx = Some(spec_meta.context_length);
+                        reset_spec = false;
+                    }
+                } else {
+                    eprintln!(
+                        "[radix-disk] speculator metadata mismatch in {}; falling back to empty draft state",
+                        path.display()
+                    );
+                }
+            }
+            if reset_spec {
+                for layer_state in spec_state.layer_states_mut() {
+                    let _ = layer_state.rewind_kv(0, 0, true).map_err(CheckpointError::Backend)?;
+                }
+                spec_state.set_context_length(0);
+            } else if let Some(ctx_len) = restored_spec_ctx {
+                spec_state.set_context_length(ctx_len);
+            }
+        }
         let pending = cb.end_encoding().submit();
         wait_pending_sync(pending)?;
         drop(staging_keepalive);
@@ -578,9 +738,10 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         );
         let elapsed_us = start.elapsed().as_micros() as u64;
         eprintln!(
-            "[radix-disk] restored {} tok ({:.1} MiB) from {} in {:.1} ms",
+            "[radix-disk] restored {} tok ({:.1} MiB, spec_ctx={:?}) from {} in {:.1} ms",
             header.token_len,
             payload.len() as f64 / (1024.0 * 1024.0),
+            restored_spec_ctx,
             path.display(),
             elapsed_us as f64 / 1000.0
         );
@@ -874,13 +1035,31 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         unmap_freed_sparse: bool,
         context: &B::Context,
     ) -> Result<PrefixResumePlan, CheckpointError<B>> {
+        self.rewind_or_match_with_speculator(target_tokens, state, None, unmap_freed_sparse, context)
+    }
+
+    /// Same as [`Self::rewind_or_match`], also restoring optional `DFlashState` draft KV buffers
+    /// when resuming from a persistent disk checkpoint.
+    pub fn rewind_or_match_with_speculator(
+        &mut self,
+        target_tokens: &[u64],
+        state: &mut TransformerState<B>,
+        speculator: Option<&mut DFlashState<B>>,
+        unmap_freed_sparse: bool,
+        context: &B::Context,
+    ) -> Result<PrefixResumePlan, CheckpointError<B>> {
         let start = Instant::now();
         // On a cold restart (or when disk holds a strictly longer exact prefix than RAM),
         // restore directly from UZU_RADIX_CACHE_DIR before falling back to in-memory ancestors.
         let initial_match = self.radix_cache.match_prefix(target_tokens);
-        if let Some(plan) =
-            self.try_load_from_disk(target_tokens, initial_match.matched_tokens, state, context, start)?
-        {
+        if let Some(plan) = self.try_load_from_disk(
+            target_tokens,
+            initial_match.matched_tokens,
+            state,
+            speculator,
+            context,
+            start,
+        )? {
             return Ok(plan);
         }
         loop {

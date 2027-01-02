@@ -141,9 +141,10 @@ impl<B: Backend> SessionControl for UzuChatTokenBackendInstanceState<B> {
         target_tokens: &[u64],
     ) -> Result<SessionRewindReport, String> {
         let value = self.value.get_mut();
+        let (transformer, speculator) = value.transformer_and_speculator_mut();
         let plan = self
             .coordinator
-            .rewind_or_match(target_tokens, value.transformer_state_mut(), true, self.context.as_ref())
+            .rewind_or_match_with_speculator(target_tokens, transformer, speculator, true, self.context.as_ref())
             .map_err(|error| error.to_string())?;
         let remaining_context = value.transformer_state().context_length() as usize;
         match resolve_rewind_decision(

@@ -105,6 +105,15 @@ pub struct DiskNGramMeta {
     pub is_empty: bool,
 }
 
+/// Optional serialized speculator (`DFlashState`) draft KV cache metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSpeculatorMeta {
+    pub context_length: u32,
+    #[serde(default)]
+    pub layer_kinds: Vec<String>,
+    pub layers: Vec<DiskLayerMeta>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskCheckpointHeader {
     pub fingerprint: DiskModelFingerprint,
@@ -114,6 +123,8 @@ pub struct DiskCheckpointHeader {
     pub layers: Vec<DiskLayerMeta>,
     #[serde(default)]
     pub stream_ops: Vec<Option<DiskNGramMeta>>,
+    #[serde(default)]
+    pub speculator: Option<DiskSpeculatorMeta>,
 }
 
 /// Compute a collision-resistant 64-bit hash over an exact token sequence.
@@ -522,6 +533,7 @@ mod tests {
                 ssm_len: 4,
             }],
             stream_ops: vec![],
+            speculator: None,
         };
         let payload = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
         let path = write_checkpoint_atomic(&dir, &header, &payload, 1024 * 1024).expect("write");
@@ -546,6 +558,7 @@ mod tests {
             tokens,
             layers: vec![],
             stream_ops: vec![],
+            speculator: None,
         };
         let path = write_checkpoint_atomic(&dir, &header, &[9, 8, 7, 6], 1024 * 1024).expect("write");
 
@@ -575,6 +588,7 @@ mod tests {
                 tokens,
                 layers: vec![],
                 stream_ops: vec![],
+                speculator: None,
             };
             (header, vec![0xABu8; payload_len])
         };
@@ -585,6 +599,79 @@ mod tests {
         let path2 = write_checkpoint_atomic(&dir, &h2, &p2, 5000).expect("w2");
         assert!(!path1.exists(), "oldest checkpoint should be evicted");
         assert!(path2.exists(), "newest checkpoint should be protected");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[uzu_test]
+    fn speculator_round_trip_and_legacy_header_fallback() {
+        let dir = make_temp_dir("speculator");
+        let tokens = vec![11u64, 22, 33, 44];
+        let prefix_hash = hash_tokens(&tokens);
+        let spec = DiskSpeculatorMeta {
+            context_length: 4,
+            layer_kinds: vec!["dense:2:128:32:0".into()],
+            layers: vec![DiskLayerMeta::Attention {
+                is_paged: false,
+                context_length: 4,
+                rope_position: 4,
+                k_mean_ready: false,
+                paged_tpp: 0,
+                paged_num_kv_heads: 0,
+                paged_end_page: 0,
+                k_codes_len: 4,
+                v_codes_len: 4,
+                k_scales_len: 0,
+                v_scales_len: 0,
+                bf16_sinks_len: 0,
+                k_mean_len: 0,
+                idx_unpooled_keys_len: 0,
+                idx_unpooled_rope_len: 0,
+                idx_block_codes_len: 0,
+                idx_block_scales_len: 0,
+            }],
+        };
+        let header = DiskCheckpointHeader {
+            fingerprint: fp("int8_wht"),
+            token_len: 4,
+            prefix_hash,
+            tokens: tokens.clone(),
+            layers: vec![DiskLayerMeta::Recurrent {
+                conv_len: 2,
+                ssm_len: 2,
+            }],
+            stream_ops: vec![],
+            speculator: Some(spec.clone()),
+        };
+        let payload = vec![1u8, 2, 3, 4, 10, 11, 12, 13, 20, 21, 22, 23];
+        let path = write_checkpoint_atomic(&dir, &header, &payload, 1024 * 1024).expect("write");
+        let (got_hdr, got_payload) = read_checkpoint(&path, &fp("int8_wht")).expect("read");
+        assert_eq!(got_hdr.speculator, Some(spec));
+        assert_eq!(got_payload, payload);
+
+        // Simulate a legacy Phase 2B `.radx` file whose JSON omits `speculator`.
+        let legacy_json = serde_json::json!({
+            "fingerprint": fp("int8_wht"),
+            "token_len": 4u32,
+            "prefix_hash": prefix_hash,
+            "tokens": tokens,
+            "layers": [],
+            "stream_ops": [],
+        });
+        let hdr_bytes = serde_json::to_vec(&legacy_json).expect("legacy json");
+        let legacy_payload = [7u8, 8, 9, 10];
+        let legacy_path = dir.join("legacy.radx");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(MAGIC);
+        raw.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        raw.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(legacy_payload.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&payload_checksum(&legacy_payload));
+        raw.extend_from_slice(&hdr_bytes);
+        raw.extend_from_slice(&legacy_payload);
+        fs::write(&legacy_path, &raw).expect("write legacy");
+        let (legacy_hdr, got_legacy_payload) = read_checkpoint(&legacy_path, &fp("int8_wht")).expect("read legacy");
+        assert_eq!(legacy_hdr.speculator, None);
+        assert_eq!(got_legacy_payload, legacy_payload);
         let _ = fs::remove_dir_all(&dir);
     }
 }
