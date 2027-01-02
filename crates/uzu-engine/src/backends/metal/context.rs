@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use crate::backends::{
     common::{
         Backend, BufferRef, Context, CpuBuffer, DeviceCapabilities,
-        allocator::{block::BlockAllocator, pool::PoolAllocator},
+        allocator::{block::BlockAllocator, bump::BumpAllocator, pool::PoolAllocator},
         capture_matcher::CAPTURE_MATCHER,
     },
     metal::{
@@ -56,9 +56,14 @@ pub struct MetalContext {
     pub(super) block_allocator: Arc<BlockAllocator<MetalDenseBuffer>>,
     pub(super) heaps: Arc<MetalHeaps>,
     pub(super) peak_memory_usage: Arc<AtomicUsize>,
+    pub(super) backing_buffer_allocs: AtomicUsize,
+    pub(super) residency_commits: AtomicUsize,
     pub(super) command_allocator_cache: Mutex<Vec<Retained<ProtocolObject<dyn MTL4CommandAllocator>>>>,
+    pub(super) constant_allocator_cache: Mutex<Vec<BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>>>,
     library_cache: Mutex<HashMap<usize, Retained<ProtocolObject<dyn MTLLibrary>>>>,
     pipeline_cache: Mutex<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+    pipeline_cache_hits: AtomicUsize,
+    pipeline_cache_misses: AtomicUsize,
     pub(super) blit_copy: [OnceLock<BlitCopyMetalKernel>; 3],
     pub(super) blit_fill: [OnceLock<BlitFillMetalKernel>; 2],
     gpu_clock: OnceLock<MetalGpuClock>,
@@ -68,6 +73,16 @@ pub struct MetalContext {
 impl MetalContext {
     pub(super) fn gpu_clock(&self) -> &MetalGpuClock {
         self.gpu_clock.get_or_init(|| MetalGpuClock::sample(&self.device))
+    }
+
+    #[allow(dead_code)]
+    pub fn backing_buffer_allocs(&self) -> usize {
+        self.backing_buffer_allocs.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn residency_commits(&self) -> usize {
+        self.residency_commits.load(Ordering::Relaxed)
     }
 
     fn library(
@@ -108,9 +123,11 @@ impl MetalContext {
         persistent: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, MetalError> {
         if let Some(pipeline) = self.pipeline_cache.lock().get(cache_key) {
+            self.pipeline_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(pipeline.clone());
         }
 
+        self.pipeline_cache_misses.fetch_add(1, Ordering::Relaxed);
         let library = self.library(library_data, library_compressed)?;
         let pipeline = library.compute_pipeline_state(function_name, constants, Some(cache_key), persistent)?;
         self.pipeline_cache.lock().insert(cache_key.to_string(), pipeline.clone());
@@ -190,9 +207,14 @@ impl Context for MetalContext {
             block_allocator,
             heaps,
             peak_memory_usage,
+            backing_buffer_allocs: AtomicUsize::new(0),
+            residency_commits: AtomicUsize::new(0),
             command_allocator_cache: Mutex::new(Vec::with_capacity(32)),
+            constant_allocator_cache: Mutex::new(Vec::with_capacity(8)),
             library_cache: Mutex::new(HashMap::new()),
             pipeline_cache: Mutex::new(HashMap::new()),
+            pipeline_cache_hits: AtomicUsize::new(0),
+            pipeline_cache_misses: AtomicUsize::new(0),
             blit_copy: std::array::from_fn(|_| OnceLock::new()),
             blit_fill: std::array::from_fn(|_| OnceLock::new()),
             gpu_clock: OnceLock::new(),
@@ -275,7 +297,40 @@ impl Context for MetalContext {
         capabilities
     }
 
+    fn supports_mxu(&self) -> bool {
+        self.supports_mxu
+    }
+
     fn repacks_moe_experts(&self) -> bool {
         self.supports_mxu
+    }
+
+    fn warm_common_pipelines(&self) -> Result<usize, MetalError> {
+        let misses_before = self.pipeline_cache_misses.load(Ordering::Relaxed);
+        for (slot, alignment) in [(0, 0), (1, 4), (2, 1)] {
+            if self.blit_copy[slot].get().is_none() {
+                let kernel = BlitCopyMetalKernel::new(self, alignment)?;
+                let _ = self.blit_copy[slot].set(kernel);
+            }
+        }
+        for (slot, aligned) in [(0, false), (1, true)] {
+            if self.blit_fill[slot].get().is_none() {
+                let kernel = BlitFillMetalKernel::new(self, aligned)?;
+                let _ = self.blit_fill[slot].set(kernel);
+            }
+        }
+        Ok(self.pipeline_cache_misses.load(Ordering::Relaxed).saturating_sub(misses_before))
+    }
+
+    fn pipeline_cache_len(&self) -> Option<usize> {
+        Some(self.pipeline_cache.lock().len())
+    }
+
+    fn pipeline_cache_misses(&self) -> Option<usize> {
+        Some(self.pipeline_cache_misses.load(Ordering::Relaxed))
+    }
+
+    fn pipeline_cache_hits(&self) -> Option<usize> {
+        Some(self.pipeline_cache_hits.load(Ordering::Relaxed))
     }
 }

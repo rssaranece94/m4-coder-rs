@@ -30,6 +30,8 @@ pub enum KVQuantFormat {
     Nvfp4,
     /// K-mean smoothed + WHT rotated + Four-Over-Six NVFP4 + 4 BF16 sink tokens.
     Nvfp4Wht,
+    /// Lossless raw BF16 K and V inside unified 256 KiB pages (no WHT, no scales).
+    Bf16,
     /// Asymmetric WHT-rotated KV: K uses Q8_0 (`k_bits == 8`), V uses unsigned Q3/Q4/Q8 (`v_bits in {3, 4, 8}`).
     AsymmetricWht {
         k_bits: u8,
@@ -50,7 +52,7 @@ pub struct UnifiedPageOffsets {
 
 impl KVQuantFormat {
     /// Returns the Metal `KV_MODE` specialization constant for formats implemented in `paged_kv.metal`.
-    /// Metal specializations are NVFP4 (0), K8V4 (1), K8V3 (2), Int8Wht (3), and Nvfp4Wht (4).
+    /// Metal specializations are NVFP4 (0), K8V4 (1), K8V3 (2), Int8Wht (3), Nvfp4Wht (4), and Bf16 (5).
     /// K8V8 remains unsupported by the paged shader.
     pub const fn metal_kv_mode(&self) -> Option<u32> {
         match *self {
@@ -65,6 +67,7 @@ impl KVQuantFormat {
             } => Some(2),
             Self::Int8Wht => Some(3),
             Self::Nvfp4Wht => Some(4),
+            Self::Bf16 => Some(5),
             _ => None,
         }
     }
@@ -135,6 +138,7 @@ impl PageBlockedHeadMajorLayout {
         match self.format {
             KVQuantFormat::Int8Wht => dim,
             KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => dim / 2,
+            KVQuantFormat::Bf16 => dim * size_of::<bf16>(),
             KVQuantFormat::AsymmetricWht {
                 k_bits,
                 ..
@@ -150,6 +154,7 @@ impl PageBlockedHeadMajorLayout {
                 ..
             } => size_of::<bf16>(),
             KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => self.head_dim as usize / 16,
+            KVQuantFormat::Bf16 => 0,
         }
     }
 
@@ -164,6 +169,7 @@ impl PageBlockedHeadMajorLayout {
         match self.format {
             KVQuantFormat::Int8Wht => dim,
             KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => dim / 2,
+            KVQuantFormat::Bf16 => dim * size_of::<bf16>(),
             KVQuantFormat::AsymmetricWht {
                 v_bits,
                 ..
@@ -176,6 +182,7 @@ impl PageBlockedHeadMajorLayout {
         match self.format {
             KVQuantFormat::Int8Wht => size_of::<bf16>(),
             KVQuantFormat::Nvfp4 | KVQuantFormat::Nvfp4Wht => self.head_dim as usize / 16,
+            KVQuantFormat::Bf16 => 0,
             KVQuantFormat::AsymmetricWht {
                 ..
             } => 2 * size_of::<bf16>(),

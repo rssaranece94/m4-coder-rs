@@ -5,6 +5,7 @@
 //! host checkpoint pool ([`TieredCheckpointManager`]).
 
 pub mod checkpoints;
+pub mod disk;
 pub mod session;
 pub mod tree;
 

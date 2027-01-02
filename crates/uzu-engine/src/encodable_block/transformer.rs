@@ -22,20 +22,20 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct LayerId(u32);
+pub(crate) struct LayerId(pub(crate) u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StateId(u32);
+pub(crate) struct StateId(pub(crate) u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CacheStep {
-    layer: LayerId,
-    state: StepState,
-    loop_action: Option<LoopAction>,
-    captures_hidden: bool,
+pub(crate) struct CacheStep {
+    pub(crate) layer: LayerId,
+    pub(crate) state: StepState,
+    pub(crate) loop_action: Option<LoopAction>,
+    pub(crate) captures_hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LoopAction {
+pub(crate) enum LoopAction {
     /// A step will restart into this step.
     Start,
     Restart,
@@ -43,23 +43,23 @@ enum LoopAction {
 
 /// A step that does *not* write anything into cache
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReadoutStep {
-    layer: LayerId,
-    state: StateId,
-    captures_hidden: bool,
+pub(crate) struct ReadoutStep {
+    pub(crate) layer: LayerId,
+    pub(crate) state: StateId,
+    pub(crate) captures_hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepState {
+pub(crate) enum StepState {
     Owned(StateId),
     Shared(StateId),
 }
 
 #[derive(Debug, Clone)]
-struct LayerSchedule {
-    cache_steps: Box<[CacheStep]>,
-    readout_steps: Box<[ReadoutStep]>,
-    owned_cache_count: u32,
+pub(crate) struct LayerSchedule {
+    pub(crate) cache_steps: Box<[CacheStep]>,
+    pub(crate) readout_steps: Box<[ReadoutStep]>,
+    pub(crate) owned_cache_count: u32,
     hidden_capture_count: u32,
     /// whether any of the readout steps have hidden layers that need to be captured
     has_readout_hiddens: bool,
@@ -584,6 +584,21 @@ impl<B: Backend> Transformer<B> {
 
     pub fn model_dim(&self) -> u32 {
         self.model_dim
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn schedule(&self) -> &LayerSchedule {
+        &self.schedule
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn layers(&self) -> &[TransformerLayer<B>] {
+        &self.layers
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn residual_head(&self) -> &ResidualHead<B> {
+        &self.residual_head
     }
 
     fn layer(

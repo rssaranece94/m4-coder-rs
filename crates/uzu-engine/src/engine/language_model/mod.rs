@@ -39,6 +39,13 @@ pub struct LanguageModel<B: Backend> {
     _memory_reservations: Vec<MemoryReservationGuard>,
 }
 
+impl<B: Backend> LanguageModel<B> {
+    #[allow(dead_code)]
+    pub(crate) fn sampling(&self) -> &Sampling<B> {
+        &self.sampling
+    }
+}
+
 /// Storage of the token embedding rows the ANE prefill reads from disk.
 #[cfg(all(feature = "ane", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -338,7 +345,7 @@ impl<B: Backend> Engine<B> {
         let generation_config = config.generation_config;
         let vocab_size = config.decoder_config.vocab_size as usize;
 
-        Ok(LanguageModel {
+        let model = LanguageModel {
             engine: self.clone(),
             decoder,
             speculator,
@@ -351,7 +358,9 @@ impl<B: Backend> Engine<B> {
             #[cfg(all(feature = "ane", target_os = "macos"))]
             ane_lfm3: None,
             _memory_reservations: memory_reservations,
-        })
+        };
+        model.warm_pipelines();
+        Ok(model)
     }
 }
 
@@ -464,6 +473,157 @@ impl<B: Backend> LanguageModel<B> {
 
     pub fn vision_config(&self) -> Option<&VisionConfig> {
         self.vision_model.as_ref().map(|vision_model| &vision_model.config)
+    }
+
+    /// Pre-warms lazy Metal compute pipelines for this exact model configuration across decode (`B=1`),
+    /// speculative verification (`B ∈ {4, 6, 8}` when a speculator is loaded), and prefill chunk (`B=128`)
+    /// regimes without submitting GPU work or mutating any live session state.
+    ///
+    /// Controlled by `UZU_PREWARM_PIPELINES` (default `1`; set `0` to disable).
+    pub fn warm_pipelines(&self) {
+        use crate::{
+            backends::common::{CpuBuffer, GlobalBufferCpuGpu},
+            encodable_block::batch_topology::BatchTopology,
+            engine::prewarm_config::prewarm_pipelines_enabled,
+        };
+
+        if !prewarm_pipelines_enabled() {
+            return;
+        }
+        let start = std::time::Instant::now();
+        let context = &self.engine.context;
+        let misses_before = context.pipeline_cache_misses().unwrap_or(0);
+
+        if let Err(err) = context.warm_common_pipelines() {
+            eprintln!("[pipeline-prewarm] utility pipeline warmup skipped: {err}");
+        }
+
+        let warmup_ctx = self.max_context_length().map_or(256, |m| m.min(256));
+        let mut regimes: Vec<u32> = vec![1];
+        if self.speculator.is_some() {
+            for b in [4u32, 6, 8] {
+                if b <= warmup_ctx {
+                    regimes.push(b);
+                }
+            }
+        }
+        let prefill_batch = 128u32.min(warmup_ctx);
+        if prefill_batch > 1 && !regimes.contains(&prefill_batch) {
+            regimes.push(prefill_batch);
+        }
+
+        let mut warmed_regimes = Vec::with_capacity(regimes.len());
+        let allocation_pool = context.create_allocation_pool();
+        for &batch_size in &regimes {
+            let mut state = match self.create_empty_state(Some(warmup_ctx), 0) {
+                Ok(state) => state,
+                Err(err) => {
+                    eprintln!("[pipeline-prewarm] failed to create throwaway warmup state: {err}");
+                    break;
+                },
+            };
+            let tokens = vec![0u32; batch_size as usize];
+            let Ok(mut token_buf) = context.create_buffer_cpu_gpu(std::mem::size_of_val(tokens.as_slice())) else {
+                break;
+            };
+            token_buf.copyin(&tokens);
+            let Ok(token_buf) = token_buf.handoff() else {
+                break;
+            };
+            let Ok(mut cb) = context.create_command_buffer(Some("pipeline prewarm"), Some(allocation_pool.clone()))
+            else {
+                break;
+            };
+            let topology = BatchTopology::flat(batch_size);
+            let output_range = Some(std::range::Range::from(0..1u32));
+            let pass = self.decoder.begin(&token_buf, &topology, output_range, &mut cb);
+            let res = pass
+                .and_then(|p| self.decoder.encode_pre_ngram(p, &topology, &mut state.transformer_state, &mut cb))
+                .and_then(|p| {
+                    self.decoder.finish_with_readout(
+                        p,
+                        &topology,
+                        &mut state.transformer_state,
+                        batch_size == 1,
+                        &mut cb,
+                    )
+                });
+            match res {
+                Ok(out) => {
+                    if batch_size == 1
+                        && let Some(logits) = out.logits.as_ref()
+                    {
+                        let greedy = SamplingMethod::Greedy {
+                            temperature: None,
+                            top_k: None,
+                            top_p: None,
+                            min_p: None,
+                            repetition_penalty: None,
+                            suffix_repetition_length: None,
+                            presence_penalty: None,
+                            frequency_penalty: None,
+                        };
+                        let stochastic = SamplingMethod::Stochastic {
+                            temperature: Some(0.7),
+                            top_k: None,
+                            top_p: Some(0.95),
+                            min_p: None,
+                            repetition_penalty: None,
+                            suffix_repetition_length: None,
+                            presence_penalty: None,
+                            frequency_penalty: None,
+                        };
+                        let _ = self.sampling.encode(
+                            logits,
+                            None::<&B::GlobalGpuBuffer>,
+                            None::<&B::GlobalGpuBuffer>,
+                            None::<&B::GlobalGpuBuffer>,
+                            None::<&B::GlobalGpuBuffer>,
+                            &topology,
+                            std::range::Range::from(0..1u32),
+                            &greedy,
+                            &mut cb,
+                        );
+                        let seed_buf = context.create_buffer_cpu_gpu(std::mem::size_of::<u64>()).ok().and_then(
+                            |mut buf| {
+                                buf.copyin(&[0u64]);
+                                buf.handoff().ok()
+                            },
+                        );
+                        if let Some(seed_buf) = seed_buf.as_ref() {
+                            let _ = self.sampling.encode(
+                                logits,
+                                Some(seed_buf),
+                                None::<&B::GlobalGpuBuffer>,
+                                None::<&B::GlobalGpuBuffer>,
+                                None::<&B::GlobalGpuBuffer>,
+                                &topology,
+                                std::range::Range::from(0..1u32),
+                                &stochastic,
+                                &mut cb,
+                            );
+                        }
+                    }
+                    drop(out);
+                    warmed_regimes.push(batch_size);
+                },
+                Err(err) => {
+                    eprintln!("[pipeline-prewarm] regime B={batch_size} skipped: {err}");
+                },
+            }
+            // Drop encoding and throwaway state without submitting: pipelines are already cached.
+            drop(cb);
+            drop(state);
+        }
+
+        let misses_after = context.pipeline_cache_misses().unwrap_or(0);
+        let total_cached = context.pipeline_cache_len().unwrap_or(0);
+        let newly_warmed = misses_after.saturating_sub(misses_before);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "[pipeline-prewarm] warmed {newly_warmed} pipelines ({total_cached} cached) in {elapsed_ms:.1} ms (regimes={warmed_regimes:?}, mxu={})",
+            context.supports_mxu()
+        );
     }
 }
 

@@ -63,6 +63,18 @@ impl<T> BumpAllocator<T> {
     pub fn is_done(&self) -> bool {
         self.pages.iter().all(|page| Arc::strong_count(&page.page) == 1)
     }
+
+    /// Rewinds bump offsets to reuse backing pages across command buffers.
+    ///
+    /// Caller must ensure no GPU work still references any previous allocation from this
+    /// allocator (e.g., called only after GPU completion) and that no CPU aliases remain.
+    pub fn reset(&mut self) {
+        assert!(self.is_done(), "attempted to reset bump allocator while allocations are still alive");
+        self.pages.truncate(1);
+        for page in &mut self.pages {
+            page.offset = 0;
+        }
+    }
 }
 
 pub struct BumpAllocation<T> {

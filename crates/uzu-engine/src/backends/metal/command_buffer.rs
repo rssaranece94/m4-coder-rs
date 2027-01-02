@@ -30,6 +30,9 @@ use crate::backends::{
     },
 };
 
+const CONSTANT_ALLOCATOR_PAGE_BYTES: usize = 256 * 1024;
+const CONSTANT_ALLOCATOR_CACHE_CAP: usize = 8;
+
 pub struct MetalCommandBuffer;
 
 impl CommandBuffer for MetalCommandBuffer {
@@ -97,7 +100,12 @@ impl MetalCommandBufferEncoding {
             .map_err(|error| MetalError::CannotCreateArgumentTable(error.to_string()))?;
         compute_encoder.set_argument_table(Some(&argument_table));
 
-        let constant_allocator = BumpAllocator::new(256 * 1024, 1);
+        let constant_allocator = if let Some(mut allocator) = context.constant_allocator_cache.lock().pop() {
+            allocator.reset();
+            allocator
+        } else {
+            BumpAllocator::new(CONSTANT_ALLOCATOR_PAGE_BYTES, 1)
+        };
 
         let allocation_pool = allocation_pool.unwrap_or_else(|| context.create_allocation_pool());
 
@@ -326,7 +334,7 @@ impl CommandBufferExecutable for MetalCommandBufferExecutable {
         let context_clone = self.context.clone();
         let timestamps = self.timestamps;
 
-        let constant_allocator = self.constant_allocator;
+        let constant_allocator = parking_lot::Mutex::new(Some(self.constant_allocator));
         let allocation_pool = self.allocation_pool.clone();
         let feedback_handler = move |feedback: &ProtocolObject<dyn MTL4CommitFeedback>| {
             let message = if let Some(error) = feedback.error() {
@@ -337,9 +345,20 @@ impl CommandBufferExecutable for MetalCommandBufferExecutable {
                     .map_or_else(|| Ok(Box::default()), |timestamps| timestamps.resolve(context_clone.gpu_clock()))
                     .map(|spans| (Duration::from_secs_f64(feedback.gpu_end_time() - feedback.gpu_start_time()), spans))
             };
-            let _ = sender.unbounded_send(message);
+            // Reclaim command & constant allocators only after GPU completion so MTL4 unretained
+            // references are never overwritten or freed while in flight, and before waking the waiter.
             context_clone.command_allocator_cache.lock().push(command_allocator.clone());
-            let _keep_alive = (&command_buffer, &constant_allocator, &allocation_pool);
+            if let Some(mut constants) = constant_allocator.lock().take()
+                && constants.is_done()
+            {
+                let mut cache = context_clone.constant_allocator_cache.lock();
+                if cache.len() < CONSTANT_ALLOCATOR_CACHE_CAP {
+                    constants.reset();
+                    cache.push(constants);
+                }
+            }
+            let _ = sender.unbounded_send(message);
+            let _keep_alive = (&command_buffer, &allocation_pool);
         };
 
         let options = MTL4CommitOptions::new();
@@ -360,16 +379,10 @@ impl CommandBufferPending for MetalCommandBufferPending {
     type CommandBuffer = MetalCommandBuffer;
 
     async fn wait_until_completed(mut self) -> Result<MetalCommandBufferCompleted, MetalError> {
-        let start = std::time::Instant::now();
-        let (gpu_execution_time, timestamps) = loop {
-            if start.elapsed() >= Duration::from_millis(50) {
-                break self.receiver.recv().await.map_err(|_| MetalError::CommandBufferWait)?;
-            }
-            match self.receiver.try_recv() {
-                Ok(message) => break message,
-                Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_micros(20)),
-                Err(mpsc::TryRecvError::Closed) => return Err(MetalError::CommandBufferWait),
-            }
+        let (gpu_execution_time, timestamps) = match self.receiver.try_recv() {
+            Ok(message) => message,
+            Err(mpsc::TryRecvError::Closed) => return Err(MetalError::CommandBufferWait),
+            Err(mpsc::TryRecvError::Empty) => self.receiver.recv().await.map_err(|_| MetalError::CommandBufferWait)?,
         }?;
         Ok(MetalCommandBufferCompleted {
             gpu_execution_time,
@@ -392,5 +405,41 @@ impl CommandBufferCompleted for MetalCommandBufferCompleted {
 
     fn timestamps(&self) -> &[TimestampSpan] {
         &self.timestamps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uzu_engine_macros::uzu_test;
+
+    use crate::backends::{
+        common::{CommandBufferEncoding, CommandBufferExecutable, CommandBufferPending, Context},
+        metal::context::MetalContext,
+    };
+
+    #[uzu_test]
+    fn steady_state_command_buffers_reuse_constants_without_residency_commits() {
+        futures::executor::block_on(async {
+            let context = MetalContext::new().await.expect("metal context");
+
+            // Warm up one command buffer with constant + scratch allocations so the backing slab is resident.
+            let mut warmup = context.create_command_buffer(Some("warmup"), None).expect("warmup cb");
+            let c = warmup.allocate_constant(64).expect("warmup const");
+            drop(c);
+            warmup.end_encoding().submit().wait_until_completed().await.expect("warmup wait");
+
+            let allocs_before = context.backing_buffer_allocs();
+            let commits_before = context.residency_commits();
+
+            for _ in 0..16 {
+                let mut cb = context.create_command_buffer(Some("steady"), None).expect("steady cb");
+                let c = cb.allocate_constant(128).expect("steady const");
+                drop(c);
+                cb.end_encoding().submit().wait_until_completed().await.expect("steady wait");
+            }
+
+            assert_eq!(context.backing_buffer_allocs(), allocs_before, "steady-state decode allocated new backing slab");
+            assert_eq!(context.residency_commits(), commits_before, "steady-state decode committed residency set");
+        });
     }
 }

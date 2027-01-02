@@ -145,23 +145,42 @@ fn validate_shape_bounds(
     Ok(dflash_depth)
 }
 
-/// Tree budgets the adaptive depth controller may use, ascending and ending at the configured full budget:
-/// `[full/4, full/2, full]` with levels clamped to at least 2, deduplicated (each strictly below the next) and
-/// dropped when `validate_shape_bounds` rejects them, or when a weaver tree would get a budget below its
-/// `max_tree_depth`. Only `tree_budget` changes; the depth is never altered to make a level fit. The full level is
-/// always kept (the load path validates it separately).
+/// Tree budgets the adaptive depth controller may use, ascending and ending at the configured full budget.
+#[cfg(test)]
 fn depth_budget_ladder(
     shape: &DFlashTfmTreeShape,
     block_size: u32,
     weaver_max_depth: Option<u32>,
 ) -> Vec<u32> {
-    let full = shape.tree_budget;
-    let mut levels = vec![full];
-    for candidate in [full / 2, full / 4] {
-        let candidate = candidate.max(2);
-        if candidate >= *levels.last().unwrap() {
-            continue;
+    depth_budget_ladder_capped(shape, block_size, weaver_max_depth, None)
+}
+
+/// Tree budgets the adaptive depth controller may use, optionally capped by `max_tokens_cap`
+/// (e.g. `UZU_M4_SPEC_MAX_TOKENS=8` on `!supports_mxu` GPUs). When capped at `4..=8`, arms are
+/// evenly spaced (`2, 4, 6, 8`) for quick EWMA convergence; uncapped budgets keep `[full/4, full/2, full]`.
+fn depth_budget_ladder_capped(
+    shape: &DFlashTfmTreeShape,
+    block_size: u32,
+    weaver_max_depth: Option<u32>,
+    max_tokens_cap: Option<u32>,
+) -> Vec<u32> {
+    let full = max_tokens_cap.filter(|&cap| cap > 0).map_or(shape.tree_budget, |cap| shape.tree_budget.min(cap));
+    let candidates: Vec<u32> = if max_tokens_cap.is_some_and(|cap| cap > 0) && (4..=8).contains(&full) {
+        let mut steps: Vec<u32> = (2..full).step_by(2).collect();
+        steps.push(full);
+        steps
+    } else {
+        let mut steps = Vec::new();
+        for candidate in [full / 4, full / 2, full] {
+            let candidate = candidate.max(2);
+            if steps.last().is_none_or(|&prev| candidate > prev) {
+                steps.push(candidate);
+            }
         }
+        steps
+    };
+    let mut levels = Vec::new();
+    for candidate in candidates {
         let reduced = DFlashTfmTreeShape {
             tree_budget: candidate,
             ..shape.clone()
@@ -172,7 +191,9 @@ fn depth_budget_ladder(
             levels.push(candidate);
         }
     }
-    levels.reverse();
+    if levels.is_empty() {
+        levels.push(shape.tree_budget);
+    }
     levels
 }
 
@@ -486,7 +507,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
-        let depth_budgets = depth_budget_ladder(&shape, dflash.block_size(), weaver.as_ref().map(Weaver::max_depth));
+        let m4_cap = crate::engine::spec_depth_config::m4_spec_max_tokens_for(context.supports_mxu());
+        let depth_budgets =
+            depth_budget_ladder_capped(&shape, dflash.block_size(), weaver.as_ref().map(Weaver::max_depth), m4_cap);
+        eprintln!(
+            "[spec-depth] DFlash depth arms (supports_mxu={}, cap={m4_cap:?}): plain + {depth_budgets:?}",
+            context.supports_mxu()
+        );
 
         Ok(Self {
             context,
@@ -524,6 +551,11 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         self.dflash
             .encode_accept(target_features, accepted_indices, prefill_end, state, command_buffer)
             .map_err(DFlashTreeError::DFlash)
+    }
+
+    /// The speculator's configured native tree budget before any M4 roofline cap.
+    pub fn native_tree_budget(&self) -> u32 {
+        self.shape.tree_budget
     }
 
     /// Number of arms for the adaptive depth controller: arm 0 is plain decode, arms `1..` are the tree at the

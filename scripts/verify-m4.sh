@@ -34,8 +34,17 @@ CLI_BIN="$REPO_ROOT/target/release/cli"
 
 # Same paths as scripts/run-m4-coder-server.sh and crates/uzu-engine/unit/real_weights_smoke_test.rs.
 OLLAMA_LIB="/Users/Shared/ollama/manifests/registry.ollama.ai/library"
-QWEN4_MANIFEST="$OLLAMA_LIB/qwen4/35b-a3b-nvfp4"
+QWEN4_BASE_MANIFEST="$OLLAMA_LIB/qwen4/35b-a3b-nvfp4"
 QWEN4_DFLASH2_MANIFEST="$OLLAMA_LIB/qwen4/35b-a3b-dflash2-nvfp4"
+if [[ -n "${M4_CODER_MODEL_MANIFEST:-}" ]]; then
+  QWEN4_MANIFEST="$M4_CODER_MODEL_MANIFEST"
+elif [[ -n "${QWEN4_MANIFEST:-}" ]]; then
+  QWEN4_MANIFEST="$QWEN4_MANIFEST"
+elif [[ -f "$QWEN4_BASE_MANIFEST" ]]; then
+  QWEN4_MANIFEST="$QWEN4_BASE_MANIFEST"
+else
+  QWEN4_MANIFEST="$QWEN4_DFLASH2_MANIFEST"
+fi
 LFM3_MANIFEST="$OLLAMA_LIB/lfm3/1.7b-mxfp8"
 
 ENGINE_FEATURES="${VERIFY_ENGINE_FEATURES-ane}"

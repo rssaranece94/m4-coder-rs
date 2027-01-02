@@ -4,6 +4,7 @@
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
 #include "../common/threadgroup_reduce.h"
+#include "../generated/kv_page_layout.h"
 
 using namespace metal;
 
@@ -126,6 +127,129 @@ PUBLIC KERNEL(DeltaNetUpdate)(
       const float z_i = float(in_proj[conv_dim + hv_idx * head_v_dim + dv]);
       const float z_gate = activate(z_i, act_type, activation_alpha);
       out[hv_idx * head_v_dim + dv] = static_cast<T>(shared_o[dv] * inv_rms * nw * z_gate);
+    }
+  }
+}
+
+// Batched 1-token-per-sequence Gated DeltaNet recurrent update indexing per-slot state
+// via `seq_meta[seq_idx].gdn_slot_idx` inside a contiguous `[MAX_SLOTS, Hv, Dv, Dk]` pool.
+template <typename T, uint HEAD_K_DIM>
+VARIANTS(T, float, bfloat)
+VARIANTS(HEAD_K_DIM, 128)
+KERNEL(DeltaNetUpdateBatched)(
+    device const T* in_proj,
+    device const float* a_log,
+    device const float* dt_bias,
+    device const float* norm_weight,
+    device float* state_pool,
+    device T* out,
+    const device uzu::kv_page_layout::BatchedSeqMeta* seq_meta,
+    constant const uint& num_v_heads,
+    constant const uint& num_k_heads,
+    constant const uint& head_v_dim,
+    constant const uint& key_dim,
+    constant const uint& value_dim,
+    constant const uint& in_proj_row_stride,
+    constant const uint& num_seqs,
+    constant const float& norm_epsilon,
+    constant const float& activation_alpha,
+    const ActivationType act_type SPECIALIZE,
+    threadgroup float shared_o[UPDATE_MAX_HEAD_V_DIM],
+    threadgroup float shared_scratch[METAL_SIMD_SIZE],
+    const ThreadContext thread_context,
+    const uint hv_idx GROUPS(num_v_heads),
+    const uint seq_idx GROUPS(num_seqs),
+    const uint tid THREADS(UPDATE_THREADS)
+) {
+  static_assert(HEAD_K_DIM % METAL_SIMD_SIZE == 0, "HEAD_K_DIM must be a multiple of METAL_SIMD_SIZE");
+  constexpr uint ELEMS = HEAD_K_DIM / METAL_SIMD_SIZE;
+  constexpr uint NUM_SG = UPDATE_THREADS / METAL_SIMD_SIZE;
+
+  const uint lane = tid % METAL_SIMD_SIZE;
+  const uint sg = tid / METAL_SIMD_SIZE;
+
+  const uint slot_idx = seq_meta[seq_idx].gdn_slot_idx;
+  const device T* seq_in_proj = in_proj + size_t(seq_idx) * size_t(in_proj_row_stride);
+  device T* seq_out = out + size_t(seq_idx) * size_t(value_dim);
+  device float* state = state_pool + size_t(slot_idx) * size_t(num_v_heads) * size_t(head_v_dim) * size_t(HEAD_K_DIM);
+
+  const uint conv_dim = 2 * key_dim + value_dim;
+  const uint hk = hv_idx / (num_v_heads / num_k_heads);
+
+  float q[ELEMS];
+  float k[ELEMS];
+  float q_sq = 0.0f;
+  float k_sq = 0.0f;
+  for (uint i = 0; i < ELEMS; ++i) {
+    const uint dk = lane + METAL_SIMD_SIZE * i;
+    q[i] = float(seq_in_proj[hk * HEAD_K_DIM + dk]);
+    k[i] = float(seq_in_proj[key_dim + hk * HEAD_K_DIM + dk]);
+    q_sq += q[i] * q[i];
+    k_sq += k[i] * k[i];
+  }
+  const float q_inv_norm = rsqrt(simd_sum(q_sq) + 1e-6f);
+  const float k_inv_norm = rsqrt(simd_sum(k_sq) + 1e-6f);
+  const float q_scale = rsqrt(float(HEAD_K_DIM));
+  float kq_partial = 0.0f;
+  for (uint i = 0; i < ELEMS; ++i) {
+    q[i] *= q_inv_norm * q_scale;
+    k[i] *= k_inv_norm;
+    kq_partial += q[i] * k[i];
+  }
+  const float kq_dot = simd_sum(kq_partial);
+
+  const float beta_raw = float(seq_in_proj[conv_dim + value_dim + hv_idx]);
+  const float beta = 1.0f / (1.0f + fast::exp(-beta_raw));
+  const float a_raw = float(seq_in_proj[conv_dim + value_dim + num_v_heads + hv_idx]);
+  const float sp = activate_softplus(a_raw + float(dt_bias[hv_idx]));
+  const float decay = fast::exp(-fast::exp(float(a_log[hv_idx])) * sp);
+
+  for (uint dv = sg; dv < head_v_dim; dv += NUM_SG) {
+    const size_t state_row = (size_t(hv_idx) * size_t(head_v_dim) + dv) * HEAD_K_DIM;
+    const float v_i = float(seq_in_proj[2 * key_dim + hv_idx * head_v_dim + dv]);
+
+    float s[ELEMS];
+    float sq_partial = 0.0f;
+    float sk_partial = 0.0f;
+    for (uint i = 0; i < ELEMS; ++i) {
+      const uint dk = lane + METAL_SIMD_SIZE * i;
+      s[i] = state[state_row + dk];
+      sq_partial += s[i] * q[i];
+      sk_partial += s[i] * k[i];
+    }
+    const float sq_acc = simd_sum(sq_partial);
+    const float sk_acc = simd_sum(sk_partial);
+
+    const float retrieved_i = decay * sk_acc;
+    const float delta_i = beta * (v_i - retrieved_i);
+    const float o_i = decay * sq_acc + delta_i * kq_dot;
+
+    for (uint i = 0; i < ELEMS; ++i) {
+      const uint dk = lane + METAL_SIMD_SIZE * i;
+      state[state_row + dk] = decay * s[i] + k[i] * delta_i;
+    }
+
+    if (lane == 0) {
+      shared_o[dv] = o_i;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float o_sq = 0.0f;
+  for (uint dv = tid; dv < head_v_dim; dv += UPDATE_THREADS) {
+    const float o = shared_o[dv];
+    o_sq += o * o;
+  }
+  const float o_sumsq =
+      threadgroup_cooperative_reduce<SimdReduceSum<float>, UPDATE_THREADS>(o_sq, shared_scratch, thread_context);
+  const float inv_rms = rsqrt(o_sumsq / float(head_v_dim) + norm_epsilon);
+
+  for (uint dv = sg; dv < head_v_dim; dv += NUM_SG) {
+    if (lane == 0) {
+      const float nw = float(norm_weight[dv]);
+      const float z_i = float(seq_in_proj[conv_dim + hv_idx * head_v_dim + dv]);
+      const float z_gate = activate(z_i, act_type, activation_alpha);
+      seq_out[hv_idx * head_v_dim + dv] = static_cast<T>(shared_o[dv] * inv_rms * nw * z_gate);
     }
   }
 }

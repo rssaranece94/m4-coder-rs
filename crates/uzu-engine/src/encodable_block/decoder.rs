@@ -64,6 +64,16 @@ impl<B: Backend> Decoder<B> {
         &self.embedding
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn embedding_norm(&self) -> Option<&Normalization<B>> {
+        self.embedding_norm.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn per_layer_embedding(&self) -> Option<&PerLayerEmbedding<B>> {
+        self.per_layer_embedding.as_ref()
+    }
+
     pub async fn new(
         data_type: DataType,
         config: &DecoderConfig,

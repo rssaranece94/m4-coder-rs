@@ -3,6 +3,7 @@
 #include "../common/dsl.h"
 #include "../common/thread_context.h"
 #include "../common/threadgroup_reduce.h"
+#include "../generated/kv_page_layout.h"
 #include "../generated/trie.h"
 
 using namespace metal;
@@ -171,4 +172,41 @@ PUBLIC KERNEL(NGramConvInjectTrie)(
           row + 1 < state_rows ? parent_state[(row + 1) * channels + channel] : T(own);
     }
   }
+}
+
+// Batched 1-token-per-sequence NGram convolution injection indexing per-slot state
+// via `seq_meta[seq_idx].ngram_slot_idx` inside a contiguous `[MAX_SLOTS, state_rows, channels]` pool.
+template <typename T>
+VARIANTS(T, float, half, bfloat)
+KERNEL(NGramConvInjectBatched)(
+    const device T* conv_input,
+    device T* state_pool,
+    const device float* weights,
+    const device T* gated,
+    device T* stream,
+    const device uzu::kv_page_layout::BatchedSeqMeta* seq_meta,
+    constant uint& num_seqs,
+    constant uint& channels,
+    constant uint& kernel_size,
+    const uint channel AXIS(channels, 256),
+    const uint seq_idx AXIS(num_seqs, 1)
+) {
+  const uint state_rows = kernel_size - 1;
+  const uint slot_idx = seq_meta[seq_idx].ngram_slot_idx;
+  device T* slot_state = state_pool + size_t(slot_idx) * size_t(state_rows) * size_t(channels);
+  const float own = float(conv_input[size_t(seq_idx) * size_t(channels) + channel]);
+
+  float accumulator = 0.0f;
+  for (uint tap = 0; tap < state_rows; ++tap) {
+    accumulator += weights[size_t(channel) * kernel_size + tap] * float(slot_state[tap * channels + channel]);
+  }
+  accumulator += weights[size_t(channel) * kernel_size + state_rows] * own;
+  const float activated = accumulator / (1.0f + exp(-accumulator));
+  const size_t index = size_t(seq_idx) * size_t(channels) + channel;
+  stream[index] = T(float(stream[index]) + float(gated[index]) + activated);
+
+  for (uint row = 0; row + 1 < state_rows; ++row) {
+    slot_state[row * channels + channel] = slot_state[(row + 1) * channels + channel];
+  }
+  slot_state[(state_rows - 1) * channels + channel] = T(own);
 }

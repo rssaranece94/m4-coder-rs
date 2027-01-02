@@ -63,6 +63,9 @@ enum Commands {
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
+        /// Optional directory for persistent disk radix checkpoints (`UZU_RADIX_CACHE_DIR`).
+        #[arg(long = "radix-cache-dir", value_name = "DIR")]
+        radix_cache_dir: Option<std::path::PathBuf>,
         /// Reuse the previous request's state when the new prompt extends it (enabled by default).
         #[arg(long = "prefix-cache", action = clap::ArgAction::SetTrue, conflicts_with = "no_prefix_cache")]
         prefix_cache: bool,
@@ -149,6 +152,7 @@ async fn run(cli: Cli) -> Result<()> {
             prompt_lookup,
             port,
             host,
+            radix_cache_dir,
             prefix_cache,
             no_prefix_cache,
             verbose_file_log,
@@ -164,6 +168,9 @@ async fn run(cli: Cli) -> Result<()> {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(error) => anyhow::bail!("M4_CODER_API_KEY is not valid: {error}"),
             };
+            if radix_cache_dir.is_some() {
+                uzu_engine::engine::radix_cache::disk::set_radix_cache_dir(radix_cache_dir);
+            }
             let api_key = server::auth::resolve_api_key(api_key, env_key).map_err(anyhow::Error::msg)?;
             server::run_server(
                 model,

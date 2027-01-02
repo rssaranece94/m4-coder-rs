@@ -86,7 +86,7 @@ struct TransformerLayerConv<B: Backend> {
     coefficient_count: u32,
 }
 
-struct Sublayer<B: Backend> {
+pub(crate) struct Sublayer<B: Backend> {
     pre_norm: Option<Normalization<B>>,
     conv: Option<TransformerLayerConv<B>>,
     post_norm: Option<Normalization<B>>,
@@ -112,6 +112,26 @@ impl<B: Backend> StreamOpStates<B> {
             state.encode_accept(accepted_indices, command_buffer)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn ngram_state_ref(
+        &self,
+        is_prologue: bool,
+        op_idx: usize,
+    ) -> Option<&crate::encodable_block::stream_op::ngram_injection::NGramInjectionState<B>> {
+        let slice = if is_prologue { &self.prologue } else { &self.epilogue };
+        let StreamOpState::NGramInjection(state) = slice.get(op_idx)?.as_ref()?;
+        Some(state)
+    }
+
+    pub(crate) fn ngram_state_mut(
+        &mut self,
+        is_prologue: bool,
+        op_idx: usize,
+    ) -> Option<&mut crate::encodable_block::stream_op::ngram_injection::NGramInjectionState<B>> {
+        let slice = if is_prologue { &mut self.prologue } else { &mut self.epilogue };
+        let StreamOpState::NGramInjection(state) = slice.get_mut(op_idx)?.as_mut()?;
+        Some(state)
     }
 
     /// Captures a CPU-side snapshot of the layer's stateful stream ops (at most one [`NGramInjectionState`]).
@@ -144,12 +164,12 @@ impl<B: Backend> StreamOpStates<B> {
 }
 
 pub struct TransformerLayer<B: Backend> {
-    prologue: Box<[StreamOp<B>]>,
+    pub(crate) prologue: Box<[StreamOp<B>]>,
     pub mixer: Box<dyn Mixer<B>>,
-    mixer_sublayer: Sublayer<B>,
+    pub(crate) mixer_sublayer: Sublayer<B>,
     pub mlp: Box<dyn Mlp<B>>,
-    mlp_sublayer: Sublayer<B>,
-    epilogue: Box<[StreamOp<B>]>,
+    pub(crate) mlp_sublayer: Sublayer<B>,
+    pub(crate) epilogue: Box<[StreamOp<B>]>,
 }
 
 impl<B: Backend> TransformerLayerConv<B> {
@@ -360,7 +380,7 @@ impl<B: Backend> Sublayer<B> {
         })
     }
 
-    fn encode(
+    pub(crate) fn encode(
         &self,
         stream: ResidualStream<B>,
         row_count: u32,

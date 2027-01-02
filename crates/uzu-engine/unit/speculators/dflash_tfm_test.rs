@@ -181,3 +181,14 @@ fn depth_budget_ladder_drops_levels_the_shape_rejects() {
     too_deep.max_tree_depth = 40;
     assert_eq!(depth_budget_ladder(&too_deep, 16, Some(16)), vec![32]);
 }
+
+#[uzu_test]
+fn depth_budget_ladder_m4_cap_spaces_arms_evenly() {
+    use super::depth_budget_ladder_capped;
+
+    assert_eq!(depth_budget_ladder_capped(&argmax_shape(16), 16, None, Some(8)), vec![2, 4, 6, 8]);
+    assert_eq!(depth_budget_ladder_capped(&argmax_shape(32), 16, None, Some(8)), vec![2, 4, 6, 8]);
+    assert_eq!(depth_budget_ladder_capped(&argmax_shape(16), 16, None, Some(6)), vec![2, 4, 6]);
+    assert_eq!(depth_budget_ladder_capped(&argmax_shape(16), 16, None, Some(0)), vec![4, 8, 16]);
+    assert_eq!(depth_budget_ladder_capped(&argmax_shape(16), 16, None, None), vec![4, 8, 16]);
+}

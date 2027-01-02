@@ -55,6 +55,21 @@ impl<B: Backend> DFlashState<B> {
         self.context_length
     }
 
+    pub fn set_context_length(
+        &mut self,
+        context_length: u32,
+    ) {
+        self.context_length = context_length;
+    }
+
+    pub fn layer_states(&self) -> &[Box<dyn MixerState<B>>] {
+        &self.layer_states
+    }
+
+    pub fn layer_states_mut(&mut self) -> &mut [Box<dyn MixerState<B>>] {
+        &mut self.layer_states
+    }
+
     /// Captures a CPU-side snapshot of all draft attention layer states.
     pub fn snapshot_cpu(&self) -> Result<DFlashSnapshot, B::Error> {
         let layers = self.layer_states.iter().map(|state| state.snapshot_cpu()).collect::<Result<Vec<_>, _>>()?;

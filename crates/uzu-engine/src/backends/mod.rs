@@ -17,3 +17,5 @@ mod backend_selection;
 
 pub use backend_selection::{BackendSelection, select_backend, selected_backend};
 pub use common::Backend;
+#[cfg(backend = "metal")]
+pub use metal::Metal;

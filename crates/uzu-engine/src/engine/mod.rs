@@ -13,20 +13,24 @@ use crate::{
     engine::governor::{MemoryGovernor, MemoryGovernorConfig},
 };
 
+pub mod batched_decode;
 pub mod classifier_model;
 pub mod decision_model;
 pub mod governor;
 pub mod kernel_check_config;
 pub mod kernel_choice;
+pub mod kv_page_pool;
 pub mod language_model;
 pub mod moe_load_transient;
 pub mod power_source;
 pub mod ple_lookup_config;
 pub mod ple_prewarm_config;
+pub mod prewarm_config;
 pub mod prompt_lookup_config;
 pub mod radix_cache;
 pub mod restore_point_config;
 pub mod screened_head_config;
+pub mod sequence_slot;
 pub mod sidecar_routing;
 pub mod spec_depth_config;
 

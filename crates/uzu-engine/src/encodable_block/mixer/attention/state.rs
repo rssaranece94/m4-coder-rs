@@ -190,6 +190,26 @@ impl<B: Backend> KVCache<B> {
     }
 }
 
+pub struct DiskAttentionSnapshot<B: Backend> {
+    pub is_paged: bool,
+    pub context_length: u32,
+    pub rope_position: u32,
+    pub k_mean_ready: bool,
+    pub paged_tpp: u32,
+    pub paged_num_kv_heads: u32,
+    pub paged_end_page: u32,
+    pub k_codes: Option<B::GlobalGpuBuffer>,
+    pub v_codes: Option<B::GlobalGpuBuffer>,
+    pub k_scales: Option<B::GlobalGpuBuffer>,
+    pub v_scales: Option<B::GlobalGpuBuffer>,
+    pub bf16_sinks: Vec<u8>,
+    pub k_mean: Vec<u8>,
+    pub idx_unpooled_keys: Vec<u8>,
+    pub idx_unpooled_rope: Vec<u8>,
+    pub idx_block_codes: Vec<u8>,
+    pub idx_block_scales: Vec<u8>,
+}
+
 pub struct AttentionState<B: Backend> {
     pub indexer: Option<IndexerCache<B>>,
     cache: KVCacheState,
@@ -215,6 +235,218 @@ impl<B: Backend> AttentionState<B> {
 
     pub fn cache(&self) -> KVCacheState {
         self.cache
+    }
+
+    /// Stable descriptor string for disk radix cache fingerprinting.
+    pub fn disk_layer_kind(&self) -> String {
+        if let Some(paged) = self.kv.paged_layout {
+            format!("paged:{:?}:{}:{}", paged.format, paged.num_kv_heads, paged.head_dim)
+        } else {
+            format!(
+                "dense:{}:{}:{}:{}",
+                self.kv.layout.num_kv_heads,
+                self.kv.layout.head_dim,
+                self.kv.layout.key_alignment,
+                self.kv.layout.backend_opaque_layout
+            )
+        }
+    }
+
+    /// Encodes GPU-to-shared staging copies of active KV pages (paged sparse or non-paged)
+    /// plus sidecars and indexer state for persistent disk caching.
+    pub fn encode_disk_snapshot(
+        &self,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<DiskAttentionSnapshot<B>, B::Error> {
+        use crate::backends::common::{BufferMut, BufferRef};
+        let prefix_len = self.cache.prefix_len();
+        let (k_codes, v_codes, k_scales, v_scales, is_paged, paged_tpp, paged_num_kv_heads, paged_end_page) =
+            if let Some(paged) = self.kv.paged_layout {
+                let tpp = paged.unified_page_offsets().tokens_per_page;
+                let end_page = if prefix_len == 0 {
+                    0
+                } else {
+                    prefix_len.div_ceil(tpp).min(paged.max_pages_per_head)
+                };
+                let bytes_per_head = end_page as usize * SPARSE_PAGE_BYTES;
+                let total_bytes = paged.num_kv_heads as usize * bytes_per_head;
+                let k_buf = if total_bytes > 0 {
+                    let mut buf = command_buffer.context().create_buffer_cpu_gpu(total_bytes)?.handoff()?;
+                    for head in 0..paged.num_kv_heads {
+                        let src_start = head as usize * paged.head_stride_bytes();
+                        let dst_start = head as usize * bytes_per_head;
+                        command_buffer.encode_copy(
+                            self.kv.k_codes.as_ref().subrange(src_start..src_start + bytes_per_head),
+                            buf.subrange_mut(dst_start..dst_start + bytes_per_head),
+                        );
+                    }
+                    Some(buf)
+                } else {
+                    None
+                };
+                (k_buf, None, None, None, true, tpp, paged.num_kv_heads, end_page)
+            } else {
+                let code_bytes = self.kv.layout.code_bytes(prefix_len);
+                let scale_bytes = self.kv.layout.scale_bytes(prefix_len);
+                let k_buf = if code_bytes > 0 {
+                    let mut b = command_buffer.context().create_buffer_cpu_gpu(code_bytes)?.handoff()?;
+                    command_buffer.encode_copy(self.kv.k_codes.as_ref().subrange(..code_bytes), &mut b);
+                    Some(b)
+                } else {
+                    None
+                };
+                let v_buf = if code_bytes > 0 {
+                    let mut b = command_buffer.context().create_buffer_cpu_gpu(code_bytes)?.handoff()?;
+                    command_buffer.encode_copy(self.kv.v_codes.as_ref().subrange(..code_bytes), &mut b);
+                    Some(b)
+                } else {
+                    None
+                };
+                let ks_buf = if scale_bytes > 0 {
+                    let mut b = command_buffer.context().create_buffer_cpu_gpu(scale_bytes)?.handoff()?;
+                    command_buffer.encode_copy(self.kv.k_scales.as_ref().subrange(..scale_bytes), &mut b);
+                    Some(b)
+                } else {
+                    None
+                };
+                let vs_buf = if scale_bytes > 0 {
+                    let mut b = command_buffer.context().create_buffer_cpu_gpu(scale_bytes)?.handoff()?;
+                    command_buffer.encode_copy(self.kv.v_scales.as_ref().subrange(..scale_bytes), &mut b);
+                    Some(b)
+                } else {
+                    None
+                };
+                (k_buf, v_buf, ks_buf, vs_buf, false, 0, 0, 0)
+            };
+
+        let bf16_sinks = self
+            .kv
+            .bf16_sinks
+            .as_ref()
+            .and_then(|src| src.cpu_bytes().map(|b| b.to_vec()))
+            .unwrap_or_default();
+        let k_mean = self
+            .kv
+            .k_mean
+            .as_ref()
+            .and_then(|src| src.cpu_bytes().map(|b| b.to_vec()))
+            .unwrap_or_default();
+        let (idx_unpooled_keys, idx_unpooled_rope, idx_block_codes, idx_block_scales) = self
+            .indexer
+            .as_ref()
+            .map(|idx| idx.snapshot_disk_bytes(prefix_len))
+            .unwrap_or_default();
+
+        Ok(DiskAttentionSnapshot {
+            is_paged,
+            context_length: self.cache.context_length,
+            rope_position: self.cache.rope_position,
+            k_mean_ready: self.k_mean_ready,
+            paged_tpp,
+            paged_num_kv_heads,
+            paged_end_page,
+            k_codes,
+            v_codes,
+            k_scales,
+            v_scales,
+            bf16_sinks,
+            k_mean,
+            idx_unpooled_keys,
+            idx_unpooled_rope,
+            idx_block_codes,
+            idx_block_scales,
+        })
+    }
+
+    /// Maps required sparse pages and encodes staging-to-GPU copies to restore KV, sidecars,
+    /// and indexer state from disk bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_disk_restore(
+        &mut self,
+        context_length: u32,
+        rope_position: u32,
+        k_mean_ready: bool,
+        paged_end_page: u32,
+        k_codes_bytes: &[u8],
+        v_codes_bytes: &[u8],
+        k_scales_bytes: &[u8],
+        v_scales_bytes: &[u8],
+        bf16_sinks_bytes: &[u8],
+        k_mean_bytes: &[u8],
+        idx_unpooled_keys: &[u8],
+        idx_unpooled_rope: &[u8],
+        idx_block_codes: &[u8],
+        idx_block_scales: &[u8],
+        staging_out: &mut Vec<B::GlobalGpuBuffer>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), B::Error> {
+        use crate::backends::common::{BufferMut, BufferRef, CpuBuffer};
+        if let Some(paged) = self.kv.paged_layout {
+            if paged_end_page > 0 && !k_codes_bytes.is_empty() {
+                let bytes_per_head = paged_end_page as usize * SPARSE_PAGE_BYTES;
+                if let Some(sparse) = (self.kv.k_codes.as_mut() as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
+                    for head in 0..paged.num_kv_heads {
+                        let base = head as usize * paged.head_stride_bytes();
+                        sparse.map_range(base..base + bytes_per_head)?;
+                    }
+                }
+                let mut stage = command_buffer.context().create_buffer_cpu_gpu(k_codes_bytes.len())?;
+                stage.copyin(k_codes_bytes);
+                let stage = stage.handoff()?;
+                for head in 0..paged.num_kv_heads {
+                    let src_start = head as usize * bytes_per_head;
+                    let dst_start = head as usize * paged.head_stride_bytes();
+                    command_buffer.encode_copy(
+                        stage.subrange(src_start..src_start + bytes_per_head),
+                        self.kv.k_codes.as_mut().subrange_mut(dst_start..dst_start + bytes_per_head),
+                    );
+                }
+                staging_out.push(stage);
+            }
+        } else {
+            let copy_buf = |dst: &mut dyn GpuBuffer<Backend = B>,
+                            bytes: &[u8],
+                            staging_out: &mut Vec<B::GlobalGpuBuffer>,
+                            cb: &mut <B::CommandBuffer as CommandBuffer>::Encoding|
+             -> Result<(), B::Error> {
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                if let Some(sparse) = (dst as &mut dyn Any).downcast_mut::<B::SparseBuffer>() {
+                    sparse.map_range(0..bytes.len())?;
+                }
+                let mut stage = cb.context().create_buffer_cpu_gpu(bytes.len())?;
+                stage.copyin(bytes);
+                let stage = stage.handoff()?;
+                cb.encode_copy(&stage, dst.subrange_mut(0..bytes.len()));
+                staging_out.push(stage);
+                Ok(())
+            };
+            copy_buf(self.kv.k_codes.as_mut(), k_codes_bytes, staging_out, command_buffer)?;
+            copy_buf(self.kv.v_codes.as_mut(), v_codes_bytes, staging_out, command_buffer)?;
+            copy_buf(self.kv.k_scales.as_mut(), k_scales_bytes, staging_out, command_buffer)?;
+            copy_buf(self.kv.v_scales.as_mut(), v_scales_bytes, staging_out, command_buffer)?;
+        }
+
+        if !bf16_sinks_bytes.is_empty()
+            && let Some(buf) = self.kv.bf16_sinks.as_mut()
+            && let Some(dst) = buf.cpu_bytes_mut()
+        {
+            dst[..bf16_sinks_bytes.len()].copy_from_slice(bf16_sinks_bytes);
+        }
+        if !k_mean_bytes.is_empty()
+            && let Some(buf) = self.kv.k_mean.as_mut()
+            && let Some(dst) = buf.cpu_bytes_mut()
+        {
+            dst[..k_mean_bytes.len()].copy_from_slice(k_mean_bytes);
+        }
+        self.k_mean_ready = k_mean_ready;
+        self.cache.context_length = context_length;
+        self.cache.rope_position = rope_position;
+        if let Some(indexer) = &mut self.indexer {
+            indexer.restore_disk_bytes(idx_unpooled_keys, idx_unpooled_rope, idx_block_codes, idx_block_scales);
+        }
+        Ok(())
     }
 
     #[cfg(all(test, feature = "metal", feature = "ane", target_os = "macos"))]

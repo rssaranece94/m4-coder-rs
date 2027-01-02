@@ -25,6 +25,12 @@
 #                                (engine default 4096); above 4096 the ANE->Metal K/V import has no hardware parity test
 #   UZU_KERNEL_CHECK=race        load-time bit check and race of the new kernels (ADR-022); a failed check falls back to
 #                                the old path; adds about 4 s to load
+#   UZU_KV_LAYOUT=int8_wht       KV cache layout (default: int8_wht). Set UZU_KV_LAYOUT=paged (K8V4) to activate 4-stream
+#                                continuous batching (or paged_bf16 for lossless 16-bit KV, paged_nvfp4 for compact KV)
+#   UZU_MAX_CONCURRENT_SEQS=4    concurrent primary streams when a paged KV layout is active (default 4 on paged, 1 else; max 6)
+#   UZU_PREFILL_CHUNK_TOKENS=1024  chunked prefill step size interleaved between batched decode ticks (default: 1024)
+#   UZU_RADIX_CACHE_DIR=<dir>    optional NVMe directory for persistent radix + DFlash2 checkpoints (off when unset;
+#                                capped by UZU_RADIX_CACHE_MAX_GB, default 8 GiB)
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,11 +53,28 @@ if [[ "$enable_sidecar" == "0" ]]; then
   enable_ane="0"
 fi
 
+ollama_lib="/Users/Shared/ollama/manifests/registry.ollama.ai/library"
+default_base_manifest="$ollama_lib/qwen4/35b-a3b-nvfp4"
+default_bundled_manifest="$ollama_lib/qwen4/35b-a3b-dflash2-nvfp4"
+if [[ -n "${M4_CODER_MODEL_MANIFEST:-}" ]]; then
+  model_manifest="$M4_CODER_MODEL_MANIFEST"
+elif [[ -n "${QWEN4_MANIFEST:-}" ]]; then
+  model_manifest="$QWEN4_MANIFEST"
+elif [[ -f "$default_base_manifest" ]]; then
+  model_manifest="$default_base_manifest"
+else
+  model_manifest="$default_bundled_manifest"
+fi
+drafter_manifest="${M4_CODER_DRAFTER_MANIFEST:-$default_bundled_manifest}"
+
 args=(
   server
-  --model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-nvfp4
-  --drafter-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/qwen4/35b-a3b-dflash2-nvfp4
+  --model "$model_manifest"
 )
+# Only pass --drafter-model when it is a separate manifest; bundled manifests load `draft.*` directly.
+if [[ -n "$drafter_manifest" && "$drafter_manifest" != "$model_manifest" && -f "$drafter_manifest" ]]; then
+  args+=(--drafter-model "$drafter_manifest")
+fi
 
 if [[ "$enable_sidecar" != "0" ]]; then
   args+=(--sidecar-model /Users/Shared/ollama/manifests/registry.ollama.ai/library/lfm3/1.7b-mxfp8)
@@ -103,6 +126,21 @@ if [[ "${M4_CODER_ENGINE_FLAGS:-1}" != "0" ]]; then
   export M4_CODER_TOOL_FILTER_THRESHOLD="${M4_CODER_TOOL_FILTER_THRESHOLD:-5000}"
   engine_flags+=(UZU_LOOKUP_DEEP_VERIFY UZU_LOOKUP_DEEP_ADAPTIVE UZU_SCREENED_HEAD UZU_KERNEL_CHECK \
     UZU_PLE_PREWARM UZU_PLE_BACKING UZU_HOT_GPU_SLOTS M4_CODER_TOOL_FILTER_THRESHOLD)
+  if [[ -n "${UZU_KV_LAYOUT:-}" ]]; then
+    export UZU_KV_LAYOUT
+    engine_flags+=(UZU_KV_LAYOUT)
+  fi
+  if [[ -n "${UZU_RADIX_CACHE_DIR:-}" ]]; then
+    export UZU_RADIX_CACHE_DIR
+    export UZU_RADIX_CACHE_MAX_GB="${UZU_RADIX_CACHE_MAX_GB:-8}"
+    engine_flags+=(UZU_RADIX_CACHE_DIR UZU_RADIX_CACHE_MAX_GB)
+  fi
+  if [[ -n "${UZU_MAX_CONCURRENT_SEQS:-}" ]]; then
+    export UZU_MAX_CONCURRENT_SEQS
+    engine_flags+=(UZU_MAX_CONCURRENT_SEQS)
+  fi
+  export UZU_PREFILL_CHUNK_TOKENS="${UZU_PREFILL_CHUNK_TOKENS:-1024}"
+  engine_flags+=(UZU_PREFILL_CHUNK_TOKENS)
   if [[ "$enable_ane" == "1" ]]; then
     export UZU_ANE_PREFILL_MAX_TOKENS="${UZU_ANE_PREFILL_MAX_TOKENS:-8192}"
     engine_flags+=(UZU_ANE_PREFILL_MAX_TOKENS)

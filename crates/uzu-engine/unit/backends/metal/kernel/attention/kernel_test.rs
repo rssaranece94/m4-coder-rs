@@ -1120,6 +1120,11 @@ fn cpu_dequant_unified_token(
                 }
             }
         },
+        KVQuantFormat::Bf16 => {
+            for c in 0..dim {
+                out[c] = bf16::from_le_bytes([pages[code_off + c * 2], pages[code_off + c * 2 + 1]]).to_f32();
+            }
+        },
         KVQuantFormat::Int8Wht => {
             let s = bf16::from_le_bytes([pages[scale_off], pages[scale_off + 1]]).to_f32();
             for c in 0..dim {
@@ -1732,6 +1737,10 @@ fn paged_kv_prepare_v2_cpu_vs_gpu_parity_and_four_over_six() {
                     // For quantized V/NVFP4, compare against CPU quantized+dequantized (should match > 0.9999)
                     // AND assert reasonable fidelity against unquantized FP32.
                     let (expected_quant, raw_floor) = match format {
+                        KVQuantFormat::Bf16 => {
+                            let rounded = ref_row.iter().map(|&v| bf16::from_f32(v).to_f32()).collect::<Vec<_>>();
+                            (rounded, 0.99995)
+                        },
                         KVQuantFormat::Int8Wht => (cpu_quant_dequant_int8(&ref_row), 0.9995),
                         KVQuantFormat::AsymmetricWht {
                             v_bits: _,

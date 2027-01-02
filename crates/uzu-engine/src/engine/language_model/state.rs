@@ -8,7 +8,10 @@ use crate::{
         sampling::PRng,
         transformer::{TransformerSnapshot, TransformerState},
     },
-    engine::language_model::LanguageModel,
+    engine::{
+        language_model::LanguageModel,
+        sequence_slot::{SequenceSlot, SlotId},
+    },
     speculators::prompt_lookup::PromptLookup,
 };
 
@@ -45,6 +48,23 @@ impl<B: Backend> LanguageModelState<B> {
         self.tokens.truncate(len);
     }
 
+    /// Replaces the tracked token history with `prefix` (used when resuming from a disk checkpoint
+    /// on a freshly created session whose in-memory token history is still empty).
+    pub fn set_tokens_prefix(
+        &mut self,
+        prefix: &[u64],
+    ) {
+        self.tokens.clear();
+        self.tokens.extend_from_slice(prefix);
+    }
+
+    pub(crate) fn extend_tokens(
+        &mut self,
+        tokens: &[u64],
+    ) {
+        self.tokens.extend_from_slice(tokens);
+    }
+
     pub fn set_sampling_seed(
         &mut self,
         sampling_seed: u64,
@@ -58,6 +78,26 @@ impl<B: Backend> LanguageModelState<B> {
 
     pub fn transformer_state_mut(&mut self) -> &mut TransformerState<B> {
         &mut self.transformer_state
+    }
+
+    pub fn speculator_state(&self) -> Option<&DFlashState<B>> {
+        self.speculator_state.as_ref()
+    }
+
+    pub fn speculator_state_mut(&mut self) -> Option<&mut DFlashState<B>> {
+        self.speculator_state.as_mut()
+    }
+
+    /// Wraps this state in a [`SequenceSlot`] with the given [`SlotId`].
+    pub fn into_sequence_slot(
+        self,
+        slot_id: SlotId,
+    ) -> SequenceSlot<B> {
+        SequenceSlot::new(slot_id, self)
+    }
+
+    pub fn transformer_and_speculator_mut(&mut self) -> (&mut TransformerState<B>, Option<&mut DFlashState<B>>) {
+        (&mut self.transformer_state, self.speculator_state.as_mut())
     }
 
     /// Captures a CPU-side snapshot of tokens, PRNG seed, transformer state, and optional speculator state.

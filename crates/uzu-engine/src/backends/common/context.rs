@@ -59,10 +59,36 @@ pub trait Context: Sized + Send + Sync {
 
     fn device_capabilities(&self) -> DeviceCapabilities;
 
+    /// Whether the backend GPU has a Matrix eXtension Unit (true on M5+, false on M1-M4).
+    fn supports_mxu(&self) -> bool {
+        false
+    }
+
     /// Whether building an MoE layer repacks the routed/shared expert weights into a second
     /// buffer (transient, next to the originals). Used only for load-time memory accounting.
     /// Defaults to `false`; the Metal context returns `supports_mxu`.
     fn repacks_moe_experts(&self) -> bool {
         false
+    }
+
+    /// Pre-warms backend-common utility pipelines (e.g., blit copy/fill on Metal).
+    /// Returns the number of newly warmed utility pipelines.
+    fn warm_common_pipelines(&self) -> Result<usize, <Self::Backend as Backend>::Error> {
+        Ok(0)
+    }
+
+    /// Total number of compiled compute pipelines currently cached (when tracked by the backend).
+    fn pipeline_cache_len(&self) -> Option<usize> {
+        None
+    }
+
+    /// Cumulative compute pipeline cache misses (compiles) since context creation (when tracked).
+    fn pipeline_cache_misses(&self) -> Option<usize> {
+        None
+    }
+
+    /// Cumulative compute pipeline cache hits since context creation (when tracked).
+    fn pipeline_cache_hits(&self) -> Option<usize> {
+        None
     }
 }
