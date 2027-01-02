@@ -1025,6 +1025,22 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         &mut self.records
     }
 
+    /// Matches `target_tokens` in the shared [`UnifiedRadixCache`] and rewinds `slot`'s mutable
+    /// transformer + optional `DFlashState` state to the best in-memory or on-disk prefix checkpoint.
+    ///
+    /// Keeps the boundary between shared prefix metadata (this coordinator) and per-request mutable
+    /// state ([`SequenceSlot`](crate::engine::sequence_slot::SequenceSlot)) explicit.
+    pub fn rewind_slot_or_match(
+        &mut self,
+        target_tokens: &[u64],
+        slot: &mut crate::engine::sequence_slot::SequenceSlot<B>,
+        unmap_freed_sparse: bool,
+        context: &B::Context,
+    ) -> Result<PrefixResumePlan, CheckpointError<B>> {
+        let (transformer, speculator) = slot.transformer_and_speculator_mut();
+        self.rewind_or_match_with_speculator(target_tokens, transformer, speculator, unmap_freed_sparse, context)
+    }
+
     /// Matches `target_tokens` in [`UnifiedRadixCache`], restores the nearest ancestor checkpoint
     /// (promoting recurrent buffers from Tier 2 if cold), rewinds Attention KV / Indexer / NGram
     /// state, and returns a [`PrefixResumePlan`].

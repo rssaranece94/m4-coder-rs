@@ -8,7 +8,10 @@ use crate::{
         sampling::PRng,
         transformer::{TransformerSnapshot, TransformerState},
     },
-    engine::language_model::LanguageModel,
+    engine::{
+        language_model::LanguageModel,
+        sequence_slot::{SequenceSlot, SlotId},
+    },
     speculators::prompt_lookup::PromptLookup,
 };
 
@@ -76,6 +79,14 @@ impl<B: Backend> LanguageModelState<B> {
 
     pub fn speculator_state_mut(&mut self) -> Option<&mut DFlashState<B>> {
         self.speculator_state.as_mut()
+    }
+
+    /// Wraps this state in a [`SequenceSlot`] with the given [`SlotId`].
+    pub fn into_sequence_slot(
+        self,
+        slot_id: SlotId,
+    ) -> SequenceSlot<B> {
+        SequenceSlot::new(slot_id, self)
     }
 
     pub fn transformer_and_speculator_mut(&mut self) -> (&mut TransformerState<B>, Option<&mut DFlashState<B>>) {
