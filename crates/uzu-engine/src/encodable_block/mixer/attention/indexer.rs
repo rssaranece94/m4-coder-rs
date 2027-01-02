@@ -126,6 +126,7 @@ impl<B: Backend> Indexer<B> {
     ) -> Result<Option<KeyBlocks<B::ScratchBuffer>>, B::Error> {
         let prefix = cache.prefix_len();
         let rope_kind = rope.kind();
+        let rope_dim = rope.dim;
         let rope = rope.arguments(topology.kind(), cache);
         let block_budget = self.config.token_budget / self.config.compression_ratio;
         let suffix = topology.size();
@@ -177,7 +178,7 @@ impl<B: Backend> Indexer<B> {
                 self.norm_params,
                 query_heads,
                 rope_kind,
-                Some(rope.dim),
+                Some(rope_dim),
                 Some(rope.scale),
                 Some(rope.position_offset),
                 rope.grid,

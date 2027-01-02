@@ -1256,7 +1256,7 @@ impl LanguageModel<Metal> {
                             attn_layer.qkv_norm_scales[1].as_ref(),
                             attn_layer.qkv_norm_scales[2].as_ref(),
                             attn_layer.qkv_norm_params,
-                            rope_args.as_ref().map(|r| r.dim),
+                            attn_layer.rope.as_ref().map(|r| r.dim),
                             rope_args.as_ref().map(|r| r.scale),
                             attn_layer.projection_dim,
                             num_seqs as u32,
