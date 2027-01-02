@@ -559,8 +559,10 @@ fn emit_token_step(
     stop_token_ids: &[u64],
     max_context_length: usize,
     ctx_len: u32,
+    counters: &BatchSchedulerCounters,
 ) -> Result<bool, String> {
     if slot.sender.is_closed() {
+        counters.disconnected_aborts.fetch_add(1, Ordering::Relaxed);
         return Ok(true);
     }
     let now = Instant::now();
@@ -599,6 +601,7 @@ fn emit_token_step(
         })
         .is_err()
     {
+        counters.disconnected_aborts.fetch_add(1, Ordering::Relaxed);
         return Ok(true);
     }
     Ok(finish.is_some())
@@ -1006,7 +1009,7 @@ async fn run_scheduler_loop(
                     for (idx, (&tok, slot)) in out.token_ids.iter().zip(active_slots.iter_mut()).enumerate() {
                         let ctx_len = pool.slot_context_length(slot.slot);
                         slot.next_token = tok;
-                        match emit_token_step(slot, tok, &stop_token_ids, max_ctx as usize, ctx_len) {
+                        match emit_token_step(slot, tok, &stop_token_ids, max_ctx as usize, ctx_len, &counters) {
                             Ok(true) => remove_indices.push(idx),
                             Ok(false) => {},
                             Err(e) => {
@@ -1140,7 +1143,14 @@ async fn run_scheduler_loop(
                                         _mem_guard: pf._mem_guard,
                                     };
                                     let ctx_len = pool.slot_context_length(slot_id);
-                                    match emit_token_step(&mut slot, first_tok, &stop_token_ids, max_ctx as usize, ctx_len) {
+                                    match emit_token_step(
+                                        &mut slot,
+                                        first_tok,
+                                        &stop_token_ids,
+                                        max_ctx as usize,
+                                        ctx_len,
+                                        &counters,
+                                    ) {
                                         Ok(true) => {
                                             pool.release_slot(slot.slot, &mut page_tables[slot.slot as usize]);
                                             drop(slot._mem_guard);

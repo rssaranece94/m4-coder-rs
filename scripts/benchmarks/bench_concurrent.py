@@ -130,6 +130,7 @@ def stream_request(
     aborted = False
     error = None
     t_last = t0
+    token_times = []
 
     try:
         with urllib.request.urlopen(req, timeout=180.0) as resp:
@@ -161,6 +162,7 @@ def stream_request(
                         if ttft is None:
                             ttft = now - t0
                         t_last = now
+                        token_times.append(now)
                         chunks += 1
                         if content:
                             text_parts.append(content)
@@ -187,6 +189,7 @@ def stream_request(
         "cached_tokens": cached_tokens,
         "chunks": chunks,
         "stream_tps": stream_tps,
+        "token_times": token_times,
         "finish_reason": finish_reason,
         "aborted": aborted,
         "empty": (len("".join(text_parts).strip()) == 0 and not aborted),
@@ -275,15 +278,33 @@ def run_scenario(
     shared_pages_delta = sum(forked_vals)
     # Also compute pure concurrent decode tok/s (from latest TTFT to wall end) for staggered prefills.
     latest_ttft = max(ttfts) if ttfts else 0.0
-    pure_tail_s = max(wall_s - latest_ttft, 1e-6)
+    t_max_ttft = t_wall0 + latest_ttft
+    t_wall_end = t_wall0 + wall_s
+    pure_tail_s = max(t_wall_end - t_max_ttft, 1e-6)
+    tokens_after_max_ttft = 0
+    for r in results:
+        tt = r.get("token_times") or []
+        if not tt:
+            continue
+        # Scale chunk counts to reported completion_tokens in case SSE coalesces deltas.
+        after_chunks = sum(1 for ts in tt if ts >= t_max_ttft)
+        scale = r["completion_tokens"] / len(tt) if len(tt) > 0 else 1.0
+        tokens_after_max_ttft += after_chunks * scale
+    steady_decode_tps = tokens_after_max_ttft / pure_tail_s if pure_tail_s > 0 else 0.0
+    end_to_end_tok_s = total_out / max(wall_s, 1e-6)
     prompt_toks = [r["prompt_tokens"] for r in results]
     cached_toks = [r["cached_tokens"] for r in results]
+    # Strip raw timestamp arrays before JSON serialization.
+    for r in results:
+        r.pop("token_times", None)
 
     return {
         "scenario": name,
         "n": n,
         "wall_s": wall_s,
         "agg_tps": agg_tps,
+        "steady_decode_tps": steady_decode_tps,
+        "end_to_end_tok_s": end_to_end_tok_s,
         "per_stream_tps": per_stream_tps,
         "p50_ttft": p50_ttft,
         "p95_ttft": p95_ttft,
@@ -384,7 +405,8 @@ def main() -> int:
             r["scaling"] = r["agg_tps"] / base_tps_a if base_tps_a else 1.0
             rows.append(r)
             print(
-                f"[A N={n}] agg={r['agg_tps']:.2f} tok/s ({r['scaling']:.2f}x) "
+                f"[A N={n}] wall={r['wall_s']:.2f}s agg={r['agg_tps']:.2f} tok/s ({r['scaling']:.2f}x) "
+                f"steady={r['steady_decode_tps']:.2f} e2e={r['end_to_end_tok_s']:.2f} "
                 f"per={r['per_stream_tps']:.2f} ttft p50={r['p50_ttft']:.2f}s p95={r['p95_ttft']:.2f}s "
                 f"shared_pages={r['shared_pages']} phys={r['peak_phys_gib']:.2f}G free={r['free_mem_pct']} "
                 f"fail={r['failures']} alloc_after={r['alloc_after']}",
@@ -399,7 +421,8 @@ def main() -> int:
             r["scaling"] = r["agg_tps"] / base_tps_b if base_tps_b else 1.0
             rows.append(r)
             print(
-                f"[B N={n}] agg={r['agg_tps']:.2f} tok/s ({r['scaling']:.2f}x) "
+                f"[B N={n}] wall={r['wall_s']:.2f}s agg={r['agg_tps']:.2f} tok/s ({r['scaling']:.2f}x) "
+                f"steady={r['steady_decode_tps']:.2f} e2e={r['end_to_end_tok_s']:.2f} "
                 f"per={r['per_stream_tps']:.2f} ttft p50={r['p50_ttft']:.2f}s p95={r['p95_ttft']:.2f}s "
                 f"shared_pages={r['shared_pages']} phys={r['peak_phys_gib']:.2f}G free={r['free_mem_pct']} "
                 f"fail={r['failures']} alloc_after={r['alloc_after']}",
@@ -437,12 +460,13 @@ def main() -> int:
         )
 
         # Print Markdown summary table.
-        print("\n| Scenario | N | Agg tok/s | Scaling | Per-stream tok/s | p50 TTFT (s) | p95 TTFT (s) | Shared Pages (`fork_prefix`) | Peak Phys (GiB) | Free Mem % | Failures | Post-Run Blocks |")
-        print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        print("\n| Scenario | N | Wall (s) | Agg tok/s | Scaling | Steady Decode tok/s | E2E tok/s | Per-stream tok/s | p50 TTFT (s) | p95 TTFT (s) | Shared Pages (`fork_prefix`) | Peak Phys (GiB) | Free Mem % | Failures | Post-Run Blocks |")
+        print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for r in rows:
             print(
-                f"| {r['scenario']} | {r['n']} | {r['agg_tps']:.2f} | {r['scaling']:.2f}x | "
-                f"{r['per_stream_tps']:.2f} | {r['p50_ttft']:.2f} | {r['p95_ttft']:.2f} | "
+                f"| {r['scenario']} | {r['n']} | {r['wall_s']:.2f} | {r['agg_tps']:.2f} | {r['scaling']:.2f}x | "
+                f"{r['steady_decode_tps']:.2f} | {r['end_to_end_tok_s']:.2f} | {r['per_stream_tps']:.2f} | "
+                f"{r['p50_ttft']:.2f} | {r['p95_ttft']:.2f} | "
                 f"{r['shared_pages']} | {r['peak_phys_gib']:.2f} | {r['free_mem_pct']} | "
                 f"{r['failures']} | {r['alloc_after']} |"
             )
