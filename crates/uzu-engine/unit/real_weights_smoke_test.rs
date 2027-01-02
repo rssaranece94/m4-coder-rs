@@ -639,8 +639,8 @@ fn real_weights_check3_effective_bandwidth_and_memory_governor() {
 
 #[uzu_test]
 fn real_weights_lfm3_64_token_ollama_parity() {
-    if !have_local_ollama_models() {
-        skip_or_fail("lfm3_parity", "local /Users/Shared/ollama manifests not present");
+    if !Path::new(LFM3_MANIFEST).exists() {
+        skip_or_fail("lfm3_parity", "local LFM3 Ollama manifest not present");
         return;
     }
     let _guard = GPU_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
