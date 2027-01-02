@@ -323,7 +323,7 @@ fn live_paged_state_rewind_unmaps_sparse_pages() {
     if !context.device_capabilities().contains(DeviceCapabilities::SPARSE_BUFFERS) {
         return;
     }
-    let fixture = make_fixture(&context, 128, "auto", false, None);
+    let fixture = make_fixture(&context, 128, "paged", false, None);
     let mut state = AttentionState::create_empty(&fixture.attention, Some(8192), &context).unwrap();
     let sparse = (state.kv.k_codes.as_ref() as &dyn Any)
         .downcast_ref::<<Metal as Backend>::SparseBuffer>()

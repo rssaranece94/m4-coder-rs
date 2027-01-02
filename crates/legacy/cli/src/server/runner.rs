@@ -167,6 +167,9 @@ pub async fn run_server(
 
     // Releases shared engines on every exit path (early `?` returns included); idempotent.
     let _shutdown_guard = SharedEnginesShutdownGuard;
+    // Prevents macOS App Nap from throttling the server during idle gaps between chat turns.
+    #[cfg(target_os = "macos")]
+    let _app_nap_guard = AppNapGuard::new("m4-coder inference server");
 
     let engine_config = EngineConfig::from_env().with_measure_energy(measure_energy);
     let engine = Engine::new(engine_config).await.context("Failed to create engine")?;
@@ -495,6 +498,39 @@ pub async fn run_server(
 }
 
 struct SharedEnginesShutdownGuard;
+
+#[cfg(target_os = "macos")]
+struct AppNapGuard {
+    token: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+}
+
+#[cfg(target_os = "macos")]
+impl AppNapGuard {
+    fn new(reason: &str) -> Self {
+        use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+
+        let info = NSProcessInfo::processInfo();
+        let reason = NSString::from_str(reason);
+        let token = info.beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+            &reason,
+        );
+        tracing::info!("macOS App Nap disabled (NSActivityUserInitiatedAllowingIdleSystemSleep)");
+        Self {
+            token,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AppNapGuard {
+    fn drop(&mut self) {
+        let info = objc2_foundation::NSProcessInfo::processInfo();
+        unsafe {
+            info.endActivity(&self.token);
+        }
+    }
+}
 
 impl Drop for SharedEnginesShutdownGuard {
     fn drop(&mut self) {

@@ -122,20 +122,21 @@ fn paged_recommended_splits_scales_with_kv_len_and_rows() {
     // Apple M4 Pro: 20 GPU cores.
     let cores = 20;
 
-    // Qwen4 dense decode (2 KV heads, GQA=8, B=1 -> base_tgs=2).
+    // Qwen4 dense decode (2 KV heads, GQA=8, B=1 -> base_tgs=2, TARGET_TG_PER_CORE=4, min_keys_per_split=64).
     assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 0, false), 1);
-    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 128, false), 1);
-    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 256, false), 2);
-    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 4096, false), 32);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 128, false), 2);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 256, false), 4);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 1, 4096, false), 40);
 
-    // Qwen4 prefill / wide verify (2 KV heads, GQA=8, B=24 -> base_tgs=48 >= 2*20) stays at 1 split!
-    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 24, 16_384, false), 1);
+    // Qwen4 wide verify (2 KV heads, GQA=8, B=24 -> base_tgs=48 < 80, long dense targets 160 -> 4 splits).
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 24, 16_384, false), 4);
+    // Qwen4 prefill (B=256 -> base_tgs saturates GPU) stays at 1 split.
     assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 2, 8, 256, 16_384, true), 1);
 
     // LFM3 global decode (4 KV heads, GQA=4, B=1 -> q_tiles=1, base_tgs=4).
-    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 4, 4, 1, 128, false), 1);
+    assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 4, 4, 1, 128, false), 2);
     assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 4, 4, 1, 4096, false), 20);
-    // LFM3 prefill (B=256 -> base_tgs=512 >= 40) stays at 1 split!
+    // LFM3 prefill (B=256 -> base_tgs=512 >= 80) stays at 1 split!
     assert_eq!(PagedAttentionMetal::recommended_splits_v2(cores, 4, 4, 256, 8192, false), 1);
 }
 
@@ -159,8 +160,8 @@ fn paged_attention_accepts_trie_input() {
             data_type: DataType::BF16,
             sparse_compression_ratio: None,
         };
-        let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &config, false, "auto").unwrap();
-        let layout = kernel.paged_kv_layout().expect("auto enables paged KV");
+        let kernel = AttentionMetalKernel::new_with_kv_layout_selection(&metal, &config, false, "paged").unwrap();
+        let layout = kernel.paged_kv_layout().expect("paged selection enables paged KV");
         let suffix = 4u32;
         let trie_nodes: Vec<GpuTrieNode> = bytemuck::cast_slice::<[u32; 4], GpuTrieNode>(&[
             [0, 3, 0, u32::MAX],
