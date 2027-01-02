@@ -76,6 +76,28 @@ pub fn build_session_state_compaction_prompt(episodes_text: &str) -> String {
     )
 }
 
+enum DiskStagedLayer<B: Backend> {
+    Attention(crate::encodable_block::mixer::attention::state::DiskAttentionSnapshot<B>),
+    Recurrent {
+        conv: B::GlobalGpuBuffer,
+        ssm: Option<B::GlobalGpuBuffer>,
+    },
+    Empty,
+}
+
+fn wait_pending_sync<B: Backend>(
+    pending: <<B as Backend>::CommandBuffer as CommandBuffer>::Pending,
+) -> Result<(), CheckpointError<B>>
+where
+    <<B as Backend>::CommandBuffer as CommandBuffer>::Pending: Send,
+{
+    std::thread::spawn(move || futures::executor::block_on(pending.wait_until_completed()))
+        .join()
+        .expect("radix disk GPU wait thread panicked")
+        .map(|_| ())
+        .map_err(CheckpointError::Backend)
+}
+
 /// Coordinates [`UnifiedRadixCache`], [`TieredCheckpointManager`], and [`TransformerState`]
 /// across multi-turn coding sessions with mid-session retries and `Anchor C0` rewinds.
 pub struct HybridPrefixCoordinator<B: Backend> {
@@ -195,29 +217,62 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         state: &TransformerState<B>,
         context: &B::Context,
     ) -> Result<bool, CheckpointError<B>> {
-        use crate::backends::common::GlobalGpuBuffer;
-
-        let (Some(writer), Some(fp)) = (&self.disk_writer, &self.disk_fingerprint) else {
+        let Some((pending, staged, token_len, prefix_hash, prefix)) =
+            self.begin_persist_state_to_disk(tokens, state, context)?
+        else {
             return Ok(false);
+        };
+        wait_pending_sync(pending)?;
+        self.finish_persist_state_to_disk(staged, token_len, prefix_hash, prefix);
+        Ok(true)
+    }
+
+    /// Async variant of [`Self::persist_state_to_disk`] that awaits GPU copy completion without
+    /// nesting an executor (safe inside Tokio and `futures::executor::LocalPool`).
+    pub async fn persist_state_to_disk_async(
+        &self,
+        tokens: &[u64],
+        state: &TransformerState<B>,
+        context: &B::Context,
+    ) -> Result<bool, CheckpointError<B>> {
+        let Some((pending, staged, token_len, prefix_hash, prefix)) =
+            self.begin_persist_state_to_disk(tokens, state, context)?
+        else {
+            return Ok(false);
+        };
+        pending.wait_until_completed().await.map_err(CheckpointError::Backend)?;
+        self.finish_persist_state_to_disk(staged, token_len, prefix_hash, prefix);
+        Ok(true)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn begin_persist_state_to_disk(
+        &self,
+        tokens: &[u64],
+        state: &TransformerState<B>,
+        context: &B::Context,
+    ) -> Result<
+        Option<(
+            <<B as Backend>::CommandBuffer as CommandBuffer>::Pending,
+            Vec<DiskStagedLayer<B>>,
+            u32,
+            u64,
+            Vec<u64>,
+        )>,
+        CheckpointError<B>,
+    > {
+        let (Some(writer), Some(_)) = (&self.disk_writer, &self.disk_fingerprint) else {
+            return Ok(None);
         };
         let token_len = state.context_length();
         if token_len < 512 || state.has_unaccepted_suffix() || tokens.len() < token_len as usize {
-            return Ok(false);
+            return Ok(None);
         }
         let prefix = tokens[..token_len as usize].to_vec();
         let prefix_hash = hash_tokens(&prefix);
         let target_path = writer.dir().join(format!("{prefix_hash:016x}-{token_len}.radx"));
         if target_path.exists() {
-            return Ok(false);
-        }
-
-        enum StagedLayer<B: Backend> {
-            Attention(crate::encodable_block::mixer::attention::state::DiskAttentionSnapshot<B>),
-            Recurrent {
-                conv: B::GlobalGpuBuffer,
-                ssm: Option<B::GlobalGpuBuffer>,
-            },
-            Empty,
+            return Ok(None);
         }
 
         let mut cb = context
@@ -227,7 +282,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
         for layer_state in state.states() {
             if let Some(attn) = (layer_state.as_ref() as &dyn std::any::Any).downcast_ref::<AttentionState<B>>() {
                 let snap = attn.encode_disk_snapshot(&mut cb).map_err(CheckpointError::Backend)?;
-                staged.push(StagedLayer::Attention(snap));
+                staged.push(DiskStagedLayer::Attention(snap));
             } else {
                 let (conv_bytes, ssm_bytes) = layer_state.recurrent_byte_sizes();
                 if conv_bytes > 0 {
@@ -239,23 +294,36 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                     layer_state
                         .snapshot_to_gpu(&mut conv, ssm.as_mut(), &mut cb)
                         .map_err(CheckpointError::Backend)?;
-                    staged.push(StagedLayer::Recurrent {
+                    staged.push(DiskStagedLayer::Recurrent {
                         conv,
                         ssm,
                     });
                 } else {
-                    staged.push(StagedLayer::Empty);
+                    staged.push(DiskStagedLayer::Empty);
                 }
             }
         }
         let pending = cb.end_encoding().submit();
-        futures::executor::block_on(pending.wait_until_completed()).map_err(CheckpointError::Backend)?;
+        Ok(Some((pending, staged, token_len, prefix_hash, prefix)))
+    }
 
+    fn finish_persist_state_to_disk(
+        &self,
+        staged: Vec<DiskStagedLayer<B>>,
+        token_len: u32,
+        prefix_hash: u64,
+        prefix: Vec<u64>,
+    ) {
+        use crate::backends::common::GlobalGpuBuffer;
+
+        let (Some(writer), Some(fp)) = (&self.disk_writer, &self.disk_fingerprint) else {
+            return;
+        };
         let mut layers_meta = Vec::with_capacity(staged.len());
         let mut payload = Vec::new();
         for item in staged {
             match item {
-                StagedLayer::Attention(s) => {
+                DiskStagedLayer::Attention(s) => {
                     let push_opt = |payload: &mut Vec<u8>, opt: Option<B::GlobalGpuBuffer>| -> usize {
                         if let Some(buf) = opt
                             && let Some(bytes) = buf.cpu_bytes()
@@ -296,7 +364,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                         idx_block_scales_len: s.idx_block_scales.len(),
                     });
                 },
-                StagedLayer::Recurrent {
+                DiskStagedLayer::Recurrent {
                     conv,
                     ssm,
                 } => {
@@ -315,7 +383,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
                         ssm_len,
                     });
                 },
-                StagedLayer::Empty => layers_meta.push(DiskLayerMeta::Empty),
+                DiskStagedLayer::Empty => layers_meta.push(DiskLayerMeta::Empty),
             }
         }
 
@@ -327,7 +395,6 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             layers: layers_meta,
         };
         writer.enqueue(header, payload);
-        Ok(true)
     }
 
     /// Attempts to load a strictly longer exact-prefix checkpoint from `UZU_RADIX_CACHE_DIR`.
@@ -481,7 +548,7 @@ impl<B: Backend> HybridPrefixCoordinator<B> {
             }
         }
         let pending = cb.end_encoding().submit();
-        futures::executor::block_on(pending.wait_until_completed()).map_err(CheckpointError::Backend)?;
+        wait_pending_sync(pending)?;
         drop(staging_keepalive);
 
         state.set_context_length(header.token_len);

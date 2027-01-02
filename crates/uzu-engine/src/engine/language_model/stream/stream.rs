@@ -2368,11 +2368,13 @@ impl<'a, B: Backend> LanguageModelStream<'a, B> {
             eprintln!("[prefix-cache] checkpoint at close skipped: {error}");
         }
         if let Some(coordinator) = self.submitter.prefix_coordinator.as_ref()
-            && let Err(error) = coordinator.persist_state_to_disk(
-                &self.submitter.model_state.tokens,
-                &self.submitter.model_state.transformer_state,
-                &self.submitter.model.engine.context,
-            )
+            && let Err(error) = coordinator
+                .persist_state_to_disk_async(
+                    &self.submitter.model_state.tokens,
+                    &self.submitter.model_state.transformer_state,
+                    &self.submitter.model.engine.context,
+                )
+                .await
         {
             eprintln!("[radix-disk] persist at close skipped: {error}");
         }
