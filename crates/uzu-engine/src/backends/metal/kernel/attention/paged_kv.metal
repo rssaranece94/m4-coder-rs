@@ -2607,3 +2607,588 @@ KERNEL(PagedKMeanCompute)(
     k_mean[mean_base + uint(v) * METAL_SIMD_SIZE + lane_index] = acc[v] * inv_count;
   }
 }
+
+// ============================================================================
+// Phase 3B: Batched 1-token-per-sequence decode over shared physical KvPagePool
+//           with explicit logical-to-physical `page_table` indirection.
+//
+// Physical page base:
+//   phys_block = page_table[seq_meta.page_table_offset + logical_page]
+//   pbase = (size_t(phys_block) * size_t(num_kv_heads) + size_t(kv_head)) * PAGE_BYTES
+// ============================================================================
+
+template <typename ElementT, uint HEAD_DIM, uint KV_MODE>
+VARIANTS(ElementT, bfloat, float)
+VARIANTS(HEAD_DIM, 128, 256)
+VARIANTS(KV_MODE, 0, 1, 2, 3, 4, 5)
+KERNEL(PagedKVPrepareBatchedV2)(
+    const device ElementT* qkvg,
+    device bfloat* q_out,
+    device uchar* kv_pages,
+    const device uint32_t* page_table,
+    const device uzu::kv_page_layout::BatchedSeqMeta* seq_meta,
+    const device float* rope_inverse_frequencies OPTIONAL(rope_kind != RoPEKind::None),
+    const device float* query_norm_scales OPTIONAL(has_query_norm_scales),
+    const device float* key_norm_scales OPTIONAL(has_key_norm_scales),
+    const device float* value_norm_scales OPTIONAL(has_value_norm_scales),
+    const constant uzu::qkv_norm::QKVNormParams& norm_params,
+    const constant uzu::kv_page_layout::UnifiedPageMeta& meta,
+    const constant uint32_t& num_q_heads,
+    const constant uint32_t& rope_dim OPTIONAL(rope_kind != RoPEKind::None),
+    const constant float& rope_scale OPTIONAL(rope_kind != RoPEKind::None),
+    const constant uint32_t& input_row_stride,
+    const constant uint32_t& num_seqs,
+    const RoPEKind rope_kind SPECIALIZE,
+    const uint32_t num_kv_heads SPECIALIZE,
+    const bool has_query_norm_scales SPECIALIZE,
+    const bool has_key_norm_scales SPECIALIZE,
+    const bool has_value_norm_scales SPECIALIZE,
+    threadgroup float tg_scratch[HEAD_DIM],
+    const uint32_t seq_idx GROUPS(num_seqs),
+    const uint32_t head_idx GROUPS(num_q_heads + num_kv_heads * 2),
+    const uint32_t lane THREADS(METAL_SIMD_SIZE)
+) {
+  constexpr ushort VALUES_PER_LANE = HEAD_DIM / METAL_SIMD_SIZE;
+  const ushort lane_index = ushort(lane);
+  const bool is_query = head_idx < num_q_heads;
+  const bool is_key = !is_query && head_idx < num_q_heads + num_kv_heads;
+  const uint32_t kv_head = is_query ? 0u : (is_key ? head_idx - num_q_heads : head_idx - num_q_heads - num_kv_heads);
+
+  const uzu::kv_page_layout::BatchedSeqMeta sm = seq_meta[seq_idx];
+  const device ElementT* head = qkvg + size_t(seq_idx) * input_row_stride + size_t(head_idx) * HEAD_DIM;
+
+  const uint norm_index = is_query ? 0u : is_key ? 1u : 2u;
+  const uint32_t norm_op = norm_params.op[norm_index];
+  const bool norm_enabled = norm_op != uint32_t(uzu::qkv_norm::QKVL2Op::None);
+  const bool norm_full_layer = norm_params.full_layer[norm_index] != 0u;
+  const float norm_scale_offset = norm_params.scale_offset[norm_index];
+  const bool has_scales = is_query ? has_query_norm_scales : is_key ? has_key_norm_scales : has_value_norm_scales;
+  const device float* norm_scales = has_scales ? (is_query ? query_norm_scales
+                                                  : is_key ? key_norm_scales
+                                                           : value_norm_scales)
+                                               : nullptr;
+
+  float row_scale = 1.0f;
+  if (norm_enabled) {
+    float sum = 0.0f;
+    METAL_PRAGMA_UNROLL
+    for (uint base = lane * 4u; base < HEAD_DIM; base += METAL_SIMD_SIZE * 4u) {
+      METAL_PRAGMA_UNROLL
+      for (uint i = 0; i < 4; ++i) {
+        const float value = float(head[base + i]);
+        sum += value * value;
+      }
+    }
+    const float sum_sq = simd_sum(sum);
+    const float epsilon = norm_params.epsilon[norm_index];
+    row_scale = norm_op == uint32_t(uzu::qkv_norm::QKVL2Op::Clip)
+                    ? min(1.0f, norm_params.clip_threshold[norm_index] / (sqrt(sum_sq) + epsilon))
+                    : rsqrt(sum_sq / float(HEAD_DIM) + epsilon);
+  }
+
+  const bool has_rope = rope_kind != RoPEKind::None;
+  const uint32_t rope_position = has_rope ? sm.rope_pos : 0u;
+  const uint32_t abs_tok = sm.kv_len;
+
+  float values[VALUES_PER_LANE];
+  METAL_PRAGMA_UNROLL
+  for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+    const uint32_t channel = uint32_t(v) * METAL_SIMD_SIZE + lane_index;
+    ElementT element = paged_prepare_norm(
+        head[channel],
+        channel,
+        row_scale,
+        norm_scales,
+        has_scales,
+        norm_enabled,
+        norm_full_layer,
+        norm_scale_offset
+    );
+    if (has_rope && (is_query || is_key) && channel < rope_dim) {
+      const uint half_dim = rope_dim / 2u;
+      const uint paired_channel = channel < half_dim ? channel + half_dim : channel - half_dim;
+      const float paired = float(paged_prepare_norm(
+          head[paired_channel],
+          paired_channel,
+          row_scale,
+          norm_scales,
+          has_scales,
+          norm_enabled,
+          norm_full_layer,
+          norm_scale_offset
+      ));
+      element = ElementT(
+          rope_rotate(float(element), paired, rope_inverse_frequencies, rope_scale, rope_position, channel, rope_dim)
+      );
+    }
+    values[v] = float(element);
+  }
+
+  if constexpr (KV_MODE != 0 && KV_MODE != 5) {
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      values[v] *= uzu::kv_layout::rotation_sign(uint(v) * METAL_SIMD_SIZE + lane_index);
+    }
+    hadamard::simdgroup_transform<VALUES_PER_LANE, METAL_SIMD_SIZE>(lane_index, values);
+  }
+
+  METAL_PRAGMA_UNROLL
+  for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+    tg_scratch[uint(v) * METAL_SIMD_SIZE + lane_index] = values[v];
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  METAL_PRAGMA_UNROLL
+  for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+    values[v] = tg_scratch[uint(lane_index) * VALUES_PER_LANE + v];
+  }
+
+  if (is_query) {
+    const size_t q_row = size_t(head_idx) * num_seqs + seq_idx;
+    device bfloat* dst = q_out + q_row * HEAD_DIM + uint(lane_index) * VALUES_PER_LANE;
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      dst[v] = bfloat(values[v]);
+    }
+    return;
+  }
+
+  const uint32_t logical_page = abs_tok / meta.tokens_per_page;
+  const uint32_t tok_in_page = abs_tok % meta.tokens_per_page;
+  const uint32_t phys_block = page_table[sm.page_table_offset + logical_page];
+  const size_t page_base = (size_t(phys_block) * size_t(num_kv_heads) + size_t(kv_head)) * PAGE_BYTES;
+
+  if constexpr (KV_MODE == 5) {
+    device bfloat* dst = reinterpret_cast<device bfloat*>(
+        kv_pages + page_base + (is_key ? size_t(meta.k_code_off) + size_t(tok_in_page) * size_t(meta.k_code_bytes_tok)
+                                       : size_t(meta.v_code_off) + size_t(tok_in_page) * size_t(meta.v_code_bytes_tok))
+    ) + uint(lane_index) * VALUES_PER_LANE;
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      dst[v] = bfloat(values[v]);
+    }
+  } else if constexpr (KV_MODE == 0 || KV_MODE == 4) {
+    device uchar* dst_codes =
+        kv_pages + page_base + (is_key ? size_t(meta.k_code_off) + size_t(tok_in_page) * size_t(meta.k_code_bytes_tok)
+                                       : size_t(meta.v_code_off) + size_t(tok_in_page) * size_t(meta.v_code_bytes_tok));
+    device uchar* dst_scales = kv_pages + page_base +
+                               (is_key ? size_t(meta.k_scale_off) + size_t(tok_in_page) * size_t(meta.k_scale_bytes_tok)
+                                       : size_t(meta.v_scale_off) + size_t(tok_in_page) * size_t(meta.v_scale_bytes_tok));
+    quantize_nvfp4_four_over_six_lane<VALUES_PER_LANE>(values, lane_index, dst_codes, dst_scales);
+  } else if (is_key || KV_MODE == 3) {
+    device int8_t* dst_codes = reinterpret_cast<device int8_t*>(
+        kv_pages + page_base + (is_key ? size_t(meta.k_code_off) + size_t(tok_in_page) * size_t(meta.k_code_bytes_tok)
+                                       : size_t(meta.v_code_off) + size_t(tok_in_page) * size_t(meta.v_code_bytes_tok))
+    );
+    device bfloat* dst_scale = reinterpret_cast<device bfloat*>(
+        kv_pages + page_base + (is_key ? size_t(meta.k_scale_off) + size_t(tok_in_page) * size_t(meta.k_scale_bytes_tok)
+                                       : size_t(meta.v_scale_off) + size_t(tok_in_page) * size_t(meta.v_scale_bytes_tok))
+    );
+    float abs_max = 0.0f;
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      abs_max = max(abs_max, fabs(values[v]));
+    }
+    abs_max = simd_max(abs_max);
+    const bfloat scale = bfloat(abs_max > 0.0f ? metal::precise::divide(abs_max, Q8_MAX) : 1.0f);
+    const float scale_f = float(scale);
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      const int code = int(clamp(rint(metal::precise::divide(values[v], scale_f)), -Q8_MAX, Q8_MAX));
+      dst_codes[uint(lane_index) * VALUES_PER_LANE + v] = int8_t(code);
+    }
+    if (lane_index == 0) {
+      *dst_scale = scale;
+    }
+  } else {
+    float l_min = values[0];
+    float l_max = values[0];
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 1; v < VALUES_PER_LANE; ++v) {
+      l_min = min(l_min, values[v]);
+      l_max = max(l_max, values[v]);
+    }
+    const float v_min = simd_min(l_min);
+    const float v_max = simd_max(l_max);
+    constexpr float Q_MAX = (KV_MODE == 1) ? 15.0f : 7.0f;
+    const float range = v_max - v_min;
+    const bfloat scale = bfloat(range > 0.0f ? metal::precise::divide(range, Q_MAX) : 1.0f);
+    const bfloat zero = bfloat(v_min);
+    const float scale_f = float(scale);
+    const float zero_f = float(zero);
+
+    uint q[VALUES_PER_LANE];
+    METAL_PRAGMA_UNROLL
+    for (ushort v = 0; v < VALUES_PER_LANE; ++v) {
+      q[v] = uint(clamp(rint(metal::precise::divide(values[v] - zero_f, scale_f)), 0.0f, Q_MAX));
+    }
+    device uchar* dst_codes =
+        kv_pages + page_base + size_t(meta.v_code_off) + size_t(tok_in_page) * size_t(meta.v_code_bytes_tok);
+    device bfloat* dst_scale = reinterpret_cast<device bfloat*>(
+        kv_pages + page_base + size_t(meta.v_scale_off) + size_t(tok_in_page) * size_t(meta.v_scale_bytes_tok)
+    );
+    if constexpr (KV_MODE == 1) {
+      METAL_PRAGMA_UNROLL
+      for (ushort b = 0; b < VALUES_PER_LANE / 2; ++b) {
+        dst_codes[uint(lane_index) * (VALUES_PER_LANE / 2) + b] = uchar(q[2 * b] | (q[2 * b + 1] << 4u));
+      }
+    } else {
+      if constexpr (VALUES_PER_LANE == 8) {
+        const uint p = q[0] | (q[1] << 3u) | (q[2] << 6u) | (q[3] << 9u) | (q[4] << 12u) | (q[5] << 15u) |
+                       (q[6] << 18u) | (q[7] << 21u);
+        dst_codes[uint(lane_index) * 3u + 0u] = uchar(p & 0xFFu);
+        dst_codes[uint(lane_index) * 3u + 1u] = uchar((p >> 8u) & 0xFFu);
+        dst_codes[uint(lane_index) * 3u + 2u] = uchar((p >> 16u) & 0xFFu);
+      } else {
+        const uint p12 = q[0] | (q[1] << 3u) | (q[2] << 6u) | (q[3] << 9u);
+        const uint partner_p12 = simd_shuffle_xor(p12, 1);
+        if ((lane_index & 1u) == 0u) {
+          const uint p = p12 | (partner_p12 << 12u);
+          const uint out_idx = (uint(lane_index) >> 1u) * 3u;
+          dst_codes[out_idx + 0u] = uchar(p & 0xFFu);
+          dst_codes[out_idx + 1u] = uchar((p >> 8u) & 0xFFu);
+          dst_codes[out_idx + 2u] = uchar((p >> 16u) & 0xFFu);
+        }
+      }
+    }
+    if (lane_index == 0) {
+      dst_scale[0] = scale;
+      dst_scale[1] = zero;
+    }
+  }
+}
+
+template <uint HEAD_DIM, uint KV_MODE, uint Q_PER_SG>
+VARIANTS(HEAD_DIM, 128, 256)
+VARIANTS(KV_MODE, 0, 1, 2, 3, 4, 5)
+VARIANTS(Q_PER_SG, 1, 2)
+KERNEL(PagedAttentionDecodeBatchedV2)(
+    const device bfloat* q_prepared,
+    const device uchar* kv_pages,
+    const device uint32_t* page_table,
+    const device uzu::kv_page_layout::BatchedSeqMeta* seq_meta,
+    const device int* selected_blocks OPTIONAL(is_sparse),
+    const device bfloat* gate OPTIONAL(!is_split && has_gate),
+    const device bfloat* attn_sinks OPTIONAL(!is_split && has_sinks),
+    device bfloat* out_or_partial,
+    device float* partial_maxs OPTIONAL(is_split),
+    device float* partial_sums OPTIONAL(is_split),
+    const constant uzu::kv_page_layout::UnifiedPageMeta& meta,
+    const constant uint32_t& num_q_heads,
+    const constant uint32_t& num_kv_heads,
+    const constant uint32_t& num_seqs,
+    const constant uint32_t& q_tiles_per_kv,
+    const constant uint32_t& num_splits,
+    const constant float& attn_scale,
+    const constant uint32_t& blocks_per_query OPTIONAL(is_sparse),
+    const constant uint32_t& gate_row_stride OPTIONAL(!is_split && has_gate),
+    const bool is_sparse SPECIALIZE,
+    const bool is_split SPECIALIZE,
+    const bool has_gate SPECIALIZE,
+    const bool per_head_gate SPECIALIZE,
+    const bool has_sinks SPECIALIZE,
+    threadgroup float tg_wht[4][HEAD_DIM],
+    const uint32_t kv_head GROUPS(num_kv_heads),
+    const uint32_t seq_q_tile GROUPS(num_seqs * q_tiles_per_kv),
+    const uint32_t split_idx GROUPS(num_splits),
+    const uint32_t tid THREADS(128)
+) {
+  constexpr uint ELEMS = HEAD_DIM / METAL_SIMD_SIZE;
+  constexpr uint ROWS_PER_TG = 4u * Q_PER_SG;
+  const uint lane = tid & 31u;
+  const uint sg_id = tid >> 5u;
+  const uint ch = lane * ELEMS;
+
+  const uint seq_idx = seq_q_tile / q_tiles_per_kv;
+  const uint q_tile = seq_q_tile % q_tiles_per_kv;
+  const uzu::kv_page_layout::BatchedSeqMeta sm = seq_meta[seq_idx];
+  const uint gqa_factor = num_q_heads / num_kv_heads;
+  const float log2_scale = attn_scale * M_LOG2E_F;
+
+  uint q_head_r[Q_PER_SG];
+  bool valid_r[Q_PER_SG];
+  half q_reg[Q_PER_SG][ELEMS];
+  float o_reg[Q_PER_SG][ELEMS];
+  float m_r[Q_PER_SG];
+  float l_r[Q_PER_SG];
+
+  METAL_PRAGMA_UNROLL
+  for (uint r = 0; r < Q_PER_SG; ++r) {
+    const uint local_row = sg_id * Q_PER_SG + r;
+    const uint q_head_local = q_tile * ROWS_PER_TG + local_row;
+    const bool in_bounds = q_head_local < gqa_factor;
+    q_head_r[r] = kv_head * gqa_factor + q_head_local;
+    valid_r[r] = in_bounds;
+    m_r[r] = -INFINITY;
+    l_r[r] = 0.0f;
+    if (in_bounds) {
+      const size_t q_base = (size_t(q_head_r[r]) * num_seqs + seq_idx) * HEAD_DIM + ch;
+      const bfloat4 bv0 = *reinterpret_cast<const device bfloat4*>(q_prepared + q_base);
+      q_reg[r][0] = half(float(bv0[0]) * log2_scale);
+      q_reg[r][1] = half(float(bv0[1]) * log2_scale);
+      q_reg[r][2] = half(float(bv0[2]) * log2_scale);
+      q_reg[r][3] = half(float(bv0[3]) * log2_scale);
+      if constexpr (ELEMS == 8) {
+        const bfloat4 bv1 = *reinterpret_cast<const device bfloat4*>(q_prepared + q_base + 4u);
+        q_reg[r][4] = half(float(bv1[0]) * log2_scale);
+        q_reg[r][5] = half(float(bv1[1]) * log2_scale);
+        q_reg[r][6] = half(float(bv1[2]) * log2_scale);
+        q_reg[r][7] = half(float(bv1[3]) * log2_scale);
+      }
+    } else {
+      METAL_PRAGMA_UNROLL
+      for (uint e = 0; e < ELEMS; ++e) {
+        q_reg[r][e] = 0.0h;
+      }
+    }
+    METAL_PRAGMA_UNROLL
+    for (uint e = 0; e < ELEMS; ++e) {
+      o_reg[r][e] = 0.0f;
+    }
+  }
+
+  const uint tpp = meta.tokens_per_page;
+  const uint total_keys = sm.kv_len + 1u;
+
+  const auto attend_tile_batched = [&](
+      const device uchar* k_codes_base,
+      const device uchar* v_codes_base,
+      const device uchar* k_scales_base,
+      const device uchar* v_scales_base,
+      uint abs_base,
+      uint tip_base,
+      uint n_keys
+  ) {
+    float s_tile[Q_PER_SG];
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < Q_PER_SG; ++r) {
+      s_tile[r] = -INFINITY;
+    }
+    for (uint j = 0; j < n_keys; ++j) {
+      float k_vals[ELEMS];
+      float k_scale;
+      load_k_vec_sg<HEAD_DIM, KV_MODE, ELEMS>(
+          k_codes_base, k_scales_base, nullptr, kv_head, abs_base + j, tip_base + j, meta, false, ch, k_vals, k_scale
+      );
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < Q_PER_SG; ++r) {
+        float dot_val = 0.0f;
+        if (valid_r[r]) {
+          METAL_PRAGMA_UNROLL
+          for (uint e = 0; e < ELEMS; ++e) {
+            dot_val = fma(float(q_reg[r][e]), k_vals[e], dot_val);
+          }
+        }
+        const float s_raw = simd_sum(dot_val) * k_scale;
+        if (lane == j) {
+          s_tile[r] = valid_r[r] ? s_raw : -INFINITY;
+        }
+      }
+    }
+
+    float p_tile[Q_PER_SG];
+    float max_p_lane = 0.0f;
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < Q_PER_SG; ++r) {
+      const float tile_max = simd_max(s_tile[r]);
+      if (isfinite(tile_max)) {
+        const float next_max = max(m_r[r], tile_max);
+        if (l_r[r] > 0.0f && next_max > m_r[r]) {
+          const float corr = fast::exp2(m_r[r] - next_max);
+          METAL_PRAGMA_UNROLL
+          for (uint e = 0; e < ELEMS; ++e) {
+            o_reg[r][e] *= corr;
+          }
+          l_r[r] *= corr;
+        }
+        const float p_lane = (s_tile[r] > -INFINITY) ? fast::exp2(s_tile[r] - next_max) : 0.0f;
+        l_r[r] += simd_sum(p_lane);
+        m_r[r] = next_max;
+        p_tile[r] = p_lane;
+        max_p_lane = max(max_p_lane, p_lane);
+      } else {
+        p_tile[r] = 0.0f;
+      }
+    }
+
+    uint active_mask = static_cast<uint>(static_cast<simd_vote::vote_t>(simd_ballot(max_p_lane >= SPARSE_V_EPS)));
+    while (active_mask != 0u) {
+      const uint j = ctz(active_mask);
+      active_mask &= active_mask - 1u;
+      float v_vals[ELEMS];
+      load_v_vec_sg<HEAD_DIM, KV_MODE, ELEMS>(
+          v_codes_base, v_scales_base, nullptr, kv_head, abs_base + j, tip_base + j, meta, false, ch, v_vals
+      );
+      METAL_PRAGMA_UNROLL
+      for (uint r = 0; r < Q_PER_SG; ++r) {
+        const float pr = simd_shuffle(p_tile[r], ushort(j));
+        if (pr >= SPARSE_V_EPS) {
+          METAL_PRAGMA_UNROLL
+          for (uint e = 0; e < ELEMS; ++e) {
+            o_reg[r][e] = fma(pr, v_vals[e], o_reg[r][e]);
+          }
+        }
+      }
+    }
+  };
+
+  if (is_sparse) {
+    const uint num_full_blocks = sm.kv_len / QSA_BLOCK_TOKENS;
+    const uint b_per_split = (blocks_per_query + num_splits - 1u) / num_splits;
+    const uint b_start = split_idx * b_per_split;
+    const uint b_end = min(blocks_per_query, b_start + b_per_split);
+    const device int* q_blocks = selected_blocks + size_t(sm.sparse_blocks_offset);
+
+    for (uint b = b_start; b < b_end; ++b) {
+      const int blk_signed = q_blocks[b];
+      if (blk_signed < 0 || uint(blk_signed) >= num_full_blocks) {
+        continue;
+      }
+      const uint base_tok = uint(blk_signed) * QSA_BLOCK_TOKENS;
+      const uint logical_page = base_tok / tpp;
+      const uint tip_base = base_tok % tpp;
+      const uint phys_block = page_table[sm.page_table_offset + logical_page];
+      const size_t pbase = (size_t(phys_block) * size_t(num_kv_heads) + size_t(kv_head)) * PAGE_BYTES;
+      attend_tile_batched(
+          kv_pages + pbase + size_t(meta.k_code_off),
+          kv_pages + pbase + size_t(meta.v_code_off),
+          kv_pages + pbase + size_t(meta.k_scale_off),
+          kv_pages + pbase + size_t(meta.v_scale_off),
+          base_tok,
+          tip_base,
+          QSA_BLOCK_TOKENS
+      );
+    }
+    // Tail prefix tokens [num_full_blocks*4 .. sm.kv_len) plus the current decode token at sm.kv_len.
+    if (split_idx == 0u) {
+      const uint tail_start = num_full_blocks * QSA_BLOCK_TOKENS;
+      uint k = tail_start;
+      while (k < total_keys) {
+        const uint logical_page = k / tpp;
+        const uint tip = k % tpp;
+        const uint phys_block = page_table[sm.page_table_offset + logical_page];
+        const size_t pbase = (size_t(phys_block) * size_t(num_kv_heads) + size_t(kv_head)) * PAGE_BYTES;
+        const uint n_keys = min(32u, min(tpp - tip, total_keys - k));
+        attend_tile_batched(
+            kv_pages + pbase + size_t(meta.k_code_off),
+            kv_pages + pbase + size_t(meta.v_code_off),
+            kv_pages + pbase + size_t(meta.k_scale_off),
+            kv_pages + pbase + size_t(meta.v_scale_off),
+            k,
+            tip,
+            n_keys
+        );
+        k += n_keys;
+      }
+    }
+  } else {
+    const uint k_per_split = (total_keys + num_splits - 1u) / num_splits;
+    const uint k_start = split_idx * k_per_split;
+    const uint k_end = min(total_keys, k_start + k_per_split);
+    uint k = k_start;
+    while (k < k_end) {
+      const uint logical_page = k / tpp;
+      const uint tip = k % tpp;
+      const uint phys_block = page_table[sm.page_table_offset + logical_page];
+      const size_t pbase = (size_t(phys_block) * size_t(num_kv_heads) + size_t(kv_head)) * PAGE_BYTES;
+      const device uchar* kc = kv_pages + pbase + size_t(meta.k_code_off);
+      const device uchar* vc = kv_pages + pbase + size_t(meta.v_code_off);
+      const device uchar* ks = kv_pages + pbase + size_t(meta.k_scale_off);
+      const device uchar* vs = kv_pages + pbase + size_t(meta.v_scale_off);
+      const uint end_tip = min(tpp, tip + (k_end - k));
+      uint cur_tip = tip;
+      while (cur_tip < end_tip) {
+        const uint n_keys = min(32u, end_tip - cur_tip);
+        attend_tile_batched(kc, vc, ks, vs, k, cur_tip, n_keys);
+        cur_tip += n_keys;
+        k += n_keys;
+      }
+    }
+  }
+
+  if (is_split) {
+    const size_t total_q_rows = size_t(num_q_heads) * num_seqs;
+    METAL_PRAGMA_UNROLL
+    for (uint r = 0; r < Q_PER_SG; ++r) {
+      if (!valid_r[r]) {
+        continue;
+      }
+      const size_t q_row_global = size_t(q_head_r[r]) * num_seqs + seq_idx;
+      const size_t partial_slot = size_t(split_idx) * total_q_rows + q_row_global;
+      device bfloat* dst = out_or_partial + partial_slot * HEAD_DIM + ch;
+      METAL_PRAGMA_UNROLL
+      for (uint e = 0; e < ELEMS; ++e) {
+        dst[e] = bfloat(o_reg[r][e]);
+      }
+      if (lane == 0u) {
+        partial_maxs[partial_slot] = m_r[r];
+        partial_sums[partial_slot] = l_r[r];
+      }
+    }
+    return;
+  }
+
+  METAL_PRAGMA_UNROLL
+  for (uint r = 0; r < Q_PER_SG; ++r) {
+    if (!valid_r[r]) {
+      continue;
+    }
+    const uint qh = q_head_r[r];
+    const size_t out_base = (size_t(seq_idx) * num_q_heads + qh) * HEAD_DIM + ch;
+
+    float denom = l_r[r];
+    float corr = 1.0f;
+    if (has_sinks) {
+      const float sink_score = float(attn_sinks[qh]) * M_LOG2E_F;
+      const float gmax = max(m_r[r], sink_score);
+      if (isfinite(gmax)) {
+        corr = denom > 0.0f ? fast::exp2(m_r[r] - gmax) : 0.0f;
+        denom = denom * corr + fast::exp2(sink_score - gmax);
+      } else {
+        corr = 0.0f;
+        denom = 0.0f;
+      }
+    }
+    const float inv_denom = denom > 0.0f ? (corr / denom) : 0.0f;
+
+    float vals[ELEMS];
+    METAL_PRAGMA_UNROLL
+    for (uint e = 0; e < ELEMS; ++e) {
+      vals[e] = o_reg[r][e] * inv_denom;
+    }
+
+    if constexpr (KV_MODE != 0 && KV_MODE != 5) {
+      METAL_PRAGMA_UNROLL
+      for (uint e = 0; e < ELEMS; ++e) {
+        tg_wht[sg_id][ch + e] = vals[e];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      float rotated[ELEMS];
+      METAL_PRAGMA_UNROLL
+      for (ushort v = 0; v < ELEMS; ++v) {
+        rotated[v] = tg_wht[sg_id][uint(v) * METAL_SIMD_SIZE + lane];
+      }
+      hadamard::simdgroup_transform<ELEMS, METAL_SIMD_SIZE>(ushort(lane), rotated);
+      METAL_PRAGMA_UNROLL
+      for (ushort v = 0; v < ELEMS; ++v) {
+        const uint channel = uint(v) * METAL_SIMD_SIZE + lane;
+        tg_wht[sg_id][channel] = rotated[v] * uzu::kv_layout::rotation_sign(channel);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      METAL_PRAGMA_UNROLL
+      for (uint e = 0; e < ELEMS; ++e) {
+        vals[e] = tg_wht[sg_id][ch + e];
+      }
+    }
+
+    METAL_PRAGMA_UNROLL
+    for (uint e = 0; e < ELEMS; ++e) {
+      float out_v = vals[e];
+      if (has_gate) {
+        const uint gate_ch = per_head_gate ? qh : (qh * HEAD_DIM + ch + e);
+        const size_t gate_off = size_t(seq_idx) * gate_row_stride + gate_ch;
+        out_v = sigmoid_gate(out_v, float(gate[gate_off]));
+      }
+      out_or_partial[out_base + e] = bfloat(out_v);
+    }
+  }
+}
